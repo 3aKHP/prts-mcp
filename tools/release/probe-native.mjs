@@ -19,7 +19,7 @@ function readonly(dir) {
   const mode=statSync(dir).mode;modes.push([dir,mode]);chmodSync(dir,mode & ~0o222);
 }
 try {
-  if(config.os==='win32')run('powershell.exe',['-NoProfile','-NonInteractive','-Command',`Expand-Archive -LiteralPath ${psLiteral(archive)} -DestinationPath ${psLiteral(installed)}`]);
+  if(config.os==='win32')run('powershell.exe',['-NoProfile','-NonInteractive','-Command',`Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${psLiteral(archive)}, ${psLiteral(installed)})`]);
   else run('tar',['-xf',archive,'-C',installed]);
   const files = verifyExactInventory(installed), dataFiles = verifyExactInventory(join(installed,'data'));
   const candidate = JSON.parse(readFileSync(join(installed,'CANDIDATE.json')));

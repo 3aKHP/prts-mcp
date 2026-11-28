@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { githubApi, requiresFull, shouldRun, verifyLivePr } from './policy.mjs';
+import { githubApi, requiresFull, resolveLiveScope, shouldRun, verifyLivePr } from './policy.mjs';
 
 export function resultIdentity(eventName, event, ref) {
   return `CI result / ${eventName} / ${event.number ?? 0} / ${event.pull_request?.base.ref ?? ref} / `;
@@ -26,7 +26,7 @@ export function inspectResult(jobs, identity, tier, metadata) {
     const prIdentity = identity.split(' / ').slice(0, 3).join(' / ') + ' / ';
     return other.name.startsWith(prIdentity) ? 'mismatch' : 'irrelevant';
   }
-  const validationStarted = jobs.some(job => ['msrv', 'rust-validation'].includes(job.name) && job.conclusion !== 'skipped');
+  const validationStarted = jobs.some(job => ['msrv', 'rust-validation', 'cargo-source', 'tooling-tests'].includes(job.name) && job.conclusion !== 'skipped');
   if (metadata && !validationStarted && jobs.some(job => job.name.includes('CI result') && job.conclusion === 'skipped')) {
     return 'irrelevant';
   }
@@ -84,16 +84,17 @@ export async function pollProof(context, api, ignored) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const eventName = process.env.GITHUB_EVENT_NAME;
   const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+  verifyLivePr(eventName, event);
   const full = requiresFull(eventName, event);
+  const scope = resolveLiveScope(eventName, event);
   const context = {
     repository: process.env.GITHUB_REPOSITORY, runId: Number(process.env.GITHUB_RUN_ID),
     attempt: Number(process.env.GITHUB_RUN_ATTEMPT), head: event.pull_request?.head.sha ?? process.env.GITHUB_SHA,
     identity: resultIdentity(eventName, event, process.env.GITHUB_REF),
-    tier: full ? 'full' : 'ordinary', metadata: !shouldRun(eventName, event),
+    tier: scope, metadata: !shouldRun(eventName, event),
   };
   const deadline = Date.now() + (full ? 85 : 20) * 60_000;
   const ignored = new Set();
-  verifyLivePr(eventName, event);
   while (true) {
     const proof = await pollProof(context, githubApi, ignored);
     if (proof) {

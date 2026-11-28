@@ -34,7 +34,7 @@ if (cargoRoot) {
   // cargo install already materialized the executables outside the checkout.
 } else if (config.os === 'win32') {
   run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    `Expand-Archive -LiteralPath ${psLiteral(artifact.archive)} -DestinationPath ${psLiteral(installed)}`]);
+    `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory(${psLiteral(artifact.archive)}, ${psLiteral(installed)})`]);
 } else run('tar', ['-xf', artifact.archive, '-C', installed]);
 for (const line of cargoRoot ? [] : readFileSync(join(installed, 'SHA256SUMS'), 'utf8').trim().split('\n')) {
   const [, hash, path] = line.match(/^([a-f\d]{64})  (.+)$/);
