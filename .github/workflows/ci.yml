@@ -25,6 +25,7 @@ jobs:
     outputs:
       full: ${{ steps.policy.outputs.full }}
       run: ${{ steps.policy.outputs.run }}
+      scope: ${{ steps.policy.outputs.scope }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -50,7 +51,7 @@ jobs:
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
   msrv:
     needs: workflow-lint
-    if: needs.workflow-lint.outputs.run == 'true'
+    if: needs.workflow-lint.outputs.run == 'true' && needs.workflow-lint.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -65,25 +66,72 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ${{ runner.temp }}/msrv-target
-          key: msrv-${{ runner.os }}-1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'build.rs', 'native/**', 'vendor/**') }}
-          restore-keys: msrv-${{ runner.os }}-1.89.0-
+          key: msrv-v2-${{ runner.os }}-1.89.0-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'build.rs', 'native/**', 'vendor/**') }}
+          restore-keys: msrv-v2-${{ runner.os }}-1.89.0-
       - name: Check shipped binaries and packaging helper on minimum Rust
         run: cargo +1.89.0 check --locked --bins --example package_data
-  rust-validation:
+      - name: Prune local Cargo artifacts before saving cache
+        if: always()
+        run: node tools/ci/prune-cargo-cache.mjs --target "$RUNNER_TEMP/msrv-target"
+  tooling-tests:
     needs: workflow-lint
-    if: needs.workflow-lint.outputs.run == 'true'
+    if: needs.workflow-lint.outputs.run == 'true' && needs.workflow-lint.outputs.scope != 'docs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Comparative evaluation contracts and evidence lifecycle
+        run: python3 -m unittest discover -s tools/experiments/tests -p 'test_*.py'
+      - name: Check locked dependency license inventory
+        run: node tools/ci/dependency-licenses.mjs
+      - name: Verify candidate publication and channel guards
+        run: |
+          node tools/release/check-version.mjs
+          node --test tools/release/policy.test.mjs tools/npm/canonical-entry.test.mjs tools/release/publication.test.mjs
+          node --test tools/cargo/*.test.mjs
+  cargo-source:
+    needs: workflow-lint
+    if: needs.workflow-lint.outputs.run == 'true' && needs.workflow-lint.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - name: Install shell probe dependencies
         run: |
           if ! command -v zsh >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y zsh
           fi
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-v2-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs', 'native/**', 'vendor/**') }}
+          restore-keys: rust-v2-${{ runner.os }}-
+      - name: Verify standalone source package
+        run: node tools/cargo/verify.mjs
+  rust-validation:
+    needs: workflow-lint
+    if: needs.workflow-lint.outputs.run == 'true' && needs.workflow-lint.outputs.scope != 'docs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Install pinned Rust toolchain and check components
         run: |
           rustup show
@@ -100,32 +148,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs', 'native/**', 'vendor/**') }}
-          restore-keys: rust-${{ runner.os }}-
+          key: rust-v2-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs', 'native/**', 'vendor/**') }}
+          restore-keys: rust-v2-${{ runner.os }}-
       - uses: actions/cache@v6
         with:
           path: .runtime/data
           key: frozen-oracle-data-${{ hashFiles('contracts/validation-assets.json') }}
-      - uses: actions/setup-python@v7
+      - uses: actions/cache@v6
         with:
-          python-version: '3.11'
-      - uses: astral-sh/setup-uv@v9.0.0
-      - name: Native wheel packaging and launcher tests
-        run: uv run --locked --project tools/pypi python -m unittest discover -s tools/pypi/tests -v
-      - name: Comparative evaluation contracts and evidence lifecycle
-        run: python3 -m unittest discover -s tools/experiments/tests -p 'test_*.py'
-      - name: Check locked dependency license inventory
-        run: node tools/ci/dependency-licenses.mjs
+          path: .reference/ts-v2.8.1
+          key: frozen-ts-oracle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/prepare-validation.mjs') }}
       - name: Native tests, frozen differential suite and lifecycle
         run: ./scripts/check-runtime.sh --full
-      - name: Verify candidate publication and channel guards
-        run: |
-          node tools/release/check-version.mjs
-          node --test tools/release/policy.test.mjs tools/npm/canonical-entry.test.mjs tools/release/publication.test.mjs
-          node --test tools/cargo/*.test.mjs
-      - name: Verify standalone source package
-        run: |
-          node tools/cargo/verify.mjs
       - name: Retain scoped validation evidence
         if: always()
         uses: actions/upload-artifact@v6
@@ -133,13 +167,16 @@ jobs:
           name: rust-validation-evidence
           path: artifacts/
           retention-days: 14
+      - name: Prune local Cargo artifacts before saving cache
+        if: always()
+        run: node tools/ci/prune-cargo-cache.mjs
   pypi-python:
     needs: workflow-lint
-    if: needs.workflow-lint.outputs.run == 'true'
+    if: needs.workflow-lint.outputs.run == 'true' && needs.workflow-lint.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        python: ['3.12', '3.13', '3.14', '3.15']
+        python: ['3.11', '3.12', '3.13', '3.14', '3.15']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -152,9 +189,9 @@ jobs:
     if: needs.workflow-lint.outputs.run == 'true' && needs.workflow-lint.outputs.full == 'true'
     uses: ./.github/workflows/native-platforms.yml
   result:
-    name: ${{ format('CI result / {0} / {1} / {2} / {3}', github.event_name, github.event.pull_request.number || 0, github.base_ref || github.ref, needs.workflow-lint.outputs.full == 'true' && 'full' || 'ordinary') }}
+    name: ${{ format('CI result / {0} / {1} / {2} / {3}', github.event_name, github.event.pull_request.number || 0, github.base_ref || github.ref, needs.workflow-lint.outputs.scope || (needs.workflow-lint.outputs.full == 'true' && 'full' || 'ordinary')) }}
     if: always() && needs.workflow-lint.outputs.run != 'false'
-    needs: [workflow-lint, msrv, rust-validation, pypi-python, native]
+    needs: [workflow-lint, msrv, rust-validation, cargo-source, tooling-tests, pypi-python, native]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -163,6 +200,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CI_FULL: ${{ needs.workflow-lint.outputs.full }}
+          CI_SCOPE: ${{ needs.workflow-lint.outputs.scope }}
           CI_NEEDS: ${{ toJSON(needs) }}
         run: node tools/ci/policy.mjs gate
   gate:

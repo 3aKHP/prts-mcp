@@ -19,14 +19,40 @@ if [[ "${1:-}" == --full ]]; then
   command -v npm >/dev/null
   command -v bun >/dev/null
   node -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)'
-  node tools/prepare-validation.mjs
   cargo fmt --all -- --check
+  cargo build --locked --release --bins --example package_data --example data_compiler
+  PRTS_SKIP_DATA_COMPILER_BUILD=1 node tools/prepare-validation.mjs
   cargo clippy --locked --all-targets -- -D warnings
   cargo test --locked
   cargo test --locked --example package_data
-  cargo build --locked --release --bins --example package_data
-  node tools/verify.mjs --all
-  node tools/verify.mjs --all --backend sqlite
-  node tools/verify-p8-lifecycle.mjs --images-volume .runtime/fixtures/ts-images-v1
-  node tools/check-native-regexp.mjs
+  node -e 'import("./tools/wiki-replay.mjs").then(m => m.ensureWikiCerts())'
+
+  verify_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/prts-verify-XXXXXX")"
+  trap 'rm -rf "$verify_log_dir"' EXIT
+  node tools/verify.mjs --all >"$verify_log_dir/json.log" 2>&1 &
+  pid_json=$!
+  node tools/verify.mjs --all --backend sqlite >"$verify_log_dir/sqlite.log" 2>&1 &
+  pid_sqlite=$!
+  node tools/verify-p8-lifecycle.mjs --images-volume .runtime/fixtures/ts-images-v1 >"$verify_log_dir/lifecycle.log" 2>&1 &
+  pid_lifecycle=$!
+  node tools/check-native-regexp.mjs >"$verify_log_dir/regexp.log" 2>&1 &
+  pid_regexp=$!
+
+  rc_json=0; wait "$pid_json" || rc_json=$?
+  rc_sqlite=0; wait "$pid_sqlite" || rc_sqlite=$?
+  rc_lifecycle=0; wait "$pid_lifecycle" || rc_lifecycle=$?
+  rc_regexp=0; wait "$pid_regexp" || rc_regexp=$?
+
+  printf '=== verify.mjs --all (exit %d) ===\n' "$rc_json"
+  cat "$verify_log_dir/json.log"
+  printf '=== verify.mjs --all --backend sqlite (exit %d) ===\n' "$rc_sqlite"
+  cat "$verify_log_dir/sqlite.log"
+  printf '=== verify-p8-lifecycle.mjs (exit %d) ===\n' "$rc_lifecycle"
+  cat "$verify_log_dir/lifecycle.log"
+  printf '=== check-native-regexp.mjs (exit %d) ===\n' "$rc_regexp"
+  cat "$verify_log_dir/regexp.log"
+
+  if (( rc_json != 0 || rc_sqlite != 0 || rc_lifecycle != 0 || rc_regexp != 0 )); then
+    exit 1
+  fi
 fi

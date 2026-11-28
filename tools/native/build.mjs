@@ -12,7 +12,10 @@ if (config.os === 'linux') {
     config.builder, 'bash', 'tools/native/linux-build.sh'], { stdio: 'inherit' });
 } else {
   run('rustup', ['toolchain', 'install', '1.89.0', '--profile', 'minimal'], { stdio: 'inherit' });
-  run('cargo', ['+1.89.0', 'check', '--locked', '--bins', '--example', 'package_data', '--example', 'data_compiler', '--target', config.target], { stdio: 'inherit' });
+  run('cargo', ['+1.89.0', 'check', '--locked', '--bins', '--example', 'package_data', '--example', 'data_compiler', '--target', config.target], {
+    stdio: 'inherit',
+    env: { ...process.env, CARGO_TARGET_DIR: join(root, '.native-cache', 'msrv-target') },
+  });
   run('cargo', ['test', '--locked', '--target', config.target, '--lib', '--test', 'native_text_corpus',
     '--test', 'regex_corpus', '--test', 'cli', '--test', 'cli_inspection', '--test', 'cli_process', '--test', 'runtime_control', '--test', 'runtime_jobs', '--test', 'service_systemd', '--test', 'cli_sync', '--test', 'story_index', '--test', 'data_backends', '--test', 'database_sync',
     '--example', 'package_data', '--example', 'data_compiler'], { stdio: 'inherit' });

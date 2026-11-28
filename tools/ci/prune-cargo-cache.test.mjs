@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { pruneCargoHome, pruneTargetDir } from './prune-cargo-cache.mjs';
+
+test('pruneTargetDir removes incremental, package, doc, and local crate outputs while preserving third-party deps', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'prts-prune-cache-'));
+  try {
+    const target = join(dir, 'target');
+    const paths = [
+      'target/package/prts-mcp.crate',
+      'target/doc/index.html',
+      'target/debug/incremental/session/s.bin',
+      'target/debug/examples/data_compiler',
+      'target/debug/prts-mcp-rust',
+      'target/debug/deps/libprts_mcp_rust-abc123.rlib',
+      'target/debug/deps/libserde-def456.rlib',
+      'target/debug/.fingerprint/prts_mcp_rust-abc123/invoked.timestamp',
+      'target/debug/.fingerprint/serde-def456/invoked.timestamp',
+      'target/x86_64-unknown-linux-gnu/release/prtsctl',
+      'target/x86_64-unknown-linux-gnu/release/deps/libtokio-999.rlib',
+      'target/x86_64-unknown-linux-gnu/release/deps/prts_mcp_ghcr-111',
+      'target/x86_64-unknown-linux-gnu/release/incremental/x.bin',
+    ];
+    for (const rel of paths) {
+      const full = join(dir, rel);
+      mkdirSync(join(full, '..'), { recursive: true });
+      writeFileSync(full, 'x');
+    }
+
+    const stats = pruneTargetDir(target);
+    assert.ok(stats.removed > 0);
+    assert.equal(existsSync(join(dir, 'target/package')), false);
+    assert.equal(existsSync(join(dir, 'target/doc')), false);
+    assert.equal(existsSync(join(dir, 'target/debug/incremental')), false);
+    assert.equal(existsSync(join(dir, 'target/debug/examples')), false);
+    assert.equal(existsSync(join(dir, 'target/debug/prts-mcp-rust')), false);
+    assert.equal(existsSync(join(dir, 'target/debug/deps/libprts_mcp_rust-abc123.rlib')), false);
+    assert.equal(existsSync(join(dir, 'target/debug/.fingerprint/prts_mcp_rust-abc123')), false);
+    assert.equal(existsSync(join(dir, 'target/x86_64-unknown-linux-gnu/release/prtsctl')), false);
+    assert.equal(existsSync(join(dir, 'target/x86_64-unknown-linux-gnu/release/deps/prts_mcp_ghcr-111')), false);
+    assert.equal(existsSync(join(dir, 'target/x86_64-unknown-linux-gnu/release/incremental')), false);
+
+    // Third-party dependencies must remain intact.
+    assert.equal(existsSync(join(dir, 'target/debug/deps/libserde-def456.rlib')), true);
+    assert.equal(existsSync(join(dir, 'target/debug/.fingerprint/serde-def456/invoked.timestamp')), true);
+    assert.equal(existsSync(join(dir, 'target/x86_64-unknown-linux-gnu/release/deps/libtokio-999.rlib')), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pruneCargoHome removes extracted registry/src but preserves registry/cache and index', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'prts-prune-home-'));
+  try {
+    const cargo = join(dir, 'cargo');
+    for (const rel of ['registry/src/index/serde-1.0/lib.rs', 'registry/cache/index/serde-1.0.crate', 'registry/index/meta']) {
+      const full = join(cargo, rel);
+      mkdirSync(join(full, '..'), { recursive: true });
+      writeFileSync(full, 'x');
+    }
+    const stats = pruneCargoHome(cargo);
+    assert.equal(stats.removed, 1);
+    assert.equal(existsSync(join(cargo, 'registry/src')), false);
+    assert.equal(existsSync(join(cargo, 'registry/cache/index/serde-1.0.crate')), true);
+    assert.equal(existsSync(join(cargo, 'registry/index/meta')), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
