@@ -75,9 +75,26 @@ export function githubApi(path, extraArgs = []) {
 
 export function fetchPrFiles(event, api = githubApi) {
   assert.ok(Number.isSafeInteger(event.number) && event.number > 0, 'Missing PR number');
-  const pages = api(`repos/${process.env.GITHUB_REPOSITORY}/pulls/${event.number}/files?per_page=100`, ['--paginate', '--slurp']);
+  const pages = api(
+    `repos/${process.env.GITHUB_REPOSITORY}/pulls/${event.number}/files?per_page=100`,
+    ['--paginate', '--slurp', '--jq', '[.[] | {filename, previous_filename}]'],
+  );
+  if (!Array.isArray(pages)) return [];
   const entries = Array.isArray(pages[0]) ? pages.flat() : pages;
-  return entries.map(entry => entry?.filename).filter(Boolean);
+  const files = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry.filename !== 'string' || entry.filename.length === 0) {
+      return [];
+    }
+    files.push(entry.filename);
+    if (entry.previous_filename != null) {
+      if (typeof entry.previous_filename !== 'string' || entry.previous_filename.length === 0) {
+        return [];
+      }
+      files.push(entry.previous_filename);
+    }
+  }
+  return files;
 }
 
 export function resolveLiveScope(eventName, event, api = githubApi) {

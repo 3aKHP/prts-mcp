@@ -28,15 +28,24 @@ if [[ "${1:-}" == --full ]]; then
   node -e 'import("./tools/wiki-replay.mjs").then(m => m.ensureWikiCerts())'
 
   verify_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/prts-verify-XXXXXX")"
-  trap 'rm -rf "$verify_log_dir"' EXIT
+  verify_pids=()
+  cleanup_verify() {
+    for pid in "${verify_pids[@]:-}"; do
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+      fi
+    done
+    rm -rf "$verify_log_dir"
+  }
+  trap cleanup_verify EXIT
   node tools/verify.mjs --all >"$verify_log_dir/json.log" 2>&1 &
-  pid_json=$!
+  pid_json=$!; verify_pids+=("$pid_json")
   node tools/verify.mjs --all --backend sqlite >"$verify_log_dir/sqlite.log" 2>&1 &
-  pid_sqlite=$!
+  pid_sqlite=$!; verify_pids+=("$pid_sqlite")
   node tools/verify-p8-lifecycle.mjs --images-volume .runtime/fixtures/ts-images-v1 >"$verify_log_dir/lifecycle.log" 2>&1 &
-  pid_lifecycle=$!
+  pid_lifecycle=$!; verify_pids+=("$pid_lifecycle")
   node tools/check-native-regexp.mjs >"$verify_log_dir/regexp.log" 2>&1 &
-  pid_regexp=$!
+  pid_regexp=$!; verify_pids+=("$pid_regexp")
 
   rc_json=0; wait "$pid_json" || rc_json=$?
   rc_sqlite=0; wait "$pid_sqlite" || rc_sqlite=$?

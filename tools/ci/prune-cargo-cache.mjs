@@ -7,6 +7,9 @@ const LOCAL_PREFIXES = [
   'prts_mcp_rust',
   'libprts_mcp_rust',
   'prts_mcp_ghcr',
+  'prts_mcp_ts_bun',
+  'prts_mcp_ts_stdio',
+  'prts_mcp_ts',
   'prts_mcp',
   'prts-mcp',
   'prtsctl',
@@ -15,8 +18,29 @@ const LOCAL_PREFIXES = [
   'rmcp_probe',
 ];
 
-function isLocalArtifact(name) {
-  return LOCAL_PREFIXES.some(prefix =>
+export function expandHome(inputPath, home = homedir()) {
+  if (inputPath === '~') return home;
+  if (inputPath.startsWith('~/') || inputPath.startsWith('~\\')) {
+    return join(home, inputPath.slice(2));
+  }
+  return inputPath;
+}
+
+export function discoverIntegrationTestStems(rootDir = process.cwd()) {
+  const testsDir = join(rootDir, 'tests');
+  if (!existsSync(testsDir)) return [];
+  const stems = [];
+  for (const entry of readdirSync(testsDir, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith('.rs')) {
+      stems.push(entry.name.slice(0, -3).replaceAll('-', '_'));
+    }
+  }
+  return stems;
+}
+
+function buildLocalMatcher(extraPrefixes = []) {
+  const prefixes = [...LOCAL_PREFIXES, ...extraPrefixes];
+  return name => prefixes.some(prefix =>
     name === prefix ||
     name === `${prefix}.exe` ||
     name === `${prefix}.d` ||
@@ -32,7 +56,7 @@ function removePath(targetPath, stats) {
   stats.removed += 1;
 }
 
-function pruneProfileDir(profileDir, stats) {
+function pruneProfileDir(profileDir, isLocalArtifact, stats) {
   if (!existsSync(profileDir)) return;
   removePath(join(profileDir, 'incremental'), stats);
   removePath(join(profileDir, 'examples'), stats);
@@ -50,20 +74,21 @@ function pruneProfileDir(profileDir, stats) {
   }
 }
 
-export function pruneTargetDir(targetDir) {
+export function pruneTargetDir(targetDir, { extraPrefixes = discoverIntegrationTestStems() } = {}) {
   const stats = { removed: 0 };
   if (!existsSync(targetDir)) return stats;
+  const isLocalArtifact = buildLocalMatcher(extraPrefixes);
   removePath(join(targetDir, 'package'), stats);
   removePath(join(targetDir, 'doc'), stats);
   for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const full = join(targetDir, entry.name);
     if (entry.name === 'debug' || entry.name === 'release') {
-      pruneProfileDir(full, stats);
+      pruneProfileDir(full, isLocalArtifact, stats);
     } else if (entry.name.includes('-')) {
       // Cross/explicit triple layout: target/<triple>/{debug,release}
       for (const profile of ['debug', 'release']) {
-        pruneProfileDir(join(full, profile), stats);
+        pruneProfileDir(join(full, profile), isLocalArtifact, stats);
       }
     }
   }
@@ -77,21 +102,26 @@ export function pruneCargoHome(cargoHome) {
   return stats;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const targets = [];
   const cargoHomes = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--target' && argv[i + 1]) {
-      targets.push(resolve(argv[++i]));
-    } else if (arg === '--cargo-home' && argv[i + 1]) {
-      cargoHomes.push(resolve(argv[++i]));
+    if (arg === '--target' || arg === '--cargo-home') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        throw new Error(`Missing value for ${arg}`);
+      }
+      const resolved = resolve(expandHome(next));
+      if (arg === '--target') targets.push(resolved);
+      else cargoHomes.push(resolved);
+      i += 1;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
   if (targets.length === 0) targets.push(resolve('target'));
-  if (cargoHomes.length === 0) cargoHomes.push(resolve(process.env.CARGO_HOME ?? join(homedir(), '.cargo')));
+  if (cargoHomes.length === 0) cargoHomes.push(resolve(expandHome(process.env.CARGO_HOME ?? join(homedir(), '.cargo'))));
   return { targets, cargoHomes };
 }
 

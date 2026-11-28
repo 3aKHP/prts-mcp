@@ -3,9 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { pruneCargoHome, pruneTargetDir } from './prune-cargo-cache.mjs';
+import { expandHome, parseArgs, pruneCargoHome, pruneTargetDir } from './prune-cargo-cache.mjs';
 
-test('pruneTargetDir removes incremental, package, doc, and local crate outputs while preserving third-party deps', () => {
+test('pruneTargetDir removes incremental, package, doc, bin, and integration test outputs while preserving third-party deps', () => {
   const dir = mkdtempSync(join(tmpdir(), 'prts-prune-cache-'));
   try {
     const target = join(dir, 'target');
@@ -16,6 +16,8 @@ test('pruneTargetDir removes incremental, package, doc, and local crate outputs 
       'target/debug/examples/data_compiler',
       'target/debug/prts-mcp-rust',
       'target/debug/deps/libprts_mcp_rust-abc123.rlib',
+      'target/debug/deps/prts_mcp_ts_bun-abc123',
+      'target/debug/deps/database_sync-777888',
       'target/debug/deps/libserde-def456.rlib',
       'target/debug/.fingerprint/prts_mcp_rust-abc123/invoked.timestamp',
       'target/debug/.fingerprint/serde-def456/invoked.timestamp',
@@ -30,7 +32,7 @@ test('pruneTargetDir removes incremental, package, doc, and local crate outputs 
       writeFileSync(full, 'x');
     }
 
-    const stats = pruneTargetDir(target);
+    const stats = pruneTargetDir(target, { extraPrefixes: ['database_sync'] });
     assert.ok(stats.removed > 0);
     assert.equal(existsSync(join(dir, 'target/package')), false);
     assert.equal(existsSync(join(dir, 'target/doc')), false);
@@ -38,6 +40,8 @@ test('pruneTargetDir removes incremental, package, doc, and local crate outputs 
     assert.equal(existsSync(join(dir, 'target/debug/examples')), false);
     assert.equal(existsSync(join(dir, 'target/debug/prts-mcp-rust')), false);
     assert.equal(existsSync(join(dir, 'target/debug/deps/libprts_mcp_rust-abc123.rlib')), false);
+    assert.equal(existsSync(join(dir, 'target/debug/deps/prts_mcp_ts_bun-abc123')), false);
+    assert.equal(existsSync(join(dir, 'target/debug/deps/database_sync-777888')), false);
     assert.equal(existsSync(join(dir, 'target/debug/.fingerprint/prts_mcp_rust-abc123')), false);
     assert.equal(existsSync(join(dir, 'target/x86_64-unknown-linux-gnu/release/prtsctl')), false);
     assert.equal(existsSync(join(dir, 'target/x86_64-unknown-linux-gnu/release/deps/prts_mcp_ghcr-111')), false);
@@ -69,4 +73,13 @@ test('pruneCargoHome removes extracted registry/src but preserves registry/cache
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('expandHome handles tilde paths across Unix and Windows and parseArgs rejects missing values', () => {
+  assert.equal(expandHome('~', '/home/tester'), '/home/tester');
+  assert.equal(expandHome('~/.cargo', '/home/tester'), join('/home/tester', '.cargo'));
+  assert.equal(expandHome('~\\.cargo', '/home/tester'), join('/home/tester', '.cargo'));
+  assert.equal(expandHome('/abs/path', '/home/tester'), '/abs/path');
+  assert.throws(() => parseArgs(['--target']), /Missing value for --target/);
+  assert.throws(() => parseArgs(['--cargo-home', '--target', 'x']), /Missing value for --cargo-home/);
 });

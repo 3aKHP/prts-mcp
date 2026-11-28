@@ -109,3 +109,15 @@ test('proof polling retries GitHub server errors but rejects auth and validation
   await assert.rejects(pollProof(context, () => jobsPage([result('full', 'failure')])));
   await assert.rejects(pollProof(context, () => jobsPage([result()], 100, 1)), /Wrong validation attempt/);
 });
+
+test('docs scope proof matches docs result and supports metadata reuse without accepting ordinary mismatch', async () => {
+  const docsContext = { ...context, tier: 'docs', metadata: false };
+  assert.deepEqual(await findProof(docsContext, () => jobsPage([result('docs')])), { runId: 100, attempt: 2 });
+  await assert.rejects(findProof(docsContext, () => jobsPage([result('ordinary')])));
+
+  const docsMeta = { ...docsContext, metadata: true };
+  const api = path => path.includes('/workflows/')
+    ? { workflow_runs: [run(100), run(99)] }
+    : jobsPage([result('docs')], 99, 1);
+  assert.deepEqual(await findProof(docsMeta, api), { runId: 99, attempt: 1 });
+});

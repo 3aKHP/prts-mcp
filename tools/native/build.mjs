@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { root, config, id, out, run, flags, json, version } from './common.mjs';
+import { root, config, id, out, run, flags, buildEnv, json, version } from './common.mjs';
 
 mkdirSync(out, { recursive: true });
 if (config.os === 'linux') {
@@ -14,7 +14,7 @@ if (config.os === 'linux') {
   run('rustup', ['toolchain', 'install', '1.89.0', '--profile', 'minimal'], { stdio: 'inherit' });
   run('cargo', ['+1.89.0', 'check', '--locked', '--bins', '--example', 'package_data', '--example', 'data_compiler', '--target', config.target], {
     stdio: 'inherit',
-    env: { ...process.env, CARGO_TARGET_DIR: join(root, '.native-cache', 'msrv-target') },
+    env: { ...buildEnv, CARGO_TARGET_DIR: join(root, '.native-cache', 'msrv-target') },
   });
   run('cargo', ['test', '--locked', '--target', config.target, '--lib', '--test', 'native_text_corpus',
     '--test', 'regex_corpus', '--test', 'cli', '--test', 'cli_inspection', '--test', 'cli_process', '--test', 'runtime_control', '--test', 'runtime_jobs', '--test', 'service_systemd', '--test', 'cli_sync', '--test', 'story_index', '--test', 'data_backends', '--test', 'database_sync',

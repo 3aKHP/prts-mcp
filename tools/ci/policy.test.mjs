@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { isDocsOnlyFiles, requiresFull, selectScope, shouldRun, verifyCurrentPr, verifyGate } from './policy.mjs';
+import { fetchPrFiles, isDocsOnlyFiles, requiresFull, selectScope, shouldRun, verifyCurrentPr, verifyGate } from './policy.mjs';
 
 const pr = (base = 'develop', labels = []) => ({
   number: 261,
@@ -53,6 +53,20 @@ test('docs-only file detection is strictly allowlisted and fail-closed', () => {
   ]) {
     assert.equal(isDocsOnlyFiles(files), false, `expected false for ${JSON.stringify(files)?.slice(0, 80)}`);
   }
+});
+
+test('fetchPrFiles includes previous_filename on renames and fails closed on malformed entries', () => {
+  const renamed = fetchPrFiles(pr(), () => [[{ filename: 'docs/lib.md', previous_filename: 'src/lib.rs' }]]);
+  assert.deepEqual(renamed, ['docs/lib.md', 'src/lib.rs']);
+  assert.equal(isDocsOnlyFiles(renamed), false);
+
+  const docsRename = fetchPrFiles(pr(), () => [[{ filename: 'docs/new.md', previous_filename: 'docs/old.md' }]]);
+  assert.equal(isDocsOnlyFiles(docsRename), true);
+
+  // Malformed or missing filename must fail closed (empty array -> not docs-only).
+  assert.deepEqual(fetchPrFiles(pr(), () => [[{ filename: 'README.md' }, { filename: '' }]]), []);
+  assert.deepEqual(fetchPrFiles(pr(), () => [[{ filename: 'README.md', previous_filename: '' }]]), []);
+  assert.deepEqual(fetchPrFiles(pr(), () => 'not-an-array'), []);
 });
 
 test('selectScope never downgrades main or ci:full PRs to docs scope', () => {
