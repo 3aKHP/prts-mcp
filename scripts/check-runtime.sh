@@ -29,12 +29,21 @@ if [[ "${1:-}" == --full ]]; then
 
   verify_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/prts-verify-XXXXXX")"
   verify_pids=()
+  verify_logs_emitted=0
   cleanup_verify() {
     for pid in "${verify_pids[@]:-}"; do
       if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
         kill "$pid" 2>/dev/null || true
       fi
     done
+    if (( verify_logs_emitted == 0 )) && [[ -d "$verify_log_dir" ]]; then
+      for f in json.log sqlite.log lifecycle.log regexp.log; do
+        if [[ -s "$verify_log_dir/$f" ]]; then
+          printf '=== partial %s (interrupted) ===\n' "$f"
+          cat "$verify_log_dir/$f"
+        fi
+      done
+    fi
     rm -rf "$verify_log_dir"
   }
   trap cleanup_verify EXIT
@@ -47,19 +56,19 @@ if [[ "${1:-}" == --full ]]; then
   node tools/check-native-regexp.mjs >"$verify_log_dir/regexp.log" 2>&1 &
   pid_regexp=$!; verify_pids+=("$pid_regexp")
 
-  rc_json=0; wait "$pid_json" || rc_json=$?
-  rc_sqlite=0; wait "$pid_sqlite" || rc_sqlite=$?
-  rc_lifecycle=0; wait "$pid_lifecycle" || rc_lifecycle=$?
   rc_regexp=0; wait "$pid_regexp" || rc_regexp=$?
-
-  printf '=== verify.mjs --all (exit %d) ===\n' "$rc_json"
-  cat "$verify_log_dir/json.log"
-  printf '=== verify.mjs --all --backend sqlite (exit %d) ===\n' "$rc_sqlite"
-  cat "$verify_log_dir/sqlite.log"
-  printf '=== verify-p8-lifecycle.mjs (exit %d) ===\n' "$rc_lifecycle"
-  cat "$verify_log_dir/lifecycle.log"
   printf '=== check-native-regexp.mjs (exit %d) ===\n' "$rc_regexp"
   cat "$verify_log_dir/regexp.log"
+  rc_lifecycle=0; wait "$pid_lifecycle" || rc_lifecycle=$?
+  printf '=== verify-p8-lifecycle.mjs (exit %d) ===\n' "$rc_lifecycle"
+  cat "$verify_log_dir/lifecycle.log"
+  rc_json=0; wait "$pid_json" || rc_json=$?
+  printf '=== verify.mjs --all (exit %d) ===\n' "$rc_json"
+  cat "$verify_log_dir/json.log"
+  rc_sqlite=0; wait "$pid_sqlite" || rc_sqlite=$?
+  printf '=== verify.mjs --all --backend sqlite (exit %d) ===\n' "$rc_sqlite"
+  cat "$verify_log_dir/sqlite.log"
+  verify_logs_emitted=1
 
   if (( rc_json != 0 || rc_sqlite != 0 || rc_lifecycle != 0 || rc_regexp != 0 )); then
     exit 1
