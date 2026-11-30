@@ -135,6 +135,10 @@ test('real selection and gate entry points handle docs, ordinary, full and stale
     writeFileSync(join(dir, 'gh'), `#!${process.execPath}
       const fs = require('node:fs');
       const args = process.argv.slice(2);
+      if (args.includes('--slurp') && (args.includes('--jq') || args.includes('--template'))) {
+        process.stderr.write('the \`--slurp\` option is not supported with \`--jq\` or \`--template\`\\n');
+        process.exit(1);
+      }
       const endpoint = args[args.length - 1];
       if (endpoint === 'repos/example/repo/pulls/261') {
         process.stdout.write(fs.readFileSync(process.env.MOCK_PR_FILE));
@@ -145,12 +149,30 @@ test('real selection and gate entry points handle docs, ordinary, full and stale
       }
     `, { mode: 0o755 });
     const setCurrent = event => writeFileSync(env.MOCK_PR_FILE, JSON.stringify({ ...event.pull_request, state: 'open' }));
-    const setFiles = names => writeFileSync(env.MOCK_FILES_FILE, JSON.stringify([names.map(filename => ({ filename }))]));
+    const setFiles = names => writeFileSync(env.MOCK_FILES_FILE, JSON.stringify(names.map(filename => ({ filename }))));
     const args = ['tools/ci/policy.mjs'];
 
-    // Ordinary PR (code change)
+    // Multi-page NDJSON output from gh api --paginate --jq (code change on second page must not downgrade to docs)
     writeFileSync(env.GITHUB_EVENT_PATH, JSON.stringify(pr()));
     setCurrent(pr());
+    writeFileSync(env.MOCK_FILES_FILE, [
+      JSON.stringify([{ filename: 'README.md', previous_filename: null }]),
+      JSON.stringify([{ filename: 'src/lib.rs', previous_filename: null }]),
+    ].join('\n') + '\n');
+    execFileSync(process.execPath, [...args, 'select'], { env });
+    assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'run=true\nfull=false\nscope=ordinary\n');
+
+    // Multi-page NDJSON output with docs-only files across all pages
+    writeFileSync(env.GITHUB_OUTPUT, '');
+    writeFileSync(env.MOCK_FILES_FILE, [
+      JSON.stringify([{ filename: 'README.md', previous_filename: null }]),
+      JSON.stringify([{ filename: 'docs/dev/WORKFLOW.md', previous_filename: null }]),
+    ].join('\n') + '\n');
+    execFileSync(process.execPath, [...args, 'select'], { env });
+    assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'run=true\nfull=false\nscope=docs\n');
+
+    // Ordinary PR (code change)
+    writeFileSync(env.GITHUB_OUTPUT, '');
     setFiles(['src/lib.rs', 'README.md']);
     execFileSync(process.execPath, [...args, 'select'], { env });
     assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'run=true\nfull=false\nscope=ordinary\n');

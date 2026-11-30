@@ -69,15 +69,29 @@ export function verifyCurrentPr(event, current) {
     'PR verification tier changed; use the latest PR run');
 }
 
+function parsePaginatedJson(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return [];
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return trimmed.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+  }
+}
+
 export function githubApi(path, extraArgs = []) {
-  return JSON.parse(execFileSync('gh', ['api', ...extraArgs, path], { encoding: 'utf8', timeout: 30_000, maxBuffer: 8 * 1024 * 1024 }));
+  const stdout = execFileSync('gh', ['api', ...extraArgs, path], { encoding: 'utf8', timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
+  if (extraArgs.includes('--paginate') && extraArgs.includes('--jq')) {
+    return parsePaginatedJson(stdout);
+  }
+  return JSON.parse(stdout);
 }
 
 export function fetchPrFiles(event, api = githubApi) {
   assert.ok(Number.isSafeInteger(event.number) && event.number > 0, 'Missing PR number');
   const pages = api(
     `repos/${process.env.GITHUB_REPOSITORY}/pulls/${event.number}/files?per_page=100`,
-    ['--paginate', '--slurp', '--jq', '[.[] | {filename, previous_filename}]'],
+    ['--paginate', '--jq', '[.[] | {filename, previous_filename}]'],
   );
   if (!Array.isArray(pages)) return [];
   const entries = Array.isArray(pages[0]) ? pages.flat() : pages;
