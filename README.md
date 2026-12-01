@@ -112,7 +112,7 @@ For MCP client configuration snippets (`Claude Desktop`, `Claude Code`, `Roo Cod
 
 ### Tools
 
-The server exposes 24 MCP tools (`IMAGES_ENABLED=false` disables `operator_artwork`, leaving 23 tools):
+The server exposes 26 MCP tools (`IMAGES_ENABLED=false` disables `operator_artwork`, leaving 25 tools):
 
 | Tool | Description |
 |------|-------------|
@@ -126,7 +126,7 @@ The server exposes 24 MCP tools (`IMAGES_ENABLED=false` disables `operator_artwo
 | `get_story_summary(story_key)` | Single-chapter summary (LLM long summary or official one-liner) |
 | `read_story(story_key, include_narration?)` | Read full dialogue for a single chapter |
 | `read_activity(event_id, include_narration?, page?, page_size?)` | Read a complete activity's transcript, with pagination |
-| `search(scope, pattern, max_results?)` | Full-text regex search within a data domain: `scope` ∈ operators / enemies / stages / items / building_skills / skills; the skill scopes support cross-operator lookup |
+| `search(scope, pattern, max_results?, path_prefix?)` | Full-text regex search within a data domain: `scope` ∈ operators / enemies / stages / items / building_skills / skills / modes (`path_prefix` filters under `scope="modes"`); the skill scopes support cross-operator lookup |
 | `search_stories(pattern, character?, line_type?, context_lines?, max_results?, event_id?)` | Full-text regex search across story dialogue, narration, and choice lines, with character and line-type filters |
 | `list_enemies(threat_level?, limit?, offset?, full?)` | List all enemies in the handbook with threat level and description |
 | `get_enemy_info(name, stage_id?)` | Retrieve full enemy handbook entry by name, or stage-specific stats when `stage_id` is provided |
@@ -139,6 +139,8 @@ The server exposes 24 MCP tools (`IMAGES_ENABLED=false` disables `operator_artwo
 | `get_operator_memoirs(name)` | Resolve an operator's memoir (干员密录) story keys for follow-up `read_story` calls |
 | `find_character_appearances(name, scope?, max_events?)` | Find chapters/events where a character speaks (dialog) or is mentioned (name substring) |
 | `find_speakers_in(event_id)` | List every speaker in an event with dialog line counts |
+| `list_modes(path?, limit?, offset?)` | Browse the gamemode VFS directory tree (Integrated Strategies, Stronghold Protocol, etc.) with canonical paths and pagination |
+| `get_mode_entry(path)` | Read a gamemode entry's structured details, upgrade variants, and verified cross-tool links by exact canonical path |
 | `operator_artwork(operator_name, action, artwork_id?, variant?)` | List operator illustrations/skins (local list carries skin collection/acquisition metadata) and retrieve image variants (base64); MediaWiki by default, AKDP local assets when `LOCAL_IMAGE=true` |
 
 `get_operator_basic_info(name)` returns the basic profile by default. Pass `action="skills"` for Lv1–7 and mastery effects, or `action="stats"` for elite-phase Lv1/max stat panels with trust and potential bonuses. To query a specific level's panel, supply both `phase` (0–2) and `level` — for example, `get_operator_basic_info("阿米娅", action="stats", phase=2, level=40)`. `phase` and `level` are valid only when `action="stats"`, and each call returns only the selected action's content.
@@ -153,7 +155,7 @@ The `operator_artwork` tool (2.5.0+) is **enabled by default** and supports two 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `IMAGES_ENABLED` | `true` | Master switch; `false` hides `operator_artwork` (24 → 23 tools). |
+| `IMAGES_ENABLED` | `true` | Master switch; `false` hides `operator_artwork` (26 → 25 tools). |
 | `LOCAL_IMAGE` | `false` | `false` = fetch images on demand from PRTS MediaWiki (no upfront asset sync, though fetching an image still uses network traffic); `true` = sync full AKDP PNG packages to local disk (multi-GB). |
 | `PRTS_IMAGE_CACHE` | `true` | In-memory LRU cache (256 MiB) for MediaWiki images; only effective when `LOCAL_IMAGE=false`. |
 | `ORIGINAL_IMAGE` | `false` | Also sync original-resolution image shards; only effective when `LOCAL_IMAGE=true`. |
@@ -294,7 +296,7 @@ python -m prts_mcp.server
 
 ### 工具集
 
-服务端共提供 24 个 MCP 工具（设置 `IMAGES_ENABLED=false` 会隐藏 `operator_artwork`，剩余 23 个）：
+服务端共提供 26 个 MCP 工具（设置 `IMAGES_ENABLED=false` 会隐藏 `operator_artwork`，剩余 25 个）：
 
 | 工具 | 说明 |
 |------|------|
@@ -308,7 +310,7 @@ python -m prts_mcp.server
 | `get_story_summary(story_key)` | 获取单章梗概（LLM 长摘要或官方一句话简介） |
 | `read_story(story_key, include_narration?)` | 读取单章完整台词 |
 | `read_activity(event_id, include_narration?, page?, page_size?)` | 读取整个活动的完整剧情，支持分页 |
-| `search(scope, pattern, max_results?)` | 在指定数据域执行全文正则搜索：`scope` ∈ operators / enemies / stages / items / building_skills / skills（基建/战斗技能跨干员反查） |
+| `search(scope, pattern, max_results?, path_prefix?)` | 在指定数据域执行全文正则搜索：`scope` ∈ operators / enemies / stages / items / building_skills / skills / modes（`path_prefix` 仅适用于 `modes`；基建/战斗技能支持跨干员反查） |
 | `search_stories(pattern, character?, line_type?, context_lines?, max_results?, event_id?)` | 在剧情对话、旁白和选项中执行全文正则搜索，支持按角色和台词类型过滤 |
 | `list_enemies(threat_level?, limit?, offset?, full?)` | 列出敌方图鉴中所有敌人及其威胁等级和描述 |
 | `get_enemy_info(name, stage_id?)` | 获取指定敌人的详细图鉴资料；传入 `stage_id` 时返回关卡级数值 |
@@ -321,6 +323,8 @@ python -m prts_mcp.server
 | `get_operator_memoirs(name)` | 解析干员密录的 story_key，便于后续 `read_story` 调用 |
 | `find_character_appearances(name, scope?, max_events?)` | 查找角色在哪些章节/活动中开口（对话）或被提及（名字子串） |
 | `find_speakers_in(event_id)` | 列出指定活动中所有发言角色及其对话行数 |
+| `list_modes(path?, limit?, offset?)` | 浏览子玩法虚拟目录树（集成战略、卫戍协议等），返回子目录/条目规范路径与分页信息 |
+| `get_mode_entry(path)` | 按精确规范路径读取单个子玩法条目的结构化详情、强化变体与核验后的跨工具关联 |
 | `operator_artwork(operator_name, action, artwork_id?, variant?)` | 列出干员立绘/时装（本地模式附带皮肤系列/获取方式等元数据）并获取图片变体（base64）；默认走 MediaWiki，`LOCAL_IMAGE=true` 时使用 AKDP 本地资产 |
 
 `get_operator_basic_info(name)` 默认返回干员基础档案（`action="basic"`）。传入 `action="skills"` 可查询技能 Lv1–7 与专精效果；传入 `action="stats"` 可查询各精英阶段 Lv1/满级面板及信赖、潜能加成。如需查询特定等级面板，请同时传入 `phase`（0–2）与 `level`，例如 `get_operator_basic_info("阿米娅", action="stats", phase=2, level=40)`。`phase` 与 `level` 仅在 `action="stats"` 下有效，每次调用只返回对应 `action` 的内容。
@@ -335,7 +339,7 @@ python -m prts_mcp.server
 
 | 变量 | 默认值 | 说明 |
 |----------|---------|-------------|
-| `IMAGES_ENABLED` | `true` | 主开关；设为 `false` 时不注册 `operator_artwork`（工具数 24 → 23）。 |
+| `IMAGES_ENABLED` | `true` | 主开关；设为 `false` 时不注册 `operator_artwork`（工具数 26 → 25）。 |
 | `LOCAL_IMAGE` | `false` | `false` = 从 PRTS MediaWiki 按需拉取（无需预先同步全量资产，但请求图片时仍会产生网络下载）；`true` = 后台同步 AKDP 本地 PNG 资产包（GB 量级）。 |
 | `PRTS_IMAGE_CACHE` | `true` | MediaWiki 图片的内存 LRU 缓存（上限 256 MiB）；仅在 `LOCAL_IMAGE=false` 时生效。 |
 | `ORIGINAL_IMAGE` | `false` | 额外同步原图分辨率分片；仅在 `LOCAL_IMAGE=true` 时生效。 |

@@ -50,9 +50,9 @@ PRTS-MCP 提供 **24 个 MCP 工具**（当 `IMAGES_ENABLED=false` 时为 23 个
 - **正查关卡与出场敌人**：`list_stages` → `get_stage_info(stage_id="main_00-01")` 查看关卡描述与掉落；再调 `get_stage_enemies(stage_id="main_00-01")` 查看该关卡**实际刷出**的敌人及其在该关卡等级覆盖后的真实战斗数值。
 - **反查敌人图鉴与登场关卡**：`get_enemy_info(name="源石虫", stage_id="main_00-01")` 查看敌方能力与关卡级属性；`get_enemy_appearances(name="源石虫")` 反查该敌人在哪些关卡中实际登场。
 - **物品与材料考据**：`list_items(category="MATERIAL")` 浏览分类列表，`get_item_info(name="固源岩")` 获取物品背景描述、用途、掉落关卡与基建配方。
-- **六域全文正则反查（`search`）**：
-  - `scope` 支持 `operators`、`enemies`、`stages`、`items`、`building_skills`、`skills` 六个数据域；
-  - 例如想找“哪些干员的战斗技能带有‘脆弱’或‘停顿’效果”，可直接调用 `search(scope="skills", pattern="脆弱|停顿")`；想找“制造站源石碎片加成”，可调用 `search(scope="building_skills", pattern="源石碎片")`。
+- **七域全文正则反查（`search`）**：
+  - `scope` 支持 `operators`、`enemies`、`stages`、`items`、`building_skills`、`skills`、`modes` 七个数据域；
+  - 例如想找“哪些干员的战斗技能带有‘脆弱’或‘停顿’效果”，可直接调用 `search(scope="skills", pattern="脆弱|停顿")`；想找“制造站源石碎片加成”，可调用 `search(scope="building_skills", pattern="源石碎片")`；想查子玩法条目可配合 `path_prefix` 缩小范围（见下方工作流六）。
 
 ### 工作流五：查看干员立绘与时装（`operator_artwork`）
 **适用场景**：查看干员精英化立绘、升变形态或时装皮肤，获取皮肤系列、简介与图片。
@@ -60,9 +60,16 @@ PRTS-MCP 提供 **24 个 MCP 工具**（当 `IMAGES_ENABLED=false` 时为 23 个
 1. **第一步必调 `action="list"`**：`operator_artwork(operator_name="阿米娅", action="list")`，获取该干员所有立绘与时装的元数据及不透明令牌 `artwork_id`（请勿自行拼造 `artwork_id`）。
 2. **第二步调 `action="get"`**：将上一步返回的 `artwork_id` 原样传入 `operator_artwork(operator_name="阿米娅", action="get", artwork_id="...", variant="large")` 获取图片（默认 `large` 最大 1024px，`preview` 最大 256px）。
 
+### 工作流六：子玩法资料探索（集成战略与卫戍协议）
+**适用场景**：查阅集成战略六常驻主题的藏品、强化变体、结局与手记、战术分队、月度小队、事件场景及主题独有机制（如萨米密文板/坍缩范式、界园通宝/岁时、黑流树海天气/引擎配件），或对比卫戍协议不同赛季的盟约、策略、调配干员与装备。
+
+1. **逐层浏览目录（`list_modes`）**：不传 `path` 列出已挂载玩法（`/integrated_strategies`、`/stronghold_protocol`），再逐级展开主题/赛季与分类目录（如 `list_modes(path="/integrated_strategies/rogue_3/relic")`）。
+2. **关键词与别名定位（`search`）**：调用 `search(scope="modes", pattern="傀影.*残破合影")` 或带路径过滤的 `search(scope="modes", pattern="炎", path_prefix="/stronghold_protocol/act2autochess")`，获取规范 `path`。
+3. **读取详情与跨工具跳转（`get_mode_entry`）**：将上一步返回的精确 `path` 传入 `get_mode_entry`，读取结构化详情、强化变体及经当前数据快照核验的跨工具关联（如跳转 `read_story` 读结局/月度小队通讯、`get_operator_basic_info` 查干员、`get_stage_info` 查基础关卡）。
+
 ---
 
-## 2. 全部 24 个工具参数示例速查表
+## 2. 全部 26 个工具参数示例速查表
 
 下表提供每个工具及主要 `action` 分支的标准 JSON 调用参数，可直接用于测试或参考（完整 JSON Schema 见仓库 [`contracts/tool-declarations.json`](../../contracts/tool-declarations.json)）：
 
@@ -93,8 +100,10 @@ PRTS-MCP 提供 **24 个 MCP 工具**（当 `IMAGES_ENABLED=false` 时为 23 个
 | `get_story_summary` | `{"story_key": "activities/act31side/level_act31side_01_beg"}` | 本地剧情包：获取单章剧情长摘要或官方简介 |
 | `read_story` | `{"story_key": "activities/act31side/level_act31side_01_beg"}` | 本地剧情包：读取单章完整对话、旁白与分支选项 |
 | `read_activity` | `{"event_id": "act31side", "page": 1, "page_size": 5}` | 本地剧情包：分页读取整个活动的完整剧情台词 |
-| `search` | `{"scope": "skills", "pattern": "脆弱", "max_results": 20}` | 本地游戏表：在 `operators`/`enemies`/`stages`/`items`/`building_skills`/`skills` 中执行正则搜索 |
+| `search` | `{"scope": "modes", "pattern": "地形图", "path_prefix": "/integrated_strategies/rogue_3"}` | 本地游戏表：在 `operators`/`enemies`/`stages`/`items`/`building_skills`/`skills`/`modes` 中执行正则搜索（`path_prefix` 仅用于 `modes`） |
 | `search_stories` | `{"pattern": "黍", "event_id": "act31side", "context_lines": 1}` | 本地剧情包：在剧情台词中执行正则搜索（支持按 `character` 与 `line_type` 过滤） |
+| `list_modes` | `{"path": "/integrated_strategies/rogue_3/relic", "limit": 20}` | 本地游戏表：浏览子玩法虚拟目录树（集成战略、卫戍协议等），不传 `path` 列出根目录 |
+| `get_mode_entry` | `{"path": "/integrated_strategies/rogue_3/relic/rogue_3_relic_legacy_16"}` | 本地游戏表：按精确路径读取子玩法条目详情、强化变体与核验后的跨工具关联 |
 | `operator_artwork` | `{"operator_name": "阿米娅", "action": "list"}` | MediaWiki 或本地立绘：列出立绘/时装及 `artwork_id`，随后传给 `action="get"` |
 
 ---

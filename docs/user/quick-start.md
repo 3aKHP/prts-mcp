@@ -3,7 +3,7 @@
 本文面向在本地使用 Claude Desktop、Claude Code、Roo Code / Cline、Cursor、OpenAI Codex CLI、Chatbox 等 MCP 客户端的创作者与普通用户，介绍如何用最少配置接入 PRTS-MCP。
 
 - **第一次接触 Agent 或 MCP？** 建议先花 3 分钟阅读[Agent 与 MCP 零基础入门指南](mcp-and-agent-basics.md)，了解工具调用原理、客户端选型与基本操作。
-- 接入后如何高效组合使用 24 个工具，请参阅[工具使用与同人创作工作流指南](tools-guide.md)。
+- 接入后如何高效组合使用 26 个工具，请参阅[工具使用与同人创作工作流指南](tools-guide.md)。
 - 如果你需要在服务器、NAS 或 Docker 环境中长期托管独立 HTTP 服务、管理大体积本地立绘或配置代理镜像，请参阅运维文档：[服务端部署与容器运维指南](../admin/deployment.md)。
 
 > **版本说明**：当前公开稳定版为 `3.2.4`，以下示例固定该版本号。如需继续使用 2.8.x，请改用 `prts-mcp-ts@lts-2.8`、`ghcr.io/3akhp/prts-mcp:2` 或 `pip install 'prts-mcp>=2.8,<2.9'`。
@@ -173,7 +173,7 @@ MCP 生态目前并存两代协议通信方式：
 
 | 设置项 | 默认行为 | 何时调整 |
 | --- | --- | --- |
-| **隐藏立绘工具（`IMAGES_ENABLED`）** | `true`（加载全部 24 个工具） | 若你的客户端或模型不支持查看图片，或希望节省 1 个工具 Schema 上下文，可在 `env` 中设 `"IMAGES_ENABLED": "false"`（工具数变为 23 个）。 |
+| **隐藏立绘工具（`IMAGES_ENABLED`）** | `true`（加载全部 26 个工具） | 若你的客户端或模型不支持查看图片，或希望节省 1 个工具 Schema 上下文，可在 `env` 中设 `"IMAGES_ENABLED": "false"`（工具数变为 25 个）。 |
 | **结构化输出通道（`PRTS_OUTPUT_CHANNEL`）** | `content`（返回高密度 Markdown 文本，最省 Prompt Token） | 若客户端专门消费 MCP 原生 `structuredContent` JSON，可设为 `structured` 或 `both`；HTTP 客户端也可直接在 URL 后追加 `?output_channel=structured` 或传请求头 `x-prts-output-channel`（不同客户端连接可各自独立指定）。 |
 
 完整的服务端环境变量列表请参阅运维文档：[环境变量完整参考](../admin/environment-variables.md)。
