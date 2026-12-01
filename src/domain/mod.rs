@@ -11,6 +11,7 @@ pub mod enemy_stats;
 pub mod item;
 pub mod level_parser;
 pub mod messages;
+pub mod modes;
 pub mod operator;
 pub mod operator_stats;
 pub mod search;

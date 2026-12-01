@@ -1,0 +1,17 @@
+{
+ "name": "get_mode_entry",
+ "description": "读取指定子玩法条目的详情，如藏品效果、结局手记或赛季关卡权重。 返回该主题或赛季的条目数据及关联链接。 可用 list_modes 或 search(scope=modes) 获取条目路径。",
+ "inputSchema": {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+   "path": {
+    "type": "string",
+    "description": "条目的精确路径，如 /integrated_strategies/rogue_3/relic/rogue_3_relic_legacy_16。"
+   }
+  },
+  "required": [
+   "path"
+  ]
+ }
+}
