@@ -17,6 +17,7 @@ use zip::{write::SimpleFileOptions, ZipWriter};
 
 const ROGUE_TABLE: &str = "roguelike_topic_table.json";
 const ACTIVITY_TABLE: &str = "activity_table.json";
+const CHARACTER_TABLE: &str = "character_table.json";
 const STAGE_TABLE: &str = "stage_table.json";
 const MIZUKI_ENDING: &str = "/integrated_strategies/rogue_2/ending/ro2_ending_1";
 const AVG_ID: &str = "Obt/Roguelike/RO2/level_rogue2_ending_1";
@@ -37,7 +38,7 @@ impl Fixture {
         fs::create_dir_all(fixture.excel_dir()).unwrap();
         // The JSON snapshot resolver checks these files before exposing Excel.
         for name in [
-            "character_table.json",
+            CHARACTER_TABLE,
             "handbook_info_table.json",
             "charword_table.json",
             "story_review_table.json",
@@ -84,6 +85,25 @@ impl Fixture {
         }
         for (path, contents) in excel {
             insert_source(&db, "excel", path, contents);
+            if *path == CHARACTER_TABLE {
+                // Basic-info dispatch uses the derived name and entity indexes.
+                let characters: Value = serde_json::from_str(contents).unwrap();
+                for (ordinal, (id, data)) in characters.as_object().unwrap().iter().enumerate() {
+                    let ordinal = ordinal as i64;
+                    if let Some(name) = data["name"].as_str().filter(|_| id.starts_with("char_")) {
+                        db.execute(
+                            "INSERT INTO names VALUES ('character_table',?,?,?)",
+                            params![name, id, ordinal],
+                        )
+                        .unwrap();
+                    }
+                    db.execute(
+                        "INSERT INTO entities VALUES ('character_table','',?,?,?,NULL)",
+                        params![id, ordinal, data.to_string()],
+                    )
+                    .unwrap();
+                }
+            }
         }
         for (id, contents) in stories {
             insert_source(&db, "story", &story_zip_path(id), contents);
@@ -193,7 +213,7 @@ fn roguelike() -> Value {
         "hasAvg": true, "avgId": AVG_ID, "clientEndbookItemDatas": [
             {"endBookId": "note_1", "endbookName": "十字路口", "unlockDesc": "需要触发某个故事", "textId": PRESENT_NOTE},
             {"endBookId": "note_2", "endbookName": "窃取神迹", "unlockDesc": "见证3次结局", "textId": MISSING_NOTE},
-            {"endBookId": "note_3", "endbookName": "空链接", "unlockDesc": "", "textId": ""}
+            {"endBookId": "note_3", "endbookName": "空链接", "unlockDesc": "", "textId": " \t "}
         ]
     }}}});
     table
@@ -575,10 +595,442 @@ async fn mizuki_ending_joins_endbook_and_verifies_case_exact_stories() {
 }
 
 #[tokio::test]
+async fn tactical_squads_join_band_refs_and_disambiguate_upgrades() {
+    let mut source = roguelike();
+    let sarkaz = &mut source["details"]["rogue_4"];
+    sarkaz["items"] = json!({
+        "first": {"id":"base","type":"BAND","name":"指挥分队","usage":"初始效果"},
+        "second": {"id":"advanced","type":"BAND","name":"指挥分队","usage":"<b>强化效果</b>"},
+        "third": {"id":"other","type":"BAND","name":"其他分队"},
+        "fourth": {"id":"z_advanced","type":"BAND","name":"指挥分队"},
+        "fifth": {"id":"a_further","type":"BAND","name":"指挥分队"}
+    });
+    sarkaz["bandRef"] = json!({
+        "a": {"itemId":"a_further","normalBandId":"base","bandLevel":2},
+        "b": {"itemId":"z_advanced","normalBandId":"base","bandLevel":1},
+        "c": {"itemId":"base","normalBandId":"base","bandLevel":0},
+        "d": {"itemId":"advanced","normalBandId":"base","bandLevel":1}
+    });
+    let fixture = Fixture::new(&[(ROGUE_TABLE, &source.to_string())], &[]);
+    let path = "/integrated_strategies/rogue_4/squad";
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let listing = call(&app, "list_modes", json!({"path":path})).await;
+        let items = &structured(&listing)["items"];
+        assert_eq!(items[0]["subtitle"], "萨卡兹的无终奇语 · Lv.2");
+        assert_eq!(items[1]["subtitle"], "萨卡兹的无终奇语 · Lv.1");
+        assert_eq!(items[1]["name"], "指挥分队");
+        assert_eq!(items[2]["name"], "指挥分队");
+        assert_eq!(items[2]["subtitle"], "萨卡兹的无终奇语");
+        assert!(content(&listing).contains("萨卡兹的无终奇语 · Lv.1"));
+        let search = call(
+            &app,
+            "search",
+            json!({"scope":"modes","pattern":r"IS#4.*战术分队.*指挥分队 advanced Lv\.1 · 强化效果"}),
+        )
+        .await;
+        let result = &structured(&search)["results"][0];
+        assert_eq!(structured(&search)["total"], 1);
+        assert_eq!(result["path"], items[1]["path"]);
+        assert_eq!(result["name"], "指挥分队");
+        assert_eq!(result["text"], "Lv.1 · 强化效果");
+
+        let advanced = call(&app, "get_mode_entry", json!({"path":result["path"]})).await;
+        let variants = structured(&advanced)["variants"].as_array().unwrap();
+        assert_eq!(variants.len(), 4);
+        for (variant, (id, level)) in variants.iter().zip([
+            ("base", 0),
+            ("advanced", 1),
+            ("z_advanced", 1),
+            ("a_further", 2),
+        ]) {
+            assert_eq!(variant["id"], id);
+            assert_eq!(variant["band_level"], level);
+            assert_eq!(variant["path"], format!("{path}/{id}"));
+            let entry = call(&app, "get_mode_entry", json!({"path":variant["path"]})).await;
+            assert_eq!(structured(&entry)["band_level"], level);
+            assert_eq!(structured(&entry)["variants"], json!(variants));
+        }
+        let other = call(
+            &app,
+            "get_mode_entry",
+            json!({"path":format!("{path}/other")}),
+        )
+        .await;
+        assert_eq!(structured(&other)["band_level"], Value::Null);
+        assert!(structured(&other).get("variants").is_none());
+    }
+}
+
+#[tokio::test]
+async fn monthly_squads_verify_operator_and_chat_targets() {
+    const CHAT: &str = "Obt/Rogue/rogue_3/MonthRecord/month_record_rogue_3_1_1";
+    const MISSING_CHAT: &str = "Obt/Rogue/rogue_3/MonthRecord/month_record_rogue_3_1_2";
+    const PATH: &str = "/integrated_strategies/rogue_3/monthly_squad/month_team_1";
+    let mut source = roguelike();
+    let sami = &mut source["details"]["rogue_3"];
+    sami["monthSquad"] = json!({"key": {
+        "id":"month_team_1","teamName":"探足","teamSubName":"雪原探索",
+        "teamYear":"2023","teamMonth":"07","teamDes":"<b>踏足萨米</b>",
+        "zoneId":"zone_1","chatId":"month_chat_rogue_3_1",
+        "teamChars":[
+            {"teamCharId":"char_248_mgllan"},{"teamCharId":"char_missing"},
+            {"teamCharId":"char_unnamed"},{"teamCharId":"token_10001_test"}
+        ]
+    }});
+    sami["archiveComp"]["chat"] = json!({"chat":{"month_chat_rogue_3_1":{"chatItemList":[
+        {"floor":1,"chatZoneId":"zone_1","chatDesc":"<b>经年的雪</b>","chatStoryId":CHAT},
+        {"floor":3,"chatZoneId":"zone_3","chatDesc":null,"chatStoryId":MISSING_CHAT},
+        {"floor":5,"chatStoryId":""},
+        {"floor":6,"chatStoryId":null}
+    ]}}});
+    let source = source.to_string();
+    let fixture = Fixture::new(
+        &[
+            (ROGUE_TABLE, &source),
+            (
+                CHARACTER_TABLE,
+                r#"{
+                    "char_248_mgllan":{"name":"麦哲伦","displayNumber":"RL01"},
+                    "char_unnamed":{"name":""},
+                    "token_10001_test":{"name":"测试召唤物"}
+                }"#,
+            ),
+        ],
+        &[(CHAT, STORY), (&MISSING_CHAT.to_ascii_lowercase(), STORY)],
+    );
+    let without_data = Fixture::new(&[(ROGUE_TABLE, &source)], &[]);
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let search = call(
+            &app,
+            "search",
+            json!({"scope":"modes","pattern":"IS#3.*月度小队.*探足.*month_team_1 踏足萨米"}),
+        )
+        .await;
+        assert_eq!(paths(&structured(&search)["results"]), [PATH]);
+        let cached_datasets = app.snapshot().datasets.len();
+        let result = call(&app, "get_mode_entry", json!({"path":PATH})).await;
+        if backend == "sqlite" {
+            assert_eq!(app.snapshot().datasets.len(), cached_datasets);
+        }
+        let entry = structured(&result);
+        assert_eq!(entry["id"], "month_team_1");
+        assert_eq!(entry["name"], "探足");
+        assert_eq!(entry["sub_name"], "雪原探索");
+        assert_eq!(entry["year"], "2023");
+        assert_eq!(entry["month"], "07");
+        assert_eq!(entry["description"], "<b>踏足萨米</b>");
+        assert_eq!(entry["zone_id"], "zone_1");
+        assert_eq!(entry["chat_id"], "month_chat_rogue_3_1");
+        assert_eq!(
+            entry["operators"],
+            json!([
+                "char_248_mgllan",
+                "char_missing",
+                "char_unnamed",
+                "token_10001_test"
+            ])
+        );
+        assert_eq!(entry["chats"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            entry["chats"][0],
+            json!({
+                "floor":1,"chat_zone_id":"zone_1","chat_desc":"<b>经年的雪</b>","chat_story_id":CHAT
+            })
+        );
+        assert!(!content(&result).contains("<b>"));
+        let links = entry["links"].as_array().unwrap();
+        assert_eq!(links.len(), 6);
+        assert_eq!(
+            links[0],
+            json!({
+                "relation":"squad_operator","tier":"direct","target_id":"char_248_mgllan","label":"麦哲伦",
+                "target":{"tool":"get_operator_basic_info","args":{"name":"麦哲伦"}}
+            })
+        );
+        for (link, id) in links[1..3].iter().zip(["char_missing", "char_unnamed"]) {
+            assert_eq!(
+                *link,
+                json!({"relation":"squad_operator","tier":"direct","target_id":id})
+            );
+        }
+        assert_eq!(
+            links[3],
+            json!({
+                "relation":"squad_operator","tier":"direct","target_id":"token_10001_test","label":"测试召唤物"
+            })
+        );
+        assert_eq!(
+            links[4],
+            json!({
+                "relation":"monthly_squad_chat","tier":"direct","target_id":CHAT,"label":"第 1 层通讯",
+                "target":{"tool":"read_story","args":{"story_key":CHAT}}
+            })
+        );
+        assert_eq!(
+            links[5],
+            json!({
+                "relation":"monthly_squad_chat","tier":"direct","target_id":MISSING_CHAT,"label":"第 3 层通讯"
+            })
+        );
+
+        let operator = call(
+            &app,
+            "get_operator_basic_info",
+            links[0]["target"]["args"].clone(),
+        )
+        .await;
+        assert_eq!(structured(&operator)["display_number"], "RL01");
+        let story = call(&app, "read_story", links[4]["target"]["args"].clone()).await;
+        assert!(content(&story).contains("测试剧情"));
+
+        let unavailable = call(
+            &without_data.app(backend),
+            "get_mode_entry",
+            json!({"path":PATH}),
+        )
+        .await;
+        let fallback = structured(&unavailable)["links"].as_array().unwrap();
+        assert_eq!(fallback.len(), links.len());
+        for (link, expected) in fallback.iter().zip(links) {
+            assert_eq!(link["target_id"], expected["target_id"]);
+            assert!(link.get("target").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn scenes_fall_back_to_id_and_sort_incoming_choices() {
+    let mut source = roguelike();
+    let sarkaz = &mut source["details"]["rogue_4"];
+    sarkaz["choiceScenes"] = json!({
+        "a":{"id":"scene_ro4_end3_enter","title":"","description":"<b>终末事件</b>"},
+        "b":{"id":"null_title","title":null},
+        "c":{"id":"missing_title"},
+        "d":{"id":"titled","title":"遇见"}
+    });
+    sarkaz["choices"] = json!({
+        "a":{"id":"choice_z","title":"离开","description":null,"nextSceneId":"scene_ro4_end3_enter"},
+        "z":{"id":"choice_a","title":"接近","description":"<i>作出抉择</i>","nextSceneId":"scene_ro4_end3_enter"},
+        "b":{"id":"choice_other","title":"经过","nextSceneId":"titled"},
+        "c":{"id":"choice_terminal","title":"结束","nextSceneId":null}
+    });
+    let fixture = Fixture::new(&[(ROGUE_TABLE, &source.to_string())], &[]);
+    let path = "/integrated_strategies/rogue_4/scene";
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let listing = call(&app, "list_modes", json!({"path":path})).await;
+        let items = structured(&listing)["items"].as_array().unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "missing_title",
+                "null_title",
+                "scene_ro4_end3_enter",
+                "遇见"
+            ]
+        );
+        let search = call(
+            &app,
+            "search",
+            json!({"scope":"modes","pattern":"萨卡兹.*事件场景.*scene_ro4_end3_enter 终末事件"}),
+        )
+        .await;
+        assert_eq!(
+            paths(&structured(&search)["results"]),
+            [format!("{path}/scene_ro4_end3_enter")]
+        );
+        assert_eq!(structured(&search)["results"][0]["text"], "终末事件");
+        let result = call(&app, "get_mode_entry", json!({"path":items[2]["path"]})).await;
+        assert_eq!(structured(&result)["id"], "scene_ro4_end3_enter");
+        assert_eq!(structured(&result)["name"], "scene_ro4_end3_enter");
+        assert_eq!(structured(&result)["title"], "");
+        assert_eq!(structured(&result)["description"], "<b>终末事件</b>");
+        assert_eq!(
+            structured(&result)["incoming_choices"],
+            json!([
+                {"id":"choice_a","title":"接近","description":"<i>作出抉择</i>"},
+                {"id":"choice_z","title":"离开","description":null}
+            ])
+        );
+        assert!(content(&result).contains("接近 · `choice_a` · 作出抉择"));
+        assert!(!content(&result).contains("<b>"));
+        assert!(!content(&result).contains("<i>"));
+        for item in &items[..2] {
+            let empty = call(&app, "get_mode_entry", json!({"path":item["path"]})).await;
+            assert_eq!(structured(&empty)["title"], Value::Null);
+            assert_eq!(structured(&empty)["incoming_choices"], json!([]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn difficulties_use_canonical_mode_and_grade_ids() {
+    let mut source = roguelike();
+    source["details"]["rogue_1"]["difficulties"] = json!([
+        {"modeDifficulty":"NORMAL","grade":0,"equivalentGrade":0,"name":"正式调查",
+         "scoreFactor":1,"canUnlockItem":true,"ruleDesc":"普通规则"},
+        {"modeDifficulty":"EASY","grade":0,"equivalentGrade":0,"name":"古堡观光",
+         "subName":"推荐新手","scoreFactor":0.5,"canUnlockItem":false,"ruleDesc":"<b>简单规则</b>","addDesc":"补充规则"},
+        {"modeDifficulty":"NORMAL","grade":15,"equivalentGrade":15,"name":"正式调查 15",
+         "scoreFactor":2,"canUnlockItem":true,"ruleDesc":"高级规则"}
+    ]);
+    let fixture = Fixture::new(&[(ROGUE_TABLE, &source.to_string())], &[]);
+    let path = "/integrated_strategies/rogue_1/difficulty";
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let listing = call(&app, "list_modes", json!({"path":path})).await;
+        assert_eq!(
+            paths(&structured(&listing)["items"]),
+            ["easy_0", "normal_0", "normal_15"].map(|id| format!("{path}/{id}"))
+        );
+        let search = call(
+            &app,
+            "search",
+            json!({"scope":"modes","pattern":"IS#1.*难度等级.*古堡观光 easy_0 推荐新手 简单规则 补充规则"}),
+        )
+        .await;
+        assert_eq!(
+            paths(&structured(&search)["results"]),
+            [format!("{path}/easy_0")]
+        );
+        let result = call(
+            &app,
+            "get_mode_entry",
+            json!({"path":format!("{path}/easy_0")}),
+        )
+        .await;
+        let entry = structured(&result);
+        assert_eq!(entry["id"], "easy_0");
+        assert_eq!(entry["mode_difficulty"], "EASY");
+        assert_eq!(entry["grade"], 0);
+        assert_eq!(entry["equivalent_grade"], 0);
+        assert_eq!(entry["name"], "古堡观光");
+        assert_eq!(entry["sub_name"], "推荐新手");
+        assert_eq!(entry["score_factor"], 0.5);
+        assert_eq!(entry["can_unlock_item"], false);
+        assert_eq!(entry["rule_desc"], "<b>简单规则</b>");
+        assert_eq!(entry["add_desc"], "补充规则");
+        assert!(content(&result).contains("规则：简单规则"));
+    }
+}
+
+#[tokio::test]
+async fn item_categories_mount_conditionally_and_relics_join_archive() {
+    let mut source = roguelike();
+    source["details"]["rogue_1"]["archiveComp"]["relic"]["relic"] = json!({
+        "other_key":{"relicId":"rogue_1_relic_a05","orderId":"001","isSpRelic":false},
+        "not_an_item":{"orderId":"002","isSpRelic":true}
+    });
+    source["details"]["rogue_2"]["archiveComp"]["relic"]["relic"] = json!({
+        "rogue_2_relic_fight_4":{"relicId":"","orderId":"002","isSpRelic":true}
+    });
+    let cases = [
+        ("rogue_1", "CAPSULE", "play", "剧目", Some("Play"), "凯旋颂"),
+        (
+            "rogue_3",
+            "EXPLORE_TOOL",
+            "explore_tool",
+            "探索道具",
+            None,
+            "密文板",
+        ),
+        (
+            "rogue_6",
+            "ACTIVE_TOOL",
+            "support_item",
+            "支援道具",
+            Some("Support Item"),
+            "便携补给",
+        ),
+    ];
+    for (topic, kind, _, _, _, name) in cases {
+        source["details"][topic]["items"]["test_item"] = json!({
+            "id":"test_item","name":name,"type":kind,"rarity":"NORMAL","subType":"NONE",
+            "usage":"<b>道具效果</b>","description":"道具描述","unlockCondDesc":"解锁条件"
+        });
+    }
+    let fixture = Fixture::new(&[(ROGUE_TABLE, &source.to_string())], &[]);
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        for i in 1..=6 {
+            let topic = format!("rogue_{i}");
+            let path = format!("/integrated_strategies/{topic}");
+            let listing = call(&app, "list_modes", json!({"path":path})).await;
+            let items = structured(&listing)["items"].as_array().unwrap();
+            assert_eq!(items.len(), if [1, 3, 6].contains(&i) { 3 } else { 2 });
+            for (case_topic, _, category, label, subtitle, name) in cases {
+                let dir_path = format!("{path}/{category}");
+                let directory = items.iter().find(|item| item["path"] == dir_path);
+                if case_topic != topic {
+                    assert!(directory.is_none(), "{dir_path}");
+                    continue;
+                }
+                let directory = directory.unwrap();
+                assert_eq!(directory["name"], label);
+                assert_eq!(directory["subtitle"].as_str(), subtitle);
+                assert_eq!(directory["count"], 1);
+                let search = call(
+                    &app,
+                    "search",
+                    json!({"scope":"modes","pattern":format!("IS#{i}.*{label}.*{name} test_item 道具效果")}),
+                )
+                .await;
+                let results = &structured(&search)["results"];
+                assert_eq!(paths(results), [format!("{dir_path}/test_item")]);
+                assert_eq!(results[0]["category"], category);
+                let detail = call(&app, "get_mode_entry", json!({"path":results[0]["path"]})).await;
+                let entry = structured(&detail);
+                assert_eq!(entry["id"], "test_item");
+                assert_eq!(entry["rarity"], "NORMAL");
+                assert_eq!(entry["sub_type"], "NONE");
+                assert_eq!(entry["usage"], "<b>道具效果</b>");
+                assert_eq!(entry["description"], "道具描述");
+                assert_eq!(entry["unlock_cond_desc"], "解锁条件");
+                assert!(content(&detail).contains("效果：道具效果"));
+            }
+        }
+        let relic = call(
+            &app,
+            "get_mode_entry",
+            json!({
+                "path":"/integrated_strategies/rogue_1/relic/rogue_1_relic_a05"
+            }),
+        )
+        .await;
+        assert_eq!(structured(&relic)["order_id"], "001");
+        assert_eq!(structured(&relic)["is_sp_relic"], false);
+        assert!(content(&relic).contains("藏品编号：001"));
+        let fallback = call(
+            &app,
+            "get_mode_entry",
+            json!({"path":"/integrated_strategies/rogue_2/relic/rogue_2_relic_fight_4"}),
+        )
+        .await;
+        assert_eq!(structured(&fallback)["order_id"], "002");
+        assert_eq!(structured(&fallback)["is_sp_relic"], true);
+    }
+}
+
+#[tokio::test]
 async fn roguelike_mount_accepts_null_collections_and_sparse_item_metadata() {
     let mut source = roguelike();
     let phantom = &mut source["details"]["rogue_1"];
-    phantom["difficultyUpgradeRelicGroups"] = Value::Null;
+    for field in [
+        "difficultyUpgradeRelicGroups",
+        "bandRef",
+        "monthSquad",
+        "choiceScenes",
+        "choices",
+        "difficulties",
+    ] {
+        phantom[field] = Value::Null;
+    }
+    phantom["archiveComp"] = json!({"relic":null,"chat":null});
     phantom["items"]["token"] = json!({"id":"token","name":"测试代币","type":"TOKEN"});
     phantom["items"]["null_token"] =
         json!({"id":"null_token","name":"测试代币","type":"TOKEN","rarity":null,"subType":null});
@@ -587,10 +1039,32 @@ async fn roguelike_mount_accepts_null_collections_and_sparse_item_metadata() {
     relic["subType"] = Value::Null;
     source["details"]["rogue_2"]["archiveComp"]["endbook"]["endbook"]["different_dict_key"]
         ["clientEndbookItemDatas"] = Value::Null;
+    source["details"]["rogue_3"]["archiveComp"] =
+        json!({"chat":{"chat":null},"relic":{"relic":null}});
+    source["details"]["rogue_4"]["archiveComp"] = Value::Null;
+    let later_theme = &mut source["details"]["rogue_5"];
+    later_theme["monthSquad"] = json!({"month_team_1":{
+        "id":"month_team_1","teamName":"忆峥嵘","teamChars":null,"chatId":"month_chat_rogue_5_1"
+    }});
+    later_theme["archiveComp"]["chat"] =
+        json!({"chat":{"month_chat_rogue_5_1":{"chatItemList":null}}});
     let fixture = Fixture::new(&[(ROGUE_TABLE, &source.to_string())], &[]);
 
     for backend in BACKENDS {
         let app = fixture.app(backend);
+        let categories = call(
+            &app,
+            "list_modes",
+            json!({"path":"/integrated_strategies/rogue_1"}),
+        )
+        .await;
+        assert_eq!(
+            paths(&structured(&categories)["items"]),
+            [
+                "/integrated_strategies/rogue_1/ending",
+                "/integrated_strategies/rogue_1/relic"
+            ]
+        );
         let listing = call(
             &app,
             "list_modes",
@@ -604,12 +1078,24 @@ async fn roguelike_mount_accepts_null_collections_and_sparse_item_metadata() {
         assert_eq!(data.get("rarity"), Some(&Value::Null));
         assert_eq!(data.get("sub_type"), Some(&Value::Null));
         assert!(data.get("variants").is_none());
+        assert!(data.get("order_id").is_none());
+        assert!(data.get("is_sp_relic").is_none());
         assert!(content(&entry).contains("攻击力 +10%"));
         assert!(!content(&entry).contains("稀有度："));
         assert!(!content(&entry).contains("子类型："));
 
         let ending = call(&app, "get_mode_entry", json!({"path":MIZUKI_ENDING})).await;
         assert_eq!(structured(&ending)["endbook"]["endbook_items"], json!([]));
+        let monthly_squad = call(
+            &app,
+            "get_mode_entry",
+            json!({"path":"/integrated_strategies/rogue_5/monthly_squad/month_team_1"}),
+        )
+        .await;
+        let squad = structured(&monthly_squad);
+        for collection in ["operators", "chats", "links"] {
+            assert_eq!(squad[collection], json!([]));
+        }
     }
 }
 
