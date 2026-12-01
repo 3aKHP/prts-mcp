@@ -8,6 +8,19 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+## [3.3.0-alpha.2] - 2026-12-02
+
+**Pre-release notice**: This is an early preview of the `3.3.0` Minor line built from `next/3.3`. The `3.2.x` stable maintenance line (including the planned `3.2.5` patch) continues independently; this release publishes only to pre-release channels (npm `@next`, Docker `:next`, PyPI `3.3.0a2`, crates.io `3.3.0-alpha.2`, GitHub Pre-release) and does not change default stable installations.
+
+### Added
+
+- Introduce the Gamemode VFS mount-tree architecture and `ModeProvider` plugin layer ([ADR-0024](docs/dev/adr/ADR-0024-gamemode-vfs-architecture.md)), adding `list_modes` and `get_mode_entry` and extending `search` with `scope="modes"` and optional segment-boundary `path_prefix` (tool surface: `24 -> 26`, or `23 -> 25` when `IMAGES_ENABLED=false`).
+- Add **Integrated Strategies** (`/integrated_strategies`) across all 6 permanent themes (`rogue_1`–`rogue_6`):
+  - Shared categories: `relic` (with `difficultyUpgradeRelicGroups` upgrade variants and archive order IDs), `ending` (with `endbook` and verified `read_story` links), `squad` (with `bandRef` upgrade levels), `monthly_squad` (with verified `get_operator_basic_info` and `read_story` links), `scene` (with `incoming_choices`), `difficulty`, `support_item`, `explore_tool` (`rogue_3`), and `play` (`rogue_1`), plus player alias search (`傀影`, `水月`, `萨米`, `萨卡兹`, `界园`, `黑流树海`, `IS#1`–`IS#6`).
+  - Theme-specific mechanism modules gated strictly by upstream `topics[topic_id].moduleTypes`: `light` & `dice` (`rogue_2`); `collapsal_paradigm`, `foldartal` (including `sub_buff` Flairs), & `interference` (`rogue_3`); `thought`, `epoch`, & `node_upgrade` (`rogue_4`); `coin` (aggregated base coins with `gild` & `luck` subdirectories), `wrath`, & `sky_node` (`rogue_5`); `weather` (with `sub` sub-weathers), `scrap`, & `grid_zone` (`rogue_6`).
+- Add **Stronghold Protocol** (`/stronghold_protocol`) across formal `AUTOCHESS_SEASON` seasons (`act1autochess`, `act2autochess`): `stages` (per-season weights/modes + verified `get_stage_info` link), `bonds`, `bands`, `operators` (single-row verified `get_operator_basic_info` links), `garrisons`, `traps` (with golden variant disambiguation), `effects`, `bosses`, and `modes`.
+- Keep Phase 1 storage zero-intrusion on both SQLite (`user_version=1`, no schema or AKDP artifact changes) and JSON backends via per-generation lazy in-memory VFS projections.
+
 ## [3.2.4] - 2026-11-09
 
 ### Changed
