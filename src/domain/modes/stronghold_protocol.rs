@@ -11,8 +11,8 @@ use crate::domain::stage::stages_map;
 
 use super::tree::{ModeDirectory, ModeEntry, ModeTree};
 use super::{
-    read_mode_table, ModeEntryDetail, ModeLink, ModeLinkTarget, ModeNodeSummary, ModeProvider,
-    ModeSearchRecord, MountedMode,
+    deserialize_null_default, read_mode_table, ModeEntryDetail, ModeLink, ModeLinkTarget,
+    ModeNodeSummary, ModeProvider, ModeSearchRecord, MountedMode,
 };
 
 pub(super) struct StrongholdProtocol;
@@ -57,7 +57,7 @@ impl ModeProvider for StrongholdProtocol {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ActivityTable {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     basic_info: BTreeMap<String, ActivityInfo>,
     activity: Option<ActivityBlocks>,
 }
@@ -77,7 +77,7 @@ struct ActivityBlocks {
 #[serde(rename_all = "camelCase")]
 struct Season {
     stage_datas_dict: BTreeMap<String, StageData>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     mode_data_dict: BTreeMap<String, ModeData>,
 }
 
@@ -123,7 +123,9 @@ impl StrongholdProtocol {
                     let name = season
                         .mode_data_dict
                         .get(&id)
-                        .and_then(|mode| mode.name.clone());
+                        .and_then(|mode| mode.name.as_deref())
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned);
                     StageMode { id, name }
                 })
                 .collect();
@@ -152,6 +154,10 @@ impl StrongholdProtocol {
 
 impl Stage {
     fn summary(&self) -> String {
+        let weight = format!("权重：{}", self.weight);
+        if self.modes.is_empty() {
+            return weight;
+        }
         let modes = self
             .modes
             .iter()
@@ -161,7 +167,7 @@ impl Stage {
             })
             .collect::<Vec<_>>()
             .join("、");
-        format!("权重：{} · 模式：{modes}", self.weight)
+        format!("{weight} · 模式：{modes}")
     }
 }
 

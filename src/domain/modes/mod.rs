@@ -8,12 +8,13 @@ mod tree;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::app::DataView;
 use crate::storage::{JsonStore, StoreError};
 
+pub(crate) use search::mode_search_warning_summary;
 pub use search::{build_mode_search, render_mode_search};
 
 pub trait ModeProvider: Send + Sync {
@@ -183,6 +184,15 @@ fn valid_segment(segment: &str) -> bool {
         && !segment.bytes().any(|byte| byte.is_ascii_control())
 }
 
+/// Upstream can represent an empty optional collection as null.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 fn load_mount(
     view: &DataView,
     provider: &dyn ModeProvider,
@@ -344,8 +354,12 @@ pub fn render_mode_entry(data: &ModeEntryDetail) -> String {
 
 fn append_mount_warnings(markdown: &mut String, errors: &[MountError]) {
     for error in errors {
-        let _ = write!(markdown, "\n\n> 警告 `{}`：{}", error.path, error.message);
+        append_mount_warning(markdown, &error.path, &error.message);
     }
+}
+
+fn append_mount_warning(markdown: &mut String, path: &str, message: &str) {
+    let _ = write!(markdown, "\n\n> 警告 `{path}`：{message}");
 }
 
 #[cfg(test)]

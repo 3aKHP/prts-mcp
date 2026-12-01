@@ -575,6 +575,70 @@ async fn mizuki_ending_joins_endbook_and_verifies_case_exact_stories() {
 }
 
 #[tokio::test]
+async fn roguelike_mount_accepts_null_collections_and_sparse_item_metadata() {
+    let mut source = roguelike();
+    let phantom = &mut source["details"]["rogue_1"];
+    phantom["difficultyUpgradeRelicGroups"] = Value::Null;
+    phantom["items"]["token"] = json!({"id":"token","name":"测试代币","type":"TOKEN"});
+    phantom["items"]["null_token"] =
+        json!({"id":"null_token","name":"测试代币","type":"TOKEN","rarity":null,"subType":null});
+    let relic = &mut phantom["items"]["rogue_1_relic_a05"];
+    relic.as_object_mut().unwrap().remove("rarity");
+    relic["subType"] = Value::Null;
+    source["details"]["rogue_2"]["archiveComp"]["endbook"]["endbook"]["different_dict_key"]
+        ["clientEndbookItemDatas"] = Value::Null;
+    let fixture = Fixture::new(&[(ROGUE_TABLE, &source.to_string())], &[]);
+
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let listing = call(
+            &app,
+            "list_modes",
+            json!({"path":"/integrated_strategies/rogue_1/relic"}),
+        )
+        .await;
+        let relic_path = "/integrated_strategies/rogue_1/relic/rogue_1_relic_a05";
+        assert_eq!(paths(&structured(&listing)["items"]), [relic_path]);
+        let entry = call(&app, "get_mode_entry", json!({"path":relic_path})).await;
+        let data = structured(&entry);
+        assert_eq!(data.get("rarity"), Some(&Value::Null));
+        assert_eq!(data.get("sub_type"), Some(&Value::Null));
+        assert!(data.get("variants").is_none());
+        assert!(content(&entry).contains("攻击力 +10%"));
+        assert!(!content(&entry).contains("稀有度："));
+        assert!(!content(&entry).contains("子类型："));
+
+        let ending = call(&app, "get_mode_entry", json!({"path":MIZUKI_ENDING})).await;
+        assert_eq!(structured(&ending)["endbook"]["endbook_items"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn ending_without_avg_omits_story_link_but_keeps_note_links() {
+    let mut source = roguelike();
+    let mizuki = &mut source["details"]["rogue_2"];
+    mizuki["endings"]["upstream_dict_key"] = json!({"id":"ro2_ending_1","name":"平凡即是喜乐"});
+    mizuki["archiveComp"]["endbook"]["endbook"]["different_dict_key"]["hasAvg"] = json!(false);
+    let fixture = Fixture::new(
+        &[(ROGUE_TABLE, &source.to_string())],
+        &[(AVG_ID, STORY), (PRESENT_NOTE, STORY)],
+    );
+
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let ending = call(&app, "get_mode_entry", json!({"path":MIZUKI_ENDING})).await;
+        let data = structured(&ending);
+        assert_eq!(data["endbook"]["has_avg"], false);
+        assert_eq!(data["endbook"]["avg_id"], AVG_ID);
+        let links = data["links"].as_array().unwrap();
+        assert_eq!(links.len(), 2);
+        assert!(links.iter().all(|link| link["relation"] == "endbook_note"));
+        assert_eq!(links[0]["target"]["tool"], "read_story");
+        assert!(content(&ending).contains(" · 水月与深蓝之树\n\n## 结局手记 · 平凡即是喜乐"));
+    }
+}
+
+#[tokio::test]
 async fn stronghold_preserves_season_weights_and_verifies_stage_targets() {
     let fixture = full_fixture(&[]);
     for backend in BACKENDS {
@@ -652,6 +716,45 @@ async fn stronghold_preserves_season_weights_and_verifies_stage_targets() {
         )
         .await;
         assert!(content(&excluded).contains("未找到玩法路径"));
+    }
+}
+
+#[tokio::test]
+async fn stronghold_handles_null_collections_and_empty_mode_metadata() {
+    let mut source = stronghold();
+    source["basicInfo"] = Value::Null;
+    let seasons = &mut source["activity"]["AUTOCHESS_SEASON"];
+    seasons["act1autochess"]["modeDataDict"] = Value::Null;
+    seasons["act1autochess"]["stageDatasDict"]["act1autochess_m02"]["mode"] = json!([]);
+    seasons["act2autochess"]["modeDataDict"]["mode_training_1"]["name"] = json!("");
+    let fixture = Fixture::new(&[(ACTIVITY_TABLE, &source.to_string())], &[]);
+
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let listing = call(&app, "list_modes", json!({"path":"/stronghold_protocol"})).await;
+        assert_eq!(
+            structured(&listing)["items"][0]["name"],
+            "卫戍协议 (act1autochess)"
+        );
+        let cases = [
+            (
+                "act1autochess",
+                "act1autochess_m01",
+                json!([{"id":"mode_training_1"},{"id":"mode_unlisted"}]),
+            ),
+            (
+                "act2autochess",
+                "act1autochess_m01",
+                json!([{"id":"mode_training_1"}]),
+            ),
+            ("act1autochess", "act1autochess_m02", json!([])),
+        ];
+        for (season, stage_id, modes) in cases {
+            let path = format!("/stronghold_protocol/{season}/stages/{stage_id}");
+            let entry = call(&app, "get_mode_entry", json!({"path":path})).await;
+            assert_eq!(structured(&entry)["modes"], modes);
+            assert_eq!(content(&entry).contains(" · 模式："), modes != json!([]));
+        }
     }
 }
 
@@ -803,7 +906,10 @@ async fn corrupt_mounts_warn_at_root_and_error_on_direct_access() {
                 assert!(result.get("structuredContent").is_none());
                 assert_eq!(content(&result), error);
             }
-            let search = call(&app, "search", json!({"scope":"modes","pattern":"."})).await;
+            let search = dispatch(&app, "search", json!({"scope":"modes","pattern":"."})).await;
+            let summary = search.render(OutputChannel::Structured);
+            assert!(content(&summary).ends_with(&format!("> 警告 `{broken}`：{error}")));
+            let search = search.render(OutputChannel::Both);
             assert!(structured(&search)["total"].as_u64().unwrap() > 0);
             assert_eq!(structured(&search)["errors"], json!(errors));
             assert_eq!(app.snapshot().datasets.len(), 1);

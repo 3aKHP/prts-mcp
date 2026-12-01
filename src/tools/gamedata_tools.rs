@@ -10,7 +10,9 @@ use serde_json::Value;
 use super::output::ToolOutcome;
 use super::zodish::{validation_error, Args};
 use super::{AppHandle, DispatchResult};
-use crate::domain::{enemy, item, operator, operator_stats, search, skill, stage, stage_enemy};
+use crate::domain::{
+    enemy, item, modes, operator, operator_stats, search, skill, stage, stage_enemy,
+};
 
 fn invalid_args(tool: &str, joined: String) -> DispatchResult {
     DispatchResult::Outcome(ToolOutcome::error_text(validation_error(tool, &joined)))
@@ -345,9 +347,14 @@ pub fn search(app: &AppHandle, arguments: &Value) -> DispatchResult {
         max_results,
         path_prefix.as_deref(),
     ) {
-        Ok(data) => {
-            DispatchResult::Outcome(ToolOutcome::structured(search::render_search(&data), data))
-        }
+        Ok(data) => DispatchResult::Outcome(ToolOutcome {
+            summary_override: if scope == "modes" {
+                modes::mode_search_warning_summary(&data)
+            } else {
+                None
+            },
+            ..ToolOutcome::structured(search::render_search(&data), data)
+        }),
         Err(text) => DispatchResult::Outcome(ToolOutcome::text(text)),
     }
 }

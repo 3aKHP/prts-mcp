@@ -14,8 +14,8 @@ use crate::text::sanitizer::strip_html_tags;
 
 use super::tree::{ModeDirectory, ModeEntry, ModeTree};
 use super::{
-    read_mode_table, ModeEntryDetail, ModeLink, ModeLinkTarget, ModeNodeSummary, ModeProvider,
-    ModeSearchRecord, MountedMode,
+    deserialize_null_default, read_mode_table, ModeEntryDetail, ModeLink, ModeLinkTarget,
+    ModeNodeSummary, ModeProvider, ModeSearchRecord, MountedMode,
 };
 
 const SOURCE: &str = "roguelike_topic_table.json";
@@ -91,7 +91,7 @@ struct Topic {
 struct TopicDetails {
     items: BTreeMap<String, Relic>,
     endings: BTreeMap<String, Ending>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     difficulty_upgrade_relic_groups: BTreeMap<String, RelicGroup>,
     archive_comp: Option<Archive>,
 }
@@ -124,8 +124,10 @@ struct Relic {
     name: String,
     #[serde(rename = "type", skip_serializing)]
     item_type: String,
-    rarity: String,
-    sub_type: String,
+    #[serde(default)]
+    rarity: Option<String>,
+    #[serde(default)]
+    sub_type: Option<String>,
     usage: Option<String>,
     description: Option<String>,
     unlock_cond_desc: Option<String>,
@@ -183,7 +185,11 @@ struct Endbook {
     title: String,
     has_avg: bool,
     avg_id: Option<String>,
-    #[serde(rename(deserialize = "clientEndbookItemDatas"))]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        rename(deserialize = "clientEndbookItemDatas")
+    )]
     endbook_items: Vec<EndbookItem>,
 }
 
@@ -380,13 +386,15 @@ fn relic_detail(
     variants: Option<&[RelicVariant]>,
 ) -> ModeEntryDetail {
     let mut fields = json!(relic);
-    let mut body = format!("- 稀有度：{}\n- 子类型：{}", relic.rarity, relic.sub_type);
+    let mut body = String::new();
+    append_text(&mut body, "稀有度", relic.rarity.as_deref());
+    append_text(&mut body, "子类型", relic.sub_type.as_deref());
     append_text(&mut body, "效果", relic.usage.as_deref());
     append_text(&mut body, "描述", relic.description.as_deref());
     append_text(&mut body, "解锁条件", relic.unlock_cond_desc.as_deref());
     if let Some(variants) = variants {
         fields["variants"] = json!(variants);
-        body.push_str("\n\n## 强化变体");
+        append_heading(&mut body, "强化变体");
         for variant in variants {
             let _ = write!(
                 body,
@@ -421,7 +429,11 @@ fn ending_detail(
     if let Some(endbook) = endbook {
         fields["endbook"] = json!(endbook);
         let store = view.story_store();
-        if let Some(id) = endbook.avg_id.as_deref().filter(|id| !id.is_empty()) {
+        if let Some(id) = endbook
+            .avg_id
+            .as_deref()
+            .filter(|id| endbook.has_avg && !id.is_empty())
+        {
             links.push(story_link(
                 store.as_ref(),
                 "ending_story",
@@ -429,7 +441,7 @@ fn ending_detail(
                 Some("结局剧情"),
             ));
         }
-        let _ = write!(body, "\n\n## 结局手记 · {}", endbook.title);
+        append_heading(&mut body, &format!("结局手记 · {}", endbook.title));
         for item in &endbook.endbook_items {
             let _ = write!(body, "\n- {}", item.name);
             if let Some(desc) = item.unlock_desc.as_deref().filter(|desc| !desc.is_empty()) {
@@ -451,6 +463,13 @@ fn ending_detail(
         body,
         links,
     }
+}
+
+fn append_heading(body: &mut String, title: &str) {
+    if !body.is_empty() {
+        body.push_str("\n\n");
+    }
+    let _ = write!(body, "## {title}");
 }
 
 fn append_text(body: &mut String, label: &str, text: Option<&str>) {

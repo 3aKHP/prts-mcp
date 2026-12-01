@@ -8,7 +8,7 @@ use crate::app::DataView;
 use crate::domain::messages;
 use crate::text::{cancellation, regex_compat::JsRegex};
 
-use super::{find_mount, normalize_path, visit_mounts, ModeNodeType};
+use super::{append_mount_warning, find_mount, normalize_path, visit_mounts, ModeNodeType};
 
 pub fn build_mode_search(
     view: &DataView,
@@ -87,13 +87,30 @@ pub fn render_mode_search(data: &Value) -> String {
         }
     }
     if let Some(errors) = data["errors"].as_array() {
-        for error in errors {
-            let path = error["path"].as_str().unwrap_or_default();
-            let message = error["message"].as_str().unwrap_or_default();
-            let _ = write!(markdown, "\n\n> 警告 `{path}`：{message}");
-        }
+        append_search_warnings(&mut markdown, errors);
     }
     markdown
+}
+
+pub(crate) fn mode_search_warning_summary(data: &Value) -> Option<String> {
+    let errors = data["errors"].as_array()?;
+    if errors.is_empty() {
+        return None;
+    }
+    let mut summary = format!(
+        "（结构化结果共 {} 条，详见 structuredContent）",
+        data["total"]
+    );
+    append_search_warnings(&mut summary, errors);
+    Some(summary)
+}
+
+fn append_search_warnings(markdown: &mut String, errors: &[Value]) {
+    for error in errors {
+        let path = error["path"].as_str().unwrap_or_default();
+        let message = error["message"].as_str().unwrap_or_default();
+        append_mount_warning(markdown, path, message);
+    }
 }
 
 #[cfg(test)]
