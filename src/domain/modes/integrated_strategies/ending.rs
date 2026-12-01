@@ -104,7 +104,7 @@ pub(super) fn detail(
         if let Some(id) = endbook
             .avg_id
             .as_deref()
-            .filter(|id| endbook.has_avg && !id.is_empty())
+            .filter(|id| endbook.has_avg && !id.trim().is_empty())
         {
             links.push(story_link(
                 store.as_ref(),
@@ -119,7 +119,7 @@ pub(super) fn detail(
             if let Some(desc) = item.unlock_desc.as_deref().filter(|desc| !desc.is_empty()) {
                 let _ = write!(body, " · {}", strip_html_tags(desc));
             }
-            if let Some(id) = item.text_id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(id) = item.text_id.as_deref().filter(|id| !id.trim().is_empty()) {
                 links.push(story_link(
                     store.as_ref(),
                     "endbook_note",

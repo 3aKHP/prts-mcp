@@ -166,7 +166,14 @@ fn mount_relics(
     let mut archived: HashMap<_, _> = archive
         .relic
         .into_iter()
-        .map(|(key, relic)| (relic.relic_id.clone().unwrap_or(key), relic))
+        .map(|(key, mut relic)| {
+            let id = relic
+                .relic_id
+                .take()
+                .filter(|id| !id.is_empty())
+                .unwrap_or(key);
+            (id, relic)
+        })
         .collect();
     let mut variants = relic_variants(&dir, &relics, groups)?;
     for (id, item) in relics {

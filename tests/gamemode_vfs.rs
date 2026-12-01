@@ -90,7 +90,7 @@ impl Fixture {
                 let characters: Value = serde_json::from_str(contents).unwrap();
                 for (ordinal, (id, data)) in characters.as_object().unwrap().iter().enumerate() {
                     let ordinal = ordinal as i64;
-                    if let Some(name) = data["name"].as_str().filter(|name| !name.is_empty()) {
+                    if let Some(name) = data["name"].as_str().filter(|_| id.starts_with("char_")) {
                         db.execute(
                             "INSERT INTO names VALUES ('character_table',?,?,?)",
                             params![name, id, ordinal],
@@ -213,7 +213,7 @@ fn roguelike() -> Value {
         "hasAvg": true, "avgId": AVG_ID, "clientEndbookItemDatas": [
             {"endBookId": "note_1", "endbookName": "十字路口", "unlockDesc": "需要触发某个故事", "textId": PRESENT_NOTE},
             {"endBookId": "note_2", "endbookName": "窃取神迹", "unlockDesc": "见证3次结局", "textId": MISSING_NOTE},
-            {"endBookId": "note_3", "endbookName": "空链接", "unlockDesc": "", "textId": ""}
+            {"endBookId": "note_3", "endbookName": "空链接", "unlockDesc": "", "textId": " \t "}
         ]
     }}}});
     table
@@ -673,7 +673,10 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
         "id":"month_team_1","teamName":"探足","teamSubName":"雪原探索",
         "teamYear":"2023","teamMonth":"07","teamDes":"<b>踏足萨米</b>",
         "zoneId":"zone_1","chatId":"month_chat_rogue_3_1",
-        "teamChars":[{"teamCharId":"char_248_mgllan"},{"teamCharId":"char_missing"},{"teamCharId":"char_unnamed"}]
+        "teamChars":[
+            {"teamCharId":"char_248_mgllan"},{"teamCharId":"char_missing"},
+            {"teamCharId":"char_unnamed"},{"teamCharId":"token_10001_test"}
+        ]
     }});
     sami["archiveComp"]["chat"] = json!({"chat":{"month_chat_rogue_3_1":{"chatItemList":[
         {"floor":1,"chatZoneId":"zone_1","chatDesc":"<b>经年的雪</b>","chatStoryId":CHAT},
@@ -687,7 +690,11 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
             (ROGUE_TABLE, &source),
             (
                 CHARACTER_TABLE,
-                r#"{"char_248_mgllan":{"name":"麦哲伦","displayNumber":"RL01"},"char_unnamed":{"name":""}}"#,
+                r#"{
+                    "char_248_mgllan":{"name":"麦哲伦","displayNumber":"RL01"},
+                    "char_unnamed":{"name":""},
+                    "token_10001_test":{"name":"测试召唤物"}
+                }"#,
             ),
         ],
         &[(CHAT, STORY), (&MISSING_CHAT.to_ascii_lowercase(), STORY)],
@@ -702,7 +709,11 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
         )
         .await;
         assert_eq!(paths(&structured(&search)["results"]), [PATH]);
+        let cached_datasets = app.snapshot().datasets.len();
         let result = call(&app, "get_mode_entry", json!({"path":PATH})).await;
+        if backend == "sqlite" {
+            assert_eq!(app.snapshot().datasets.len(), cached_datasets);
+        }
         let entry = structured(&result);
         assert_eq!(entry["id"], "month_team_1");
         assert_eq!(entry["name"], "探足");
@@ -714,7 +725,12 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
         assert_eq!(entry["chat_id"], "month_chat_rogue_3_1");
         assert_eq!(
             entry["operators"],
-            json!(["char_248_mgllan", "char_missing", "char_unnamed"])
+            json!([
+                "char_248_mgllan",
+                "char_missing",
+                "char_unnamed",
+                "token_10001_test"
+            ])
         );
         assert_eq!(entry["chats"].as_array().unwrap().len(), 4);
         assert_eq!(
@@ -725,7 +741,7 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
         );
         assert!(!content(&result).contains("<b>"));
         let links = entry["links"].as_array().unwrap();
-        assert_eq!(links.len(), 5);
+        assert_eq!(links.len(), 6);
         assert_eq!(
             links[0],
             json!({
@@ -742,12 +758,18 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
         assert_eq!(
             links[3],
             json!({
+                "relation":"squad_operator","tier":"direct","target_id":"token_10001_test","label":"测试召唤物"
+            })
+        );
+        assert_eq!(
+            links[4],
+            json!({
                 "relation":"monthly_squad_chat","tier":"direct","target_id":CHAT,"label":"第 1 层通讯",
                 "target":{"tool":"read_story","args":{"story_key":CHAT}}
             })
         );
         assert_eq!(
-            links[4],
+            links[5],
             json!({
                 "relation":"monthly_squad_chat","tier":"direct","target_id":MISSING_CHAT,"label":"第 3 层通讯"
             })
@@ -760,7 +782,7 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
         )
         .await;
         assert_eq!(structured(&operator)["display_number"], "RL01");
-        let story = call(&app, "read_story", links[3]["target"]["args"].clone()).await;
+        let story = call(&app, "read_story", links[4]["target"]["args"].clone()).await;
         assert!(content(&story).contains("测试剧情"));
 
         let unavailable = call(
@@ -904,6 +926,9 @@ async fn item_categories_mount_conditionally_and_relics_join_archive() {
         "other_key":{"relicId":"rogue_1_relic_a05","orderId":"001","isSpRelic":false},
         "not_an_item":{"orderId":"002","isSpRelic":true}
     });
+    source["details"]["rogue_2"]["archiveComp"]["relic"]["relic"] = json!({
+        "rogue_2_relic_fight_4":{"relicId":"","orderId":"002","isSpRelic":true}
+    });
     let cases = [
         ("rogue_1", "CAPSULE", "play", "剧目", Some("Play"), "凯旋颂"),
         (
@@ -980,6 +1005,14 @@ async fn item_categories_mount_conditionally_and_relics_join_archive() {
         assert_eq!(structured(&relic)["order_id"], "001");
         assert_eq!(structured(&relic)["is_sp_relic"], false);
         assert!(content(&relic).contains("藏品编号：001"));
+        let fallback = call(
+            &app,
+            "get_mode_entry",
+            json!({"path":"/integrated_strategies/rogue_2/relic/rogue_2_relic_fight_4"}),
+        )
+        .await;
+        assert_eq!(structured(&fallback)["order_id"], "002");
+        assert_eq!(structured(&fallback)["is_sp_relic"], true);
     }
 }
 

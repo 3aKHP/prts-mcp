@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::domain::operator::character_table;
+use crate::domain::operator::{character_for, resolve_char_id};
 
 use super::{
     append_heading, append_text, deserialize_null_default, story_link, DataView, ModeEntryDetail,
@@ -150,22 +150,20 @@ impl MonthlySquadEntry {
 }
 
 fn operator_links(view: &DataView, operators: &[&str]) -> Vec<ModeLink> {
-    if operators.is_empty() {
-        return Vec::new();
-    }
-
-    let table = character_table(view).ok();
     operators
         .iter()
-        .map(|id| {
-            let name = table
+        .map(|&id| {
+            let character = character_for(view, Some(id)).ok();
+            let name = character
                 .as_ref()
-                .and_then(|table| table.get(*id)?.get("name")?.as_str())
+                .and_then(|character| character.get(id)?.get("name")?.as_str())
                 .filter(|name| !name.trim().is_empty());
-            let target = name.map(|name| ModeLinkTarget {
-                tool: "get_operator_basic_info",
-                args: json!({"name": name}),
-            });
+            let target = name
+                .filter(|name| matches!(resolve_char_id(view, name), Ok(Some(_))))
+                .map(|name| ModeLinkTarget {
+                    tool: "get_operator_basic_info",
+                    args: json!({"name": name}),
+                });
             ModeLink::direct("squad_operator", id, name, target)
         })
         .collect()
