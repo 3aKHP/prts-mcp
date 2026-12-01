@@ -2,7 +2,7 @@
 
 [简体中文](ROADMAP.zh-CN.md)
 
-The current public stable release is `3.2.4`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active maintenance continues on `develop` (`3.2.5-dev.0`), while the `3.3.0` Minor theme is being integrated on `next/3.3`.
+The current public stable release is `3.2.4`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.2.5-dev.0`), while the `3.3.0` Minor theme is being integrated on `next/3.3`.
 
 ## 3.3 — Gamemode VFS Architecture (In Progress on `next/3.3`)
 
