@@ -9,7 +9,7 @@ use super::{
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
 pub(super) struct Bond {
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     bond_id: String,
     #[serde(skip_serializing)]
     name: Option<String>,
@@ -30,7 +30,7 @@ impl Bond {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
 pub(super) struct Band {
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     band_id: String,
     sort_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -45,10 +45,10 @@ pub(super) struct Band {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
 pub(super) struct Trap {
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     chess_id: String,
     char_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     is_golden: bool,
     purchase_price: Option<i64>,
     upgrade_chess_id: Option<String>,
@@ -67,7 +67,7 @@ pub(super) struct Trap {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
 pub(super) struct Effect {
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     effect_id: String,
     effect_type: Option<String>,
     effect_counter_type: Option<String>,
@@ -80,7 +80,7 @@ pub(super) struct Effect {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
 pub(super) struct Boss {
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     boss_id: String,
     sort_id: Option<i64>,
     weight: Option<i64>,
@@ -94,7 +94,7 @@ pub(super) struct Boss {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
 pub(super) struct Mode {
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     mode_id: String,
     #[serde(skip_serializing)]
     pub(super) name: Option<String>,

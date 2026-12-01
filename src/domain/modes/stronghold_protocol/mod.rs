@@ -296,7 +296,7 @@ fn is_rich_tag(tag: &str) -> bool {
     }
     let name = tag
         .trim_start_matches('/')
-        .split([' ', '/', '\t'])
+        .split([' ', '/', '\t', '='])
         .next()
         .unwrap_or("");
     ["b", "i", "u", "em", "strong", "font", "span", "br", "color"]
@@ -311,4 +311,18 @@ fn clean_optional(text: Option<String>) -> Option<String> {
 
 fn search_summary(body: &str) -> String {
     body.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_text;
+
+    #[test]
+    fn strips_unity_color_tags_and_preserves_conditions() {
+        assert_eq!(clean_text("<color=#FF0000>text</color>"), "text");
+        assert_eq!(
+            clean_text("<condition <color=#FF0000>text</color>>"),
+            "〈condition text〉"
+        );
+    }
 }

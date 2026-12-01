@@ -11,7 +11,8 @@ use crate::domain::stage::stages_map;
 use super::super::{ModeEntryDetail, ModeLink, ModeLinkTarget, ModeNodeSummary};
 use super::categories::Mode;
 use super::{
-    clean_text, deserialize_null_default, search_summary, ModeEntry, SeasonMount, StringList,
+    clean_optional, clean_text, deserialize_null_default, search_summary, ModeEntry, SeasonMount,
+    StringList,
 };
 
 #[derive(Deserialize)]
@@ -52,9 +53,7 @@ pub(super) fn mount(
             .map(|id| {
                 let name = modes
                     .get(&id)
-                    .and_then(|mode| mode.name.as_deref())
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned);
+                    .and_then(|mode| clean_optional(mode.name.clone()));
                 StageMode { id, name }
             })
             .collect();

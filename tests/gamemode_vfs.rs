@@ -230,7 +230,7 @@ fn stronghold() -> Value {
             "AUTOCHESS_SEASON": {
                 "act2autochess": {
                     "stageDatasDict": {"act1autochess_m01": {"weight": 50, "mode": ["mode_training_1"]}},
-                    "modeDataDict": {"mode_training_1": {"name":"入门协议"}}
+                    "modeDataDict": {"mode_training_1": {"name":" <color=#FF0000>入门协议</color> "}}
                 },
                 "act1autochess": {
                     "stageDatasDict": {
@@ -1210,21 +1210,21 @@ fn stronghold_categories() -> Value {
     let seasons = &mut source["activity"]["AUTOCHESS_SEASON"];
     let act1 = &mut seasons["act1autochess"];
     act1["bondInfoDict"] = json!({"yanShip": {
-        "name":"炎", "desc":"【炎】干员<@ba.vup>攻击力</>提升\n<在场<@autochess.dgreen>6</>名干员>生效",
+        "bondId":null, "name":"炎", "desc":"【炎】干员<@ba.vup>攻击力</>提升\n<在场<@autochess.dgreen>6</>名干员>生效",
         "activeCount":3, "activeCondition":"BOARD", "activeType":"BATTLE", "effectId":"bondeffect_yan", "weight":10
     }});
     act1["bandDataListDict"] = json!({
-        "band_bldsk":{"effectId":"strategy","bandDesc":"全队攻击力提升","sortId":1,"totalHp":27,"victorCount":3,
+        "band_bldsk":{"bandId":null,"effectId":"strategy","bandDesc":"全队攻击力提升","sortId":1,"totalHp":27,"victorCount":3,
             "modeTypeList":["LOCAL","SINGLE"],"bandRewardModulus":1.25},
         "band_unnamed":{"effectId":"unnamed","modeTypeList":null}
     });
     act1["effectInfoDataDict"] = json!({
         "strategy":{"effectName":"重点监护", "effectType":"BAND_INITIAL", "effectCounterType":"NONE"},
-        "equip":{"effectName":"炎国匕首","effectDesc":"<b>攻击力</b>提升","continuedRound":-1,"enemyPrice":0},
+        "equip":{"effectId":null,"effectName":"炎国匕首","effectDesc":"<b>攻击力</b>提升","continuedRound":-1,"enemyPrice":0},
         "unnamed":{"effectName":"  "}
     });
     act1["trapChessDataDict"] = json!({
-        "equip_a":{"effectId":"equip","giveBondId":"yanShip","purchasePrice":1,"upgradeChessId":"equip_b",
+        "equip_a":{"chessId":null,"isGolden":null,"effectId":"equip","giveBondId":"yanShip","purchasePrice":1,"upgradeChessId":"equip_b",
             "upgradeNum":2,"trapDuration":-1,"canGiveBond":false,"itemType":"EQUIP"},
         "equip_b":{"effectId":"equip","isGolden":true},
         "equip_missing":{"effectId":"missing"}
@@ -1250,11 +1250,11 @@ fn stronghold_categories() -> Value {
         "garrison_b":{"description":"精锐驻防效果"}
     });
     act1["bossInfoDict"] = json!({"boss_1":{
-        "sortId":1, "weight":6, "bloodPoint":247500, "bloodPointNormal":675000,
+        "bossId":null, "sortId":1, "weight":6, "bloodPoint":247500, "bloodPointNormal":675000,
         "bloodPointHard":1800000, "bloodPointAbyss":0, "isHidingBoss":false
     }});
     act1["modeDataDict"]["mode_training_1"] = json!({
-        "name":"入门协议","code":"AC-TR-1","sortId":1,"desc":"用以熟悉协议内容的模式",
+        "modeId":null,"name":"入门协议","code":"AC-TR-1","sortId":1,"desc":"用以熟悉协议内容的模式",
         "effectDescList":["<@ba.vup>仅可使用预置干员</>"],"preposedMode":null,"unlockText":"完成教程",
         "modeType":"LOCAL","modeDifficulty":"TRAINING","activeBondIdList":["yanShip"]
     });
@@ -1322,6 +1322,7 @@ async fn stronghold_lists_and_reads_all_categories_in_each_season() {
             }
 
             let band = stronghold_entry(&app, season, "bands/band_bldsk").await;
+            assert_eq!(structured(&band)["band_id"], "band_bldsk");
             assert_eq!(structured(&band)["name"], "重点监护");
             assert_eq!(structured(&band)["total_hp"], hp);
             assert_eq!(
@@ -1330,6 +1331,7 @@ async fn stronghold_lists_and_reads_all_categories_in_each_season() {
             );
             assert_eq!(structured(&band)["band_reward_modulus"], 1.25);
             let bond = stronghold_entry(&app, season, "bonds/yanShip").await;
+            assert_eq!(structured(&bond)["bond_id"], "yanShip");
             let desc = if season == "act1autochess" {
                 "【炎】干员攻击力提升\n〈在场6名干员〉生效"
             } else {
@@ -1339,16 +1341,21 @@ async fn stronghold_lists_and_reads_all_categories_in_each_season() {
             assert!(content(&bond).contains(desc));
             assert_eq!(structured(&bond)["active_count"], 3);
             let boss = stronghold_entry(&app, season, "bosses/boss_1").await;
+            assert_eq!(structured(&boss)["boss_id"], "boss_1");
             assert_eq!(structured(&boss)["blood_point_abyss"], abyss_hp);
             let mode = stronghold_entry(&app, season, "modes/mode_training_1").await;
+            assert_eq!(structured(&mode)["mode_id"], "mode_training_1");
             assert_eq!(structured(&mode)["active_bond_id_list"], json!(["yanShip"]));
             assert_eq!(
                 structured(&mode)["effect_desc_list"],
                 json!(["仅可使用预置干员"])
             );
             let effect = stronghold_entry(&app, season, "effects/equip").await;
+            assert_eq!(structured(&effect)["effect_id"], "equip");
             assert_eq!(structured(&effect)["effect_desc"], "攻击力提升");
             let equip = stronghold_entry(&app, season, "traps/equip_a").await;
+            assert_eq!(structured(&equip)["chess_id"], "equip_a");
+            assert_eq!(structured(&equip)["is_golden"], false);
             assert_eq!(structured(&equip)["effect_desc"], "攻击力提升");
             assert_eq!(structured(&equip)["bond_name"], "炎");
             for (path, name) in [
