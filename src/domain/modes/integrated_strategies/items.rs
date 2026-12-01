@@ -17,14 +17,14 @@ use super::{
 pub(super) struct Item {
     id: String,
     #[serde(skip_serializing)]
-    name: String,
+    pub(super) name: String,
     #[serde(rename = "type", skip_serializing)]
     kind: ItemKind,
     rarity: Option<String>,
     sub_type: Option<String>,
-    usage: Option<String>,
-    description: Option<String>,
-    unlock_cond_desc: Option<String>,
+    pub(super) usage: Option<String>,
+    pub(super) description: Option<String>,
+    pub(super) unlock_cond_desc: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -295,7 +295,7 @@ fn mount_squads(
 }
 
 impl Item {
-    fn summary(&self) -> Option<&str> {
+    pub(super) fn summary(&self) -> Option<&str> {
         self.usage
             .as_deref()
             .filter(|usage| !usage.is_empty())

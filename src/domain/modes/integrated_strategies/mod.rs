@@ -1,8 +1,9 @@
-//! Integrated Strategies projections for the shared categories of each theme.
+//! Integrated Strategies projections for shared categories and theme mechanics.
 
 mod difficulty;
 mod ending;
 mod items;
+mod modules;
 mod monthly_squad;
 mod scene;
 
@@ -27,6 +28,7 @@ use super::{
 use self::difficulty::Difficulty;
 use self::ending::{Endbook, EndbookCollection, Ending};
 use self::items::{BandRef, Item, Relic, RelicArchive, RelicGroup, Squad};
+use self::modules::{CopperArchive, ThemeModules};
 use self::monthly_squad::{ChatArchive, MonthlySquad, MonthlySquadEntry};
 use self::scene::{Choice, Scene, SceneEntry};
 
@@ -47,19 +49,20 @@ impl ModeProvider for IntegratedStrategies {
         let Some(RoguelikeTable {
             topics,
             mut details,
+            mut modules,
         }) = read_mode_table(view, SOURCE)?
         else {
             return Ok(None);
         };
         let mut tree = ModeTree::new(self.mount_id(), self.display_name());
         for (id, topic) in topics {
-            let details = details
+            let mut details = details
                 .remove(&id)
                 .ok_or_else(|| format!("玩法数据 {SOURCE} 缺少集成战略主题 {id} 的详情。"))?;
             let dir = tree.root.add_dir(
                 &id,
                 &topic.name,
-                topic.module_types.map(ModuleTypes::subtitle),
+                topic.module_types.as_ref().map(module_subtitle),
             )?;
             let mut mount = TopicMount {
                 dir,
@@ -67,7 +70,15 @@ impl ModeProvider for IntegratedStrategies {
                 aliases: aliases(&id),
                 records: &mut tree.records,
             };
-            details.mount(&mut mount)?;
+            if let (Some(declared), Some(modules)) = (topic.module_types, modules.remove(&id)) {
+                modules.mount(
+                    &mut mount,
+                    declared.as_slice(),
+                    &details.items,
+                    std::mem::take(&mut details.archive_comp.copper),
+                )?;
+            }
+            details.mount_shared(&mut mount)?;
         }
         tree.records.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(Some(Arc::new(tree)))
@@ -78,13 +89,15 @@ impl ModeProvider for IntegratedStrategies {
 struct RoguelikeTable {
     topics: BTreeMap<String, Topic>,
     details: BTreeMap<String, TopicDetails>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    modules: BTreeMap<String, ThemeModules>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Topic {
     name: String,
-    module_types: Option<ModuleTypes>,
+    module_types: Option<ListOrEmptyObj<String>>,
 }
 
 #[derive(Deserialize)]
@@ -111,7 +124,7 @@ struct TopicDetails {
 }
 
 impl TopicDetails {
-    fn mount(self, topic: &mut TopicMount<'_>) -> Result<(), String> {
+    fn mount_shared(self, topic: &mut TopicMount<'_>) -> Result<(), String> {
         items::mount(
             topic,
             self.items,
@@ -134,12 +147,14 @@ struct Archive {
     relic: RelicArchive,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     chat: ChatArchive,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    copper: CopperArchive,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum ModuleTypes {
-    List(Vec<String>),
+enum ListOrEmptyObj<T> {
+    List(Vec<T>),
     Empty(EmptyObject),
 }
 
@@ -147,12 +162,27 @@ enum ModuleTypes {
 #[serde(deny_unknown_fields)]
 struct EmptyObject {}
 
-impl ModuleTypes {
-    fn subtitle(self) -> String {
+impl<T> Default for ListOrEmptyObj<T> {
+    fn default() -> Self {
+        Self::List(Vec::new())
+    }
+}
+
+impl<T> ListOrEmptyObj<T> {
+    fn as_slice(&self) -> &[T] {
         match self {
-            Self::List(types) if !types.is_empty() => format!("模块：{}", types.join("、")),
-            _ => "模块：无".into(),
+            Self::List(values) => values,
+            Self::Empty(_) => &[],
         }
+    }
+}
+
+fn module_subtitle(types: &ListOrEmptyObj<String>) -> String {
+    let types = types.as_slice();
+    if types.is_empty() {
+        "模块：无".into()
+    } else {
+        format!("模块：{}", types.join("、"))
     }
 }
 
@@ -164,6 +194,7 @@ enum RoguelikeEntry {
     Scene(SceneEntry),
     Difficulty(Difficulty),
     Item(Item),
+    Module(Box<dyn ModeEntry>),
 }
 
 impl ModeEntry for RoguelikeEntry {
@@ -178,6 +209,7 @@ impl ModeEntry for RoguelikeEntry {
             Self::Scene(scene) => scene.detail(summary),
             Self::Difficulty(difficulty) => difficulty.detail(summary),
             Self::Item(item) => item.detail(summary),
+            Self::Module(entry) => entry.detail(view, summary),
         }
     }
 }
@@ -217,6 +249,22 @@ struct CategoryMount<'a> {
 }
 
 impl CategoryMount<'_> {
+    fn subcategory(
+        &mut self,
+        id: &'static str,
+        label: &'static str,
+        subtitle: &str,
+    ) -> Result<CategoryMount<'_>, String> {
+        Ok(CategoryMount {
+            dir: self.dir.add_dir(id, label, Some(subtitle.to_owned()))?,
+            id,
+            label,
+            topic_name: self.topic_name,
+            aliases: self.aliases,
+            records: self.records,
+        })
+    }
+
     fn add_entry(
         &mut self,
         id: &str,

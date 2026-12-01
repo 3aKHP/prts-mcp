@@ -1424,3 +1424,502 @@ async fn json_source_io_failure_is_reported_and_retried() {
     assert_eq!(result.items[0].path, "/integrated_strategies");
     assert_eq!(view.datasets.len(), 2);
 }
+
+fn roguelike_with_theme_modules() -> Value {
+    let mut source = roguelike();
+    source["topics"]["rogue_4"]["moduleTypes"] = json!(["FRAGMENT", "DISASTER", "NODE_UPGRADE"]);
+    source["modules"] = json!({
+        "rogue_2": {
+            "sanCheck": {"sanRanges": [
+                {"sanMax":100,"diceGroupId":"group_1","description":"<通明>阴影退避","sanDungeonEffect":"SAN_EFFECT_0"},
+                {"sanMax":100,"description":"<@ro2.light>仅有样式</>","sanDungeonEffect":"SAN_EFFECT_1"}
+            ]},
+            "dice": {"dice":{
+                "different_map_key":{"diceId":"die_1","diceFaceCount":6,"description":"骰子说明",
+                    "upgradeDiceId":"die_2","battleDiceId":"battle_1"},
+                "die_2":{"diceId":"die_2","diceFaceCount":8,"description":"升级后的骰子"}
+            }}
+        },
+        "rogue_3": {
+            "chaos": {"chaosDatas":{
+                "chaos_1":{"chaosId":"chaos_1","level":0,"name":"去量化","functionDesc":"提升坍缩值",
+                    "desc":"自然数变得模糊","prevChaosId":null,"nextChaosId":"chaos_2"}
+            }},
+            "totemBuff": {
+                "totemBuffDatas":{"totem_1":{"totemId":"totem_1","color":"RED","pos":"LOCATION","rhythm":"无可赦",
+                    "normalDesc":"选择右侧节点","synergyDesc":"协同","archiveDesc":"档案","combineGroupName":"normal"}},
+                "subBuffs":{"buff_1":{"subBuffId":"buff_1","name":"延续","desc":"<@ro3.get>首次宣告</>时不消耗",
+                    "combinedDesc":"组合效果","info":"获得条件"}}
+            },
+            "vision": {"visionDatas":{"0":{"sightNum":2,"level":1,"canForesee":false,
+                "status":"","desc1":"设备失效","desc2":"前方道路更加清晰"}}}
+        },
+        "rogue_4": {
+            "fragment": {"fragmentData":{"thought_1":{"id":"thought_1","type":"WISH","value":4,"weight":5}},
+                "fragmentTypeData":{"WISH":{"typeName":"遗愿"}}},
+            "disaster": {"disasterData":{
+                "epoch_1":{"id":"epoch_1","level":1,"name":"天灾年代","levelName":"成型期",
+                    "type":"epoch","functionDesc":"天灾降临","desc":"碎石砸向大地"},
+                "epoch_2":{"id":"epoch_2","level":2,"name":"天灾年代","levelName":"扩张期",
+                    "type":"epoch","functionDesc":"额外天灾","desc":"晶花茁壮成长"}
+            }},
+            "nodeUpgrade": {"nodeUpgradeDataMap":{
+                "REST":{"nodeType":"REST","permItemList":[
+                    {"upgradeId":"node_update_1","nodeLevel":1,"nodeName":"安全的角落§1",
+                        "costItemId":"thought_1","costItemCount":2,"desc":"消除年代影响"}
+                ]},
+                "EMPTY":{"nodeType":"EMPTY","permItemList":null}
+            }}
+        },
+        "rogue_5": {
+            "copper": {
+                "copperData":{
+                    "coin_a":{"luckyLevel":"MID","poemList":["熔铸技兴","炎币一统"],"layerCntDesc":"已投出{0}次"},
+                    "coin_b":{"luckyLevel":"MID","poemList":{}},
+                    "coin_c":{"luckyLevel":"MID","poemList":null}
+                },
+                "copperGildTypeData":{"gild_1":{"gildTypeId":"gild_1","gildName":"锈色","gildDesc":"源石锭+1"}}
+            },
+            "wrath": {"wrathData":{"wrath_1":{
+                "id":"wrath_1","group":"wrath","level":1,"name":"戌绘","levelName":"朦胧",
+                "functionDesc":"受到便符附着","desc":"敬刻十一卷生花","isPacified":false
+            }}},
+            "candle":{"candleTicketIdList":["candle_ticket"],"candleBattleStageIdList":["ro5_fs_1"]},
+            "sky":{"nodeData":{"different_map_key":{"evtType":"ORIGIN","name":"起点","desc":"无","isRepeatedly":false}}}
+        },
+        "rogue_6": {
+            "weather": {
+                "mainWeatherData":{"weather_a":{
+                    "id":"weather_a","isPositive":false,"level":1,"levelName":"早期",
+                    "name":"黑流地脉","type":"weather_1","functionDesc":"出现额外的猎犬","desc":"黑流无处不在"
+                }},
+                "subWeatherData":{"weather_b":{
+                    "id":"weather_b","isPositive":true,"name":"改良","type":"sub_weather_1",
+                    "functionDesc":"源石锭+2","desc":"还有许多步骤"
+                }}
+            },
+            "scrap": {
+                "moveScrapData":{"scrap_m":{"scrapId":"scrap_m","scrapDesc":"移动至<color=#20b4a1>直线2格内</color>任意节点",
+                    "sellPrice":1,"count":1,"range":"r-6","step":1}},
+                "goodsScrapData":{"scrap_g":{"scrapId":"scrap_g","scrapDesc":"可以培育","sellPrice":2}},
+                "passiveScrapData":{"scrap_p":{"scrapId":"scrap_p","scrapDesc":"提升攻击速度","sellPrice":3}},
+                "scrapTypeData":{"MOVE":{"typeName":"加工品"},"GOODS":{"typeName":"自然物"},"PASSIVE":{"typeName":"概念体"}}
+            },
+            "gridZone":{"buoyItemDatas":{"different_map_key":{"itemId":"buoy_1","isVisible":true}}}
+        }
+    });
+    for (theme, id, kind, name, usage, description) in [
+        (
+            "rogue_2",
+            "die_1",
+            "DICE_TYPE",
+            "六面骰子",
+            "投下决定事件",
+            "骰子背景",
+        ),
+        (
+            "rogue_3",
+            "totem_1",
+            "TOTEM",
+            "黜人",
+            "选择相邻节点",
+            "万钧罪责无可赦",
+        ),
+        (
+            "rogue_4",
+            "thought_1",
+            "FRAGMENT",
+            "纯白花瓣",
+            "用于解读",
+            "新的世界",
+        ),
+        (
+            "rogue_5",
+            "coin_a",
+            "COPPER",
+            "大炎通宝",
+            "平平无奇",
+            "随处可见",
+        ),
+        (
+            "rogue_6",
+            "scrap_m",
+            "SCRAP",
+            "报废轮子",
+            "可以移动",
+            "继续损坏",
+        ),
+        (
+            "rogue_6",
+            "buoy_1",
+            "NODE_BUOY",
+            "流窜“居民”",
+            "占领了这个地方",
+            "必须经过恶战",
+        ),
+    ] {
+        source["details"][theme]["items"][id] = json!({
+            "id":id,"type":kind,"name":name,"usage":usage,"description":description,"unlockCondDesc":"已解锁"
+        });
+    }
+    source["details"]["rogue_5"]["archiveComp"] = json!({"copper":{
+        "coppers":{
+            "group":{"id":"coin_1","displayCopperId":"coin_a","archiveType":"COPPER",
+                "copperType":"BLANK","coppersInGroup":["coin_a","coin_b","coin_c"]},
+            "gild_1":{"id":"gild_1","displayCopperId":null,"archiveType":"GILD",
+                "copperType":"NONE","coppersInGroup":{}},
+            "MID":{"id":"MID","displayCopperId":null,"archiveType":"LUCK",
+                "copperType":"NONE","coppersInGroup":{}}
+        },
+        "copperTypes":{"BLANK":{"typeName":"随盒赠钱"}},
+        "luckyLevels":{"MID":{"luckyLevel":"MID","luckyName":"衡钱","luckyDesc":"无灾则安","luckyUsage":"效果均衡"}}
+    }});
+    source
+}
+
+#[tokio::test]
+async fn theme_modules_require_declarations_and_projectable_entries() {
+    let mut source = roguelike_with_theme_modules();
+    source["modules"]["rogue_1"] = source["modules"]["rogue_2"].clone();
+    source["topics"]["rogue_2"]["moduleTypes"] = json!(["SANCHECK", "dice", "CHAOS"]);
+    source["modules"]["rogue_2"]["sanCheck"]["sanRanges"] = Value::Null;
+    source["modules"]["rogue_2"]["chaos"] = Value::Null;
+    source["modules"]["rogue_4"]["nodeUpgrade"] = json!({"nodeUpgradeDataMap":{
+        "REST":{"nodeType":"REST","permItemList":null}
+    }});
+    source["modules"]["rogue_5"]["copper"] = json!({"copperData":null,"copperGildTypeData":null});
+    source["details"]["rogue_5"]["archiveComp"]["copper"] = json!({"coppers": {
+        "MID":{"id":"MID","archiveType":"LUCK","copperType":"NONE","coppersInGroup":{}}
+    },"luckyLevels":null});
+    source["topics"]["rogue_6"]["moduleTypes"] = Value::Null;
+    let fixture = Fixture::new(&[(ROGUE_TABLE, &source.to_string())], &[]);
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        for (theme, absent) in [
+            ("rogue_1", &["light", "dice"][..]),
+            ("rogue_2", &["light", "dice", "collapsal_paradigm"]),
+            ("rogue_4", &["node_upgrade"]),
+            ("rogue_5", &["coin", "candle"]),
+            ("rogue_6", &["grid_zone", "weather", "scrap"]),
+        ] {
+            let path = format!("/integrated_strategies/{theme}");
+            let result = call(&app, "list_modes", json!({"path":path})).await;
+            let items = paths(&structured(&result)["items"]);
+            for directory in absent {
+                assert!(
+                    !items.contains(&format!("{path}/{directory}").as_str()),
+                    "{backend}: {path}/{directory}"
+                );
+            }
+            if theme == "rogue_1" {
+                assert_eq!(
+                    items,
+                    [
+                        "/integrated_strategies/rogue_1/ending",
+                        "/integrated_strategies/rogue_1/relic",
+                    ]
+                );
+            }
+        }
+
+        let result = call(&app, "list_modes", json!({"path":"/integrated_strategies"})).await;
+        let topics = structured(&result)["items"].as_array().unwrap();
+        assert_eq!(topics[0]["subtitle"], "模块：无");
+        assert_eq!(topics[4]["subtitle"], "模块：COPPER、WRATH、CANDLE、SKY");
+
+        let result = call(
+            &app,
+            "search",
+            json!({"scope":"modes","pattern":"通明|投下决定事件|报废轮子"}),
+        )
+        .await;
+        assert_eq!(structured(&result)["total"], 0, "{backend}");
+    }
+}
+
+#[tokio::test]
+async fn theme_modules_browse_and_read_on_both_backends() {
+    let source = roguelike_with_theme_modules();
+    let fixture = Fixture::new(&[(ROGUE_TABLE, &source.to_string())], &[]);
+    let directories = [
+        ("rogue_2", "light", "灯火与排异", "Light / Rejection", 2),
+        ("rogue_2", "dice", "骰子", "Die", 2),
+        (
+            "rogue_3",
+            "collapsal_paradigm",
+            "坍缩范式",
+            "Collapsal Paradigm",
+            1,
+        ),
+        ("rogue_3", "foldartal", "密文板", "Foldartal", 2),
+        ("rogue_3", "foldartal/sub_buff", "附魔", "Flair", 1),
+        (
+            "rogue_3",
+            "interference",
+            "抗干扰指数",
+            "Anti-Interference",
+            1,
+        ),
+        ("rogue_4", "thought", "思绪", "Thought", 1),
+        ("rogue_4", "epoch", "时代", "Epoch", 2),
+        ("rogue_4", "node_upgrade", "节点升级", "Node Upgrade", 1),
+        ("rogue_5", "coin", "通宝", "Coin", 3),
+        ("rogue_5", "coin/gild", "成色", "Gild", 1),
+        ("rogue_5", "coin/luck", "币制", "Coin Tier", 1),
+        ("rogue_5", "wrath", "岁时", "Wrath", 1),
+        ("rogue_5", "sky_node", "洞天节点", "Sky Node", 1),
+        ("rogue_6", "weather", "天气", "Weather", 2),
+        ("rogue_6", "weather/sub", "副天气", "Sub-Weather", 1),
+        ("rogue_6", "scrap", "引擎配件", "Scrap / Engine Part", 3),
+        ("rogue_6", "grid_zone", "区域浮标", "Grid Zone Buoy", 1),
+    ];
+    let entries = theme_module_entries();
+
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        for (theme, directory, name, subtitle, count) in directories {
+            let path = format!("/integrated_strategies/{theme}/{directory}");
+            let (parent, _) = path.rsplit_once('/').unwrap();
+            let result = call(&app, "list_modes", json!({"path":parent})).await;
+            let items = structured(&result)["items"].as_array().unwrap();
+            let item = items.iter().find(|item| item["path"] == path).unwrap();
+            assert_eq!(
+                item,
+                &json!({
+                    "type":"dir","path":path,"name":name,"subtitle":subtitle,"count":count
+                }),
+                "{backend}: {path}"
+            );
+        }
+        for (path, name, expected_fields) in &entries {
+            let path = format!("/integrated_strategies/{path}");
+            let result = call(&app, "get_mode_entry", json!({"path":path})).await;
+            let entry = structured(&result);
+            assert_eq!(entry["name"], *name, "{backend}: {path}");
+            assert_eq!(entry["path"], path);
+            assert_eq!(entry["type"], "entry");
+            for (field, value) in expected_fields.as_object().unwrap() {
+                assert_eq!(entry.get(field), Some(value), "{backend}: {path} {field}");
+            }
+            assert!(content(&result).starts_with(&format!("# {name}\n")));
+        }
+
+        let result = call(
+            &app,
+            "list_modes",
+            json!({"path":"/integrated_strategies/rogue_4/epoch"}),
+        )
+        .await;
+        let items = structured(&result)["items"].as_array().unwrap();
+        assert_eq!(items[0]["name"], items[1]["name"]);
+        assert_eq!(items[0]["subtitle"], "萨卡兹的无终奇语 · 成型期");
+        assert_eq!(items[1]["subtitle"], "萨卡兹的无终奇语 · 扩张期");
+
+        let result = call(
+            &app,
+            "list_modes",
+            json!({"path":"/integrated_strategies/rogue_5/coin"}),
+        )
+        .await;
+        assert_eq!(
+            paths(&structured(&result)["items"]),
+            [
+                "/integrated_strategies/rogue_5/coin/coin_1",
+                "/integrated_strategies/rogue_5/coin/gild",
+                "/integrated_strategies/rogue_5/coin/luck",
+            ]
+        );
+        let result = call(
+            &app,
+            "get_mode_entry",
+            json!({"path":"/integrated_strategies/rogue_6/scrap/scrap_g"}),
+        )
+        .await;
+        assert!(structured(&result).get("count").is_none());
+    }
+}
+
+fn theme_module_entries() -> Vec<(&'static str, &'static str, Value)> {
+    vec![
+        (
+            "rogue_2/light/san_100",
+            "通明",
+            json!({"san_max":100,"dice_group_id":"group_1",
+            "description":"<通明>阴影退避","san_dungeon_effect":"SAN_EFFECT_0"}),
+        ),
+        (
+            "rogue_2/light/range_1",
+            "灯火 ≤ 100",
+            json!({"san_max":100,"san_dungeon_effect":"SAN_EFFECT_1"}),
+        ),
+        (
+            "rogue_2/dice/die_1",
+            "六面骰子",
+            json!({"id":"die_1","face_count":6,"description":"骰子说明",
+            "usage":"投下决定事件","upgrade_dice_id":"die_2","battle_dice_id":"battle_1"}),
+        ),
+        (
+            "rogue_2/dice/die_2",
+            "die_2",
+            json!({"id":"die_2","face_count":8,"upgrade_dice_id":null}),
+        ),
+        (
+            "rogue_3/collapsal_paradigm/chaos_1",
+            "去量化",
+            json!({"id":"chaos_1","level":0,
+            "prev_chaos_id":null,"next_chaos_id":"chaos_2","function_desc":"提升坍缩值","desc":"自然数变得模糊"}),
+        ),
+        (
+            "rogue_3/foldartal/totem_1",
+            "黜人",
+            json!({"id":"totem_1","color":"RED","pos":"LOCATION","rhythm":"无可赦",
+            "usage":"选择相邻节点","normal_desc":"选择右侧节点","synergy_desc":"协同","archive_desc":"档案","combine_group_name":"normal"}),
+        ),
+        (
+            "rogue_3/foldartal/sub_buff/buff_1",
+            "延续",
+            json!({"id":"buff_1","desc":"<@ro3.get>首次宣告</>时不消耗",
+            "combined_desc":"组合效果","info":"获得条件"}),
+        ),
+        (
+            "rogue_3/interference/0",
+            "抗干扰 2",
+            json!({"sight_num":2,"level":1,"can_foresee":false,
+            "status":"","desc1":"设备失效","desc2":"前方道路更加清晰"}),
+        ),
+        (
+            "rogue_4/thought/thought_1",
+            "纯白花瓣",
+            json!({"id":"thought_1","fragment_type":"WISH","fragment_type_name":"遗愿",
+            "value":4,"weight":5,"usage":"用于解读","description":"新的世界","unlock_cond_desc":"已解锁"}),
+        ),
+        (
+            "rogue_4/epoch/epoch_1",
+            "天灾年代",
+            json!({"id":"epoch_1","disaster_type":"epoch","level":1,
+            "level_name":"成型期","function_desc":"天灾降临","desc":"碎石砸向大地"}),
+        ),
+        (
+            "rogue_4/node_upgrade/node_update_1",
+            "安全的角落§1",
+            json!({"node_type":"REST","node_level":1,
+            "node_name":"安全的角落§1","desc":"消除年代影响","cost_item_id":"thought_1","cost_item_count":2}),
+        ),
+        (
+            "rogue_5/coin/coin_1",
+            "大炎通宝",
+            json!({"id":"coin_1","display_copper_id":"coin_a",
+            "variant_count":3,"copper_type":"BLANK","copper_type_name":"随盒赠钱","lucky_level":"MID",
+            "lucky_level_name":"衡钱","usage":"平平无奇","description":"随处可见","poem_list":["熔铸技兴","炎币一统"],
+            "layer_cnt_desc":"已投出{0}次"}),
+        ),
+        (
+            "rogue_5/coin/gild/gild_1",
+            "锈色",
+            json!({"gild_type_id":"gild_1","gild_desc":"源石锭+1"}),
+        ),
+        (
+            "rogue_5/coin/luck/MID",
+            "衡钱",
+            json!({"lucky_level":"MID","lucky_desc":"无灾则安","lucky_usage":"效果均衡"}),
+        ),
+        (
+            "rogue_5/wrath/wrath_1",
+            "戌绘",
+            json!({"id":"wrath_1","group":"wrath","level":1,
+            "level_name":"朦胧","is_pacified":false,"function_desc":"受到便符附着","desc":"敬刻十一卷生花"}),
+        ),
+        (
+            "rogue_5/sky_node/origin",
+            "起点",
+            json!({"evt_type":"ORIGIN","desc":"无","is_repeatedly":false}),
+        ),
+        (
+            "rogue_6/weather/weather_a",
+            "黑流地脉",
+            json!({"id":"weather_a","is_positive":false,"level":1,
+            "level_name":"早期","weather_type":"weather_1","function_desc":"出现额外的猎犬","desc":"黑流无处不在"}),
+        ),
+        (
+            "rogue_6/weather/sub/weather_b",
+            "改良",
+            json!({"id":"weather_b","is_positive":true,
+            "weather_type":"sub_weather_1","function_desc":"源石锭+2","desc":"还有许多步骤"}),
+        ),
+        (
+            "rogue_6/scrap/scrap_m",
+            "报废轮子",
+            json!({"id":"scrap_m","scrap_type":"MOVE","scrap_type_name":"加工品",
+            "sell_price":1,"scrap_desc":"移动至<color=#20b4a1>直线2格内</color>任意节点","description":"继续损坏",
+            "count":1,"range":"r-6","step":1}),
+        ),
+        (
+            "rogue_6/scrap/scrap_g",
+            "scrap_g",
+            json!({"id":"scrap_g","scrap_type":"GOODS","scrap_type_name":"自然物"}),
+        ),
+        (
+            "rogue_6/scrap/scrap_p",
+            "scrap_p",
+            json!({"id":"scrap_p","scrap_type":"PASSIVE","scrap_type_name":"概念体"}),
+        ),
+        (
+            "rogue_6/grid_zone/buoy_1",
+            "流窜“居民”",
+            json!({"id":"buoy_1","is_visible":true,
+            "usage":"占领了这个地方","description":"必须经过恶战"}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn theme_module_search_indexes_aliases_categories_and_cleaned_text() {
+    let source = roguelike_with_theme_modules();
+    let fixture = Fixture::new(&[(ROGUE_TABLE, &source.to_string())], &[]);
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        for (pattern, path, category, snippet) in [
+            (
+                "水月.*骰子.*六面骰子.*die_1",
+                "rogue_2/dice/die_1",
+                "dice",
+                "投下决定事件",
+            ),
+            (
+                "萨米.*附魔.*延续.*首次宣告",
+                "rogue_3/foldartal/sub_buff/buff_1",
+                "sub_buff",
+                "首次宣告时不消耗",
+            ),
+            (
+                "天灾年代.*扩张期.*萨卡兹",
+                "rogue_4/epoch/epoch_2",
+                "epoch",
+                "扩张期 · 额外天灾",
+            ),
+            (
+                "界园.*通宝.*大炎通宝",
+                "rogue_5/coin/coin_1",
+                "coin",
+                "随盒赠钱 · 平平无奇",
+            ),
+            (
+                "黑流.*引擎配件.*报废轮子",
+                "rogue_6/scrap/scrap_m",
+                "scrap",
+                "加工品 · 移动至直线2格内任意节点",
+            ),
+        ] {
+            let result = call(&app, "search", json!({"scope":"modes","pattern":pattern})).await;
+            let result = structured(&result);
+            assert_eq!(result["total"], 1, "{backend}: {pattern}");
+            let hit = &result["results"][0];
+            assert_eq!(hit["category"], category);
+            assert_eq!(hit["path"], format!("/integrated_strategies/{path}"));
+            assert_eq!(hit["text"], snippet);
+            let result = call(&app, "get_mode_entry", json!({"path":hit["path"]})).await;
+            assert_eq!(structured(&result)["name"], hit["name"]);
+            assert_eq!(structured(&result)["path"], hit["path"]);
+        }
+    }
+}
