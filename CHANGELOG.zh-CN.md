@@ -8,6 +8,19 @@
 
 ## [Unreleased]
 
+## [3.3.0-alpha.1] - 2026-12-02
+
+**预发布说明**：本版本是基于 `next/3.3` 分支构建的 `3.3.0` Minor 线早期预览版。`3.2.x` 稳定维护线（含计划中的 `3.2.5` 补丁版）仍保持独立演进；本版本仅发布至预发布通道（npm `@next`、Docker `:next`、PyPI `3.3.0a1`、crates.io `3.3.0-alpha.1`、GitHub Pre-release），不影响默认稳定通道安装。
+
+### 新增
+
+- 引入子玩法虚拟文件系统（VFS）挂载树架构与 `ModeProvider` 插件层（[ADR-0024](docs/dev/adr/ADR-0024-gamemode-vfs-architecture.md)），新增 `list_modes` 与 `get_mode_entry` 两个通用工具，并扩展 `search` 支持 `scope="modes"` 与可选路径前缀 `path_prefix`（工具总数由 24 增至 **26**，`IMAGES_ENABLED=false` 时由 23 增至 **25**）。
+- 接入**集成战略**（`/integrated_strategies`）全部 6 个常驻主题（`rogue_1`–`rogue_6`）：
+  - 通用资料：`relic`（藏品，含 `difficultyUpgradeRelicGroups` 强化变体与图鉴编号）、`ending`（结局与手记，核验后跳转 `read_story`）、`squad`（战术分队，含 `bandRef` 升级形态）、`monthly_squad`（月度小队，核验后跳转 `get_operator_basic_info` 与小队通讯 `read_story`）、`scene`（事件场景与入向选项）、`difficulty`（难度等级）、`support_item`（支援道具）、`explore_tool`（萨米探索道具）、`play`（傀影剧目），并支持主题俗称别名搜索（傀影、水月、萨米、萨卡兹、界园、黑流树海、`IS#1`–`IS#6`）。
+  - 按上游 `topics[topic_id].moduleTypes` 显式门控的主题独有机制模块：水月 `light`（灯火与排异）/`dice`（骰子）；萨米 `collapsal_paradigm`（坍缩范式）/`foldartal`（密文板及 `sub_buff` 附魔）/`interference`（抗干扰指数）；萨卡兹 `thought`（思绪）/`epoch`（时代）/`node_upgrade`（节点升级）；界园 `coin`（聚合基础通宝及 `gild` 成色/`luck` 币制子目录）/`wrath`（岁时）/`sky_node`（洞天节点）；黑流树海 `weather`（主天气及 `sub` 副天气）/`scrap`（引擎配件）/`grid_zone`（区域浮标）。
+- 接入**卫戍协议**（`/stronghold_protocol`）正式赛季 `AUTOCHESS_SEASON`（`act1autochess` / `act2autochess`）全 9 类资料：`stages`（赛季关卡权重/模式及核验 `get_stage_info` 跳转）、`bonds`（盟约）、`bands`（策略）、`operators`（调配干员，单行核验 `get_operator_basic_info`）、`garrisons`（驻防特质）、`traps`（装备及金色变体区分）、`effects`（效果词条）、`bosses`（首领）与 `modes`（子模式）。
+- 阶段一零存储侵入：不改动 SQLite Schema（保持 `user_version=1`）或 AKDP 制品契约，在 SQLite 与 JSON 双后端均按数据代次惰性构建轻量化内存投影。
+
 ## [3.2.4] - 2026-11-09
 
 ### 变更
