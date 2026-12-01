@@ -38,14 +38,14 @@ export async function stdio(child, version, name = '阿米娅') {
     assert.equal(hello.result.serverInfo.version,version);
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
     const listed = await call('tools/list',{});
-    assert.equal(listed.result.tools.length,23);
+    assert.equal(listed.result.tools.length,25);
     const basic = await call('tools/call',{name:'get_operator_basic_info',arguments:{name}});
     assert(!basic.error && !basic.result.isError,JSON.stringify(basic));
     assert.match(JSON.stringify(basic.result),new RegExp(name));
     child.stdin.end();
     assert.deepEqual(await Promise.race([closed,timeout]),{code:0,signal:null});
     assert.equal(buffer.trim(),'');
-    return {tools:23,chineseTool:true,eofExit:0};
+    return {tools:25,chineseTool:true,eofExit:0};
   } finally {
     clearTimeout(timer);
     if (child.exitCode === null && child.signalCode === null) child.kill();

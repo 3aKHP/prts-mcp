@@ -511,6 +511,34 @@ function compareObservables(expected, actual, c) {
   const dataset = c.dataset ?? "minimal-gamedata-v1";
   expected = normalizeObservable(expected, c, dataset);
   actual = normalizeObservable(actual, c, dataset);
+  // ADR-0024: project the 3.3 tool surface when comparing Rust to the oracle.
+  // P0 compares two runs of the unchanged TS oracle.
+  if (PHASE_ARG !== "P0") {
+    if (c.id === "search.scope-schema-reject") {
+      expected = structuredClone(expected);
+      const content = expected.body?.result?.content?.[0];
+      if (content?.text.endsWith('"skills"')) {
+        content.text = content.text.replace(/"skills"$/, '"skills"|"modes"');
+      }
+    }
+    if ([
+      "proto.http.legacy.tools-list",
+      "proto.http.modern.tools-list",
+      "proto.stdio.legacy.tools-list",
+      "proto.stdio.modern.tools-list",
+      "proto.http.empty-data.tools-list",
+      "artwork.tools-list.images-disabled-23",
+    ].includes(c.id)) {
+      expected = structuredClone(expected);
+      const readDeclaration = (name) => JSON.parse(readFileSync(
+        join(ROOT, "src", "tools", "schemas", `${name}.tool.json`), "utf-8",
+      ));
+      const tools = expected.body.result.tools;
+      tools[tools.findIndex((tool) => tool.name === "search")] = readDeclaration("search");
+      tools.splice(tools.findIndex((tool) => tool.name === "find_speakers_in") + 1, 0,
+        readDeclaration("list_modes"), readDeclaration("get_mode_entry"));
+    }
+  }
   // D-008: only the obsolete fixed-size rationale changes in this one result.
   if (c.id === "artwork.mw.get.original-rejected") {
     expected = structuredClone(expected);
