@@ -96,7 +96,7 @@ du -sh /tmp/prts-e2e/data-rust/prts-mcp/*
 
 ## 4. 阶段三：真实 MCP 客户端全工具组调用
 
-使用真实 MCP 客户端（如 Claude Code、Claude Desktop 或 Codex）及协议测试套件接入服务，核对 `tools/list`（默认 24 个工具）并按数据域执行调用验证（具体示例参数可参考[工具使用指南](../user/tools-guide.md#2-全部-24-个工具参数示例速查表)）：
+使用真实 MCP 客户端（如 Claude Code、Claude Desktop 或 Codex）及协议测试套件接入服务，核对 `tools/list`（默认 26 个工具）并按数据域执行调用验证（具体示例参数可参考[工具使用指南](../user/tools-guide.md#2-全部-26-个工具参数示例速查表)）：
 
 | 工具域 | 代表性调用链路 | 关键验证点 |
 | --- | --- | --- |
@@ -104,6 +104,7 @@ du -sh /tmp/prts-e2e/data-rust/prts-mcp/*
 | **干员资料** | `get_operator_basic_info(action="basic" / "skills" / "stats")`、`archives`、`voicelines`、`memoirs` | 基础档案、技能专精逐级数值、指定精英阶段/等级面板插值、语音与密录 `story_key` 解析正常。 |
 | **关卡与物品** | `list_stages` / `get_stage_info`、`list_enemies` / `get_enemy_info`、`get_stage_enemies`、`get_enemy_appearances`、`list_items` / `get_item_info`、`search` | 分页过滤、关卡级敌方数值覆盖、跨干员基建/战斗技能反查与结构化输出正常。 |
 | **剧情检索** | `list_story_events` → `list_stories` → `get_story_summary` / `read_story` / `read_activity` / `search_stories` / `find_character_appearances` / `find_speakers_in` | 主线、活动与集成战略（`roguelike`）剧情目录完整，角色出场统计与正则上下文搜索准确。 |
+| **子玩法目录** | `list_modes` → `search(scope="modes", path_prefix=...)` → `get_mode_entry` | 集成战略六主题与卫戍协议正式赛季目录浏览、别名消歧、强化变体与核验跨工具跳转（`read_story` / `get_operator_basic_info` / `get_stage_info`）正常。 |
 | **干员立绘** | `operator_artwork(action="list")` → `operator_artwork(action="get")` | 在线 MediaWiki 模式下返回有效 `artwork_id`，`get` 返回真实可解码的 base64 PNG 图像，二次请求命中内存缓存。 |
 
 同时抽查 `PRTS_OUTPUT_CHANNEL`（`content` / `structured` / `both`）、HTTP 请求头/查询参数覆盖，以及 legacy 有状态会话与 `2026-07-28` 无状态现代信封的协议行为。
