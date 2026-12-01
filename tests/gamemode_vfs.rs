@@ -230,7 +230,7 @@ fn stronghold() -> Value {
             "AUTOCHESS_SEASON": {
                 "act2autochess": {
                     "stageDatasDict": {"act1autochess_m01": {"weight": 50, "mode": ["mode_training_1"]}},
-                    "modeDataDict": {"mode_training_1": {"name":"入门协议"}}
+                    "modeDataDict": {"mode_training_1": {"name":" <color=#FF0000>入门协议</color> "}}
                 },
                 "act1autochess": {
                     "stageDatasDict": {
@@ -1205,13 +1205,308 @@ async fn stronghold_preserves_season_weights_and_verifies_stage_targets() {
     }
 }
 
+fn stronghold_categories() -> Value {
+    let mut source = stronghold();
+    let seasons = &mut source["activity"]["AUTOCHESS_SEASON"];
+    let act1 = &mut seasons["act1autochess"];
+    act1["bondInfoDict"] = json!({"yanShip": {
+        "bondId":null, "name":"炎", "desc":"【炎】干员<@ba.vup>攻击力</>提升\n<在场<@autochess.dgreen>6</>名干员>生效",
+        "activeCount":3, "activeCondition":"BOARD", "activeType":"BATTLE", "effectId":"bondeffect_yan", "weight":10
+    }});
+    act1["bandDataListDict"] = json!({
+        "band_bldsk":{"bandId":null,"effectId":"strategy","bandDesc":"全队攻击力提升","sortId":1,"totalHp":27,"victorCount":3,
+            "modeTypeList":["LOCAL","SINGLE"],"bandRewardModulus":1.25},
+        "band_unnamed":{"effectId":"unnamed","modeTypeList":null}
+    });
+    act1["effectInfoDataDict"] = json!({
+        "strategy":{"effectName":"重点监护", "effectType":"BAND_INITIAL", "effectCounterType":"NONE"},
+        "equip":{"effectId":null,"effectName":"炎国匕首","effectDesc":"<b>攻击力</b>提升","continuedRound":-1,"enemyPrice":0},
+        "unnamed":{"effectName":"  "}
+    });
+    act1["trapChessDataDict"] = json!({
+        "equip_a":{"chessId":null,"isGolden":null,"effectId":"equip","giveBondId":"yanShip","purchasePrice":1,"upgradeChessId":"equip_b",
+            "upgradeNum":2,"trapDuration":-1,"canGiveBond":false,"itemType":"EQUIP"},
+        "equip_b":{"effectId":"equip","isGolden":true},
+        "equip_missing":{"effectId":"missing"}
+    });
+    act1["charShopChessDatas"] = json!({
+        "shop_a":{"charId":"char_test","goldenChessId":"shop_b","chessLevel":2,"chessType":"PRESET","isHidden":false},
+        "shop_copy":{"charId":"char_test"},
+        "shop_diy":{"charId":null},
+        "shop_missing":{"charId":"char_missing"},
+        "shop_token":{"charId":"token_test"}
+    });
+    act1["charChessDataDict"] = json!({
+        "shop_a":{"bondIds":["yanShip"],"garrisonIds":["garrison_a"],"upgradeChessId":"shop_b","upgradeNum":3},
+        "shop_b":{"garrisonIds":["garrison_a","garrison_b"]},
+        "shop_copy":{"garrisonIds":["garrison_a"]},
+        "shop_diy":{"bondIds":{},"garrisonIds":null},
+        "shop_missing":{"garrisonIds":["garrison_a"]},
+        "shop_token":{"garrisonIds":["garrison_a"]}
+    });
+    act1["garrisonDataDict"] = json!({
+        "garrison_a":{"garrisonDesc":"<战斗中>使【炎】干员<@ba.vup>攻速</>提升","eventType":"IN_BATTLE",
+            "eventTypeDesc":"作战能力","effectType":"GAIN_BUFF","charLevel":0},
+        "garrison_b":{"description":"精锐驻防效果"}
+    });
+    act1["bossInfoDict"] = json!({"boss_1":{
+        "bossId":null, "sortId":1, "weight":6, "bloodPoint":247500, "bloodPointNormal":675000,
+        "bloodPointHard":1800000, "bloodPointAbyss":0, "isHidingBoss":false
+    }});
+    act1["modeDataDict"]["mode_training_1"] = json!({
+        "modeId":null,"name":"入门协议","code":"AC-TR-1","sortId":1,"desc":"用以熟悉协议内容的模式",
+        "effectDescList":["<@ba.vup>仅可使用预置干员</>"],"preposedMode":null,"unlockText":"完成教程",
+        "modeType":"LOCAL","modeDifficulty":"TRAINING","activeBondIdList":["yanShip"]
+    });
+    let from_act1 = act1.clone();
+    let act2 = &mut seasons["act2autochess"];
+    for (key, value) in from_act1.as_object().unwrap() {
+        if key != "stageDatasDict" {
+            act2[key] = value.clone();
+        }
+    }
+    act2["bondInfoDict"]["yanShip"]["desc"] = json!("【炎】干员的攻击范围扩大");
+    act2["bandDataListDict"]["band_bldsk"]["totalHp"] = json!(28);
+    act2["bossInfoDict"]["boss_1"]["bloodPointAbyss"] = json!(3600000);
+    seasons["act1vautochess"] = json!({});
+    source
+}
+
+async fn stronghold_entry(app: &AppHandle, season: &str, entry: &str) -> Value {
+    call(
+        app,
+        "get_mode_entry",
+        json!({"path": format!("/stronghold_protocol/{season}/{entry}")}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn stronghold_lists_and_reads_all_categories_in_each_season() {
+    let source = stronghold_categories().to_string();
+    let fixture = Fixture::new(&[(ACTIVITY_TABLE, &source)], &[]);
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        for (season, hp, stages, abyss_hp) in [
+            ("act1autochess", 27, 2, 0),
+            ("act2autochess", 28, 1, 3600000),
+        ] {
+            let prefix = format!("/stronghold_protocol/{season}");
+            let result = call(&app, "list_modes", json!({"path":prefix})).await;
+            let dirs = structured(&result)["items"].as_array().unwrap();
+            let expected = [
+                ("bands", "策略", "Strategies", 2),
+                ("bonds", "盟约", "Bonds", 1),
+                ("bosses", "首领", "Bosses", 1),
+                ("effects", "效果词条", "Effects", 3),
+                ("garrisons", "驻防特质", "Garrisons", 2),
+                ("modes", "子模式", "Modes", 1),
+                ("operators", "调配干员", "Operators", 5),
+                ("stages", "关卡", "Stages", stages),
+                ("traps", "装备", "Equipment", 3),
+            ];
+            assert_eq!(dirs.len(), expected.len());
+            for (dir, (category, name, english, count)) in dirs.iter().zip(expected) {
+                assert_eq!(
+                    dir,
+                    &json!({"path":format!("{prefix}/{category}"),
+                    "type":"dir", "name":name, "subtitle":english, "count":count})
+                );
+                let listing = call(&app, "list_modes", json!({"path":dir["path"]})).await;
+                let entries = &structured(&listing)["items"];
+                assert_eq!(entries.as_array().unwrap().len(), count);
+                for path in paths(entries) {
+                    let entry = call(&app, "get_mode_entry", json!({"path":path})).await;
+                    assert_eq!(structured(&entry)["path"], path);
+                }
+            }
+
+            let band = stronghold_entry(&app, season, "bands/band_bldsk").await;
+            assert_eq!(structured(&band)["band_id"], "band_bldsk");
+            assert_eq!(structured(&band)["name"], "重点监护");
+            assert_eq!(structured(&band)["total_hp"], hp);
+            assert_eq!(
+                structured(&band)["mode_type_list"],
+                json!(["LOCAL", "SINGLE"])
+            );
+            assert_eq!(structured(&band)["band_reward_modulus"], 1.25);
+            let bond = stronghold_entry(&app, season, "bonds/yanShip").await;
+            assert_eq!(structured(&bond)["bond_id"], "yanShip");
+            let desc = if season == "act1autochess" {
+                "【炎】干员攻击力提升\n〈在场6名干员〉生效"
+            } else {
+                "【炎】干员的攻击范围扩大"
+            };
+            assert_eq!(structured(&bond)["desc"], desc);
+            assert!(content(&bond).contains(desc));
+            assert_eq!(structured(&bond)["active_count"], 3);
+            let boss = stronghold_entry(&app, season, "bosses/boss_1").await;
+            assert_eq!(structured(&boss)["boss_id"], "boss_1");
+            assert_eq!(structured(&boss)["blood_point_abyss"], abyss_hp);
+            let mode = stronghold_entry(&app, season, "modes/mode_training_1").await;
+            assert_eq!(structured(&mode)["mode_id"], "mode_training_1");
+            assert_eq!(structured(&mode)["active_bond_id_list"], json!(["yanShip"]));
+            assert_eq!(
+                structured(&mode)["effect_desc_list"],
+                json!(["仅可使用预置干员"])
+            );
+            let effect = stronghold_entry(&app, season, "effects/equip").await;
+            assert_eq!(structured(&effect)["effect_id"], "equip");
+            assert_eq!(structured(&effect)["effect_desc"], "攻击力提升");
+            let equip = stronghold_entry(&app, season, "traps/equip_a").await;
+            assert_eq!(structured(&equip)["chess_id"], "equip_a");
+            assert_eq!(structured(&equip)["is_golden"], false);
+            assert_eq!(structured(&equip)["effect_desc"], "攻击力提升");
+            assert_eq!(structured(&equip)["bond_name"], "炎");
+            for (path, name) in [
+                ("traps/equip_a", "炎国匕首"),
+                ("traps/equip_b", "炎国匕首（进阶）"),
+                ("traps/equip_missing", "equip_missing"),
+                ("effects/unnamed", "unnamed"),
+                ("bands/band_unnamed", "band_unnamed"),
+            ] {
+                assert_eq!(
+                    structured(&stronghold_entry(&app, season, path).await)["name"],
+                    name
+                );
+            }
+        }
+        let root = call(&app, "list_modes", json!({"path":"/stronghold_protocol"})).await;
+        assert_eq!(structured(&root)["total"], 2);
+    }
+}
+
+#[tokio::test]
+async fn stronghold_verifies_operator_and_garrison_links_and_search_round_trips() {
+    let fixture = Fixture::new(
+        &[
+            (ACTIVITY_TABLE, &stronghold_categories().to_string()),
+            (
+                CHARACTER_TABLE,
+                r#"{"char_test":{"name":"见行者","displayNumber":"LT01"},"token_test":{"name":"测试召唤物"}}"#,
+            ),
+        ],
+        &[],
+    );
+    // Keep only SQLite's derived character entities and names. Raw table reads cannot supply these names.
+    Connection::open(fixture.root.join("data.sqlite"))
+        .unwrap()
+        .execute(
+            "DELETE FROM sources WHERE namespace='excel' AND path=?1",
+            [CHARACTER_TABLE],
+        )
+        .unwrap();
+
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let season = "act1autochess";
+        let target = json!({"tool":"get_operator_basic_info","args":{"name":"见行者"}});
+        let result = stronghold_entry(&app, season, "operators/shop_a").await;
+        let operator = structured(&result);
+        assert_eq!(operator["name"], "见行者");
+        assert_eq!(operator["chess_level"], 2);
+        assert_eq!(operator["bond_names"], json!(["炎"]));
+        assert_eq!(
+            operator["garrison_descriptions"],
+            json!(["〈战斗中〉使【炎】干员攻速提升"])
+        );
+        assert_eq!(operator["golden_chess_id"], "shop_b");
+        assert!(content(&result).contains("等阶 2"));
+        assert_eq!(
+            operator["links"],
+            json!([{
+                "tier":"direct","relation":"operator","label":"见行者","target_id":"char_test","target":target
+            }])
+        );
+        let base = call(&app, "get_operator_basic_info", target["args"].clone()).await;
+        assert_eq!(structured(&base)["name"], "见行者");
+
+        let garrison = stronghold_entry(&app, season, "garrisons/garrison_a").await;
+        let data = structured(&garrison);
+        assert_eq!(data["name"], "作战能力 (garrison_a)");
+        assert_eq!(
+            data["char_ids"],
+            json!(["char_missing", "char_test", "token_test"])
+        );
+        assert_eq!(data["links"][0]["target_id"], "char_missing");
+        assert!(data["links"][0].get("target").is_none());
+        assert_eq!(data["links"][1]["target"], target);
+        assert_eq!(data["links"][2]["label"], "测试召唤物");
+        assert!(data["links"][2].get("target").is_none());
+        let elite = stronghold_entry(&app, season, "garrisons/garrison_b").await;
+        assert_eq!(structured(&elite)["links"], operator["links"]);
+
+        for (id, name, target_id) in [
+            ("shop_missing", "char_missing", Some("char_missing")),
+            ("shop_token", "测试召唤物", Some("token_test")),
+            ("shop_diy", "shop_diy", None),
+        ] {
+            let entry = stronghold_entry(&app, season, &format!("operators/{id}")).await;
+            let data = structured(&entry);
+            assert_eq!(data["name"], name);
+            if let Some(target_id) = target_id {
+                assert_eq!(data["links"][0]["target_id"], target_id);
+                assert!(data["links"][0].get("target").is_none());
+            } else {
+                assert_eq!(data["links"], json!([]));
+                assert_eq!(data["bond_ids"], json!([]));
+                assert_eq!(data["garrison_ids"], json!([]));
+            }
+        }
+
+        let cached_datasets = app.snapshot().datasets.len();
+        for (pattern, total) in [
+            ("见行者", 4),
+            ("炎.*干员", 12),
+            (
+                "卫戍协议.*act1autochess.*策略.*重点监护.*攻击力提升.*Strategies",
+                1,
+            ),
+            ("在场6名干员", 1),
+        ] {
+            let result = call(
+                &app,
+                "search",
+                json!({
+                    "scope":"modes","path_prefix":"/stronghold_protocol","pattern":pattern
+                }),
+            )
+            .await;
+            let results = &structured(&result)["results"];
+            let paths = paths(results);
+            assert_eq!(paths.len(), total, "{pattern}: {paths:?}");
+            assert!(paths.is_sorted());
+            for hit in results.as_array().unwrap() {
+                let entry = call(&app, "get_mode_entry", json!({"path":hit["path"]})).await;
+                assert_eq!(structured(&entry)["name"], hit["name"]);
+                assert!(!hit["text"].as_str().unwrap().contains("<@"));
+            }
+        }
+        if backend == "sqlite" {
+            assert_eq!(app.snapshot().datasets.len(), cached_datasets);
+        }
+    }
+}
+
 #[tokio::test]
 async fn stronghold_handles_null_collections_and_empty_mode_metadata() {
     let mut source = stronghold();
     source["basicInfo"] = Value::Null;
     let seasons = &mut source["activity"]["AUTOCHESS_SEASON"];
-    seasons["act1autochess"]["modeDataDict"] = Value::Null;
-    seasons["act1autochess"]["stageDatasDict"]["act1autochess_m02"]["mode"] = json!([]);
+    for key in [
+        "modeDataDict",
+        "bandDataListDict",
+        "bondInfoDict",
+        "bossInfoDict",
+        "effectInfoDataDict",
+        "garrisonDataDict",
+        "charShopChessDatas",
+        "charChessDataDict",
+        "trapChessDataDict",
+    ] {
+        seasons["act1autochess"][key] = Value::Null;
+    }
+    seasons["act1autochess"]["stageDatasDict"]["act1autochess_m02"]["mode"] = Value::Null;
     seasons["act2autochess"]["modeDataDict"]["mode_training_1"]["name"] = json!("");
     let fixture = Fixture::new(&[(ACTIVITY_TABLE, &source.to_string())], &[]);
 
@@ -1221,6 +1516,16 @@ async fn stronghold_handles_null_collections_and_empty_mode_metadata() {
         assert_eq!(
             structured(&listing)["items"][0]["name"],
             "卫戍协议 (act1autochess)"
+        );
+        let act1 = call(
+            &app,
+            "list_modes",
+            json!({"path":"/stronghold_protocol/act1autochess"}),
+        )
+        .await;
+        assert_eq!(
+            paths(&structured(&act1)["items"]),
+            ["/stronghold_protocol/act1autochess/stages"]
         );
         let cases = [
             (
@@ -1240,6 +1545,28 @@ async fn stronghold_handles_null_collections_and_empty_mode_metadata() {
             let entry = call(&app, "get_mode_entry", json!({"path":path})).await;
             assert_eq!(structured(&entry)["modes"], modes);
             assert_eq!(content(&entry).contains(" · 模式："), modes != json!([]));
+        }
+    }
+
+    let fixture = Fixture::new(
+        &[(
+            ACTIVITY_TABLE,
+            r#"{"activity":{"AUTOCHESS_SEASON":{
+        "act1autochess":{"stageDatasDict":null}, "act2autochess":{}
+    }}}"#,
+        )],
+        &[],
+    );
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        for season in ["act1autochess", "act2autochess"] {
+            let empty = call(
+                &app,
+                "list_modes",
+                json!({"path":format!("/stronghold_protocol/{season}")}),
+            )
+            .await;
+            assert_eq!(structured(&empty)["items"], json!([]));
         }
     }
 }
