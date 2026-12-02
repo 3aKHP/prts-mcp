@@ -281,6 +281,9 @@ for (const version of ['3.0.0-rc.1', '3.0.0']) test(`GitHub ${version} notes pre
     assert(notes.includes('### 新增\n\n- 已审定的中文发行说明。'));
     assert(notes.includes(`npm install -g prts-mcp@${version}`));
     assert(notes.includes(version === '3.0.0' ? '@latest' : '@next'));
+    assert(notes.includes(`pip install prts-mcp==${version === '3.0.0' ? '3.0.0' : '3.0.0rc1'}`));
+    assert(notes.includes(`cargo install prts-mcp --locked --version ${version} --bin prts-mcp`));
+    assert(notes.includes(`ghcr.io/3akhp/prts-mcp:${version}`));
     assert(!notes.includes('Historical English text') && !notes.includes('中文历史记录'));
     assert(!notes.includes('remain M4') && !notes.includes('gates remain open'));
     assert(notes.includes(`/blob/${f.manifest.commit}/docs/migration-2.x-to-3.0.md`));
