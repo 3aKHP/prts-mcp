@@ -8,6 +8,10 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+### Added
+
+- `prtsctl doctor` now reports read-only available disk space (`disk_space`) for active sync roots and warns when free space is below the recommended update headroom (SQLite ~1.1 GiB, JSON 512 MiB, local artwork 3 GiB / 6 GiB with originals).
+
 ## [3.2.4] - 2026-11-09
 
 ### Changed

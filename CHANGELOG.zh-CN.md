@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- `prtsctl doctor` 新增只读磁盘空间余量检查（`disk_space`），报告各同步目录所在文件系统的可用空间并在低于同步更新建议余量（SQLite 约 1.1 GiB、JSON 512 MiB、本地立绘 3 GiB / 含原图 6 GiB）时给出 `warning` 提示。
+
 ## [3.2.4] - 2026-11-09
 
 ### 变更
