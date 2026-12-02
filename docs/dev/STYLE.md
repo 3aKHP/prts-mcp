@@ -109,13 +109,13 @@ MCP 工具的 `description` 与参数 Schema 是 LLM 选择工具的核心依据
 
 ### `unsafe` 与原生 C 边界
 
-- 仓库中的 `unsafe` 限于已审查的原生与 OS 系统调用边界：正则引擎绑定（`text/regex_compat.rs` + `native/regexp.c`）、进程内存统计（`diagnostics/` + `native/process_memory.c`）、本机管理通道的权限校验（`control/windows.rs` 的命名管道安全描述符与 `control/unix.rs` 的 `geteuid`）、Windows 启动桥父进程句柄监听（`launcher.rs`）以及 Windows 文件句柄唯一标识读取（`storage/identity.rs`）。
+- 仓库中的 `unsafe` 限于已审查的原生与 OS 系统调用边界：正则引擎绑定（`text/regex_compat.rs` + `native/regexp.c`）、进程内存与磁盘空间查询（`diagnostics/` + `native/process_memory.c`）、本机管理通道的权限校验（`control/windows.rs` 的命名管道安全描述符）、Windows 启动桥父进程句柄监听（`launcher.rs`）以及 Windows 文件句柄唯一标识读取（`storage/identity.rs`）。
 - 每一处 `unsafe` 块必须注释说明指针有效性、缓冲区长度、生命周期与释放责任；严禁将裸指针泄露到高层业务模块。
 
 ### 标准流与进程生命周期
 
 - **`stdout` 仅用于输出 MCP 协议报文**；所有启动、同步与调试日志一律输出至 `stderr`。
-- 保持 stdio EOF 正常退出、HTTP 会话空闲淘汰、POSIX 信号（`SIGINT`/`SIGTERM`/`SIGHUP`）优雅停机以及 Windows 下 npm 启动桥父进程退出的联动清理语义。
+- 保持 stdio EOF 正常退出、HTTP 会话空闲淘汰、POSIX 信号（`SIGINT`/`SIGTERM`/`SIGHUP`）优雅停机以及 Windows 下 npm/PyPI 启动桥父进程退出的联动清理语义。
 
 ---
 

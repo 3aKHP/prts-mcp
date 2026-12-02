@@ -1,6 +1,6 @@
 # Rust 候选发行物与发布流程
 
-本文面向发行维护者，说明 PRTS-MCP 3.x 原生归档包、npm 包与 Docker 镜像的候选打包、跨平台汇总、工作流门禁与发布流程。
+本文面向发行维护者，说明 PRTS-MCP 3.x 五大发行渠道（原生归档与 GitHub Releases、npm、PyPI 原生 Wheel、`crates.io` 与 GHCR Docker 镜像）的候选打包、跨平台汇总、工作流门禁与发布流程。
 
 - 五平台原生归档要求见 [`NATIVE-PLATFORMS.md`](NATIVE-PLATFORMS.md)
 - npm 9 包结构见 [`NPM-DISTRIBUTION.md`](NPM-DISTRIBUTION.md)
@@ -83,8 +83,7 @@ node tools/release/probe-native.mjs linux-x64
 1. **npm（9 包有序发布）**：
    - 使用 Node 24 与 `npm >= 11.21.0` 通过 OIDC provenance 签名按依赖顺序发布：`5 个平台包 → @3akhp/prts-mcp-data → @3akhp/prts-mcp-runtime → prts-mcp & prts-mcp-ts`。
    - 预发布版本显式使用 `--tag next` 发布，并在 30 分钟传播窗口内轮询确认 registry 上的版本 `integrity` 与 `next` 标签均已就位，同时核验 `prts-mcp-ts` 的 `latest` / `lts-2.8` / `lts-1.7` 等既有标签未被改动。
-   - 正式版（自 `3.0.0` 起）以 `--tag latest` 发布并确认 `latest` 就位，其余既有标签（包括 `next`）保持不变。
-   - *注：npm registry 要求每个新创建的包名必须拥有 `latest` dist-tag；8 个 3.x 新增包名在首次注册时自动生成的占位 `latest` 标签在 M5 前保持不动，候选期安装请始终显式指定 `@next` 或精确版本号。*
+   - 正式版以 `--tag latest` 发布并确认 `latest` 就位，其余既有标签（包括 `next`）保持不变；安装预发布候选时请显式指定 `@next` 或精确版本号。
 2. **GHCR（双架构容器镜像）**：
    - 加载经过验证的 `linux-x64` 与 `linux-arm64` 镜像归档，校验 Image ID 与架构后推送单架构标签，并合成多架构 manifest（预发布为 `:3.x.y-...` 与 `:next`；正式版为 `:3.x.y`、`:3` 与 `:latest`，不更新 `:next`）。
 3. **GitHub Releases**：
@@ -95,7 +94,7 @@ node tools/release/probe-native.mjs linux-x64
 
 ## 5. Cargo 源码发行
 
-[`cargo-source.yml`](../../.github/workflows/cargo-source.yml) 在 Linux `x64` 从同一提交生成 `cargo-source-candidate` 工件（包含 `.crate` 归档与 `SOURCE.json`）。`node tools/cargo/verify.mjs` 在工作树外解包并执行默认 `cargo install`，核对仅包含六个公开入口（含 `prtsctl`），随后验证 `stdio`、HTTP、协议版本、离线夹具查询与进程退出。源码包包含原生 C 源码、契约声明与许可证，不包含备用游戏数据。终端用户安装命令为 `cargo install prts-mcp --locked --bin prts-mcp`（需 `Rust >= 1.89` 与 C 编译器），首个上架版本为 `3.2.1`。
+[`cargo-source.yml`](../../.github/workflows/cargo-source.yml) 在 Linux `x64` 从同一提交生成 `cargo-source-candidate` 工件（包含 `.crate` 归档与 `SOURCE.json`），随后由 `node tools/cargo/verify.mjs` 在工作树外解包执行默认 `cargo install`，验证全部六个公开入口（含 `prtsctl`）及 `stdio`/HTTP 协议、离线夹具查询与进程退出行为。源码包包含原生 C 源码、契约声明与许可证，不含备用游戏数据；终端用户可通过 `cargo install prts-mcp --locked --bin prts-mcp` 安装（需 `Rust >= 1.89` 与 C 编译器）。
 
 Cargo 渠道的发布与校验遵循以下流程：
 
@@ -106,7 +105,7 @@ Cargo 渠道的发布与校验遵循以下流程：
    - 由于 `cargo publish` 会在发布阶段重新生成 `.crate` 归档，`tools/cargo/publish.mjs` 强制要求当前提交、Cargo 版本与干净工作树状态与候选阶段完全一致，且重新打包的 SHA-256 必须与已通过安装验证的 `cargo-source-candidate` 完全吻合后才允许上传（npm、PyPI、Docker 与原生归档仍保持不重新打包）。
    - 上传完成后脚本直接读取 `crates.io` 注册表索引核对实际 SHA-256；若远端已存在相同版本且摘要一致则幂等跳过，若摘要冲突或版本已被 yank 则立即报错中止。
 3. **跨渠道编排顺序**：
-   - `cargo-source` 验证通过后才允许启动 `publish-npm`；当启用 `RUST_CRATES_PUBLISH_ENABLED=true` 时，GitHub Release 与 GHCR 发布任务（`publish-non-npm`）还会等待 `publish-crates` 成功。
+   - `native` 与 `cargo-source` 均验证通过后，才启动 `publish-npm`、`publish-crates` 与 `publish-pypi`；当启用 `RUST_CRATES_PUBLISH_ENABLED=true` 或 `RUST_PYPI_PUBLISH_ENABLED=true` 时，GitHub Release 与 GHCR 发布任务（`publish-non-npm`）会等待上述发布任务全部成功后执行。
 
 ---
 

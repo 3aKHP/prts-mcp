@@ -56,12 +56,13 @@ cargo build --locked
 ./scripts/check-runtime.sh --full
 ```
 
-`./scripts/check-runtime.sh --full` 会依次执行：
-1. 准备测试夹具与 `contracts/validation-assets.json` 中固定 SHA-256 的四项 AKDP 验证资产（写入 `.runtime/`）；
-2. `cargo fmt --all -- --check` 与 `cargo clippy --locked --all-targets -- -D warnings`；
-3. 全量 Rust 单元与集成测试（`cargo test --locked`）及打包辅助程序测试（`cargo test --locked --example package_data`）；
-4. Release 二进制与打包辅助程序联合构建（`cargo build --locked --release --bins --example package_data`）；
-5. 分别在 JSON 与 SQLite 两种数据后端下执行 384 个冻结 MCP 差分对照用例，并运行进程级生命周期测试与扩展原生正则测试。
+`./scripts/check-runtime.sh --full` 会按以下顺序执行：
+1. `cargo fmt --all -- --check` 格式校验；
+2. 联合构建 Release 二进制与打包/数据编译辅助程序（`cargo build --locked --release --bins --example package_data --example data_compiler`）；
+3. 准备测试夹具与 `contracts/validation-assets.json` 中固定 SHA-256 的四项 AKDP 验证资产（写入 `.runtime/`，复用上一步已编译的 `data_compiler`）；
+4. `cargo clippy --locked --all-targets -- -D warnings` 静态检查；
+5. 全量 Rust 单元与集成测试（`cargo test --locked`）及打包辅助程序测试（`cargo test --locked --example package_data`）；
+6. 并行执行 JSON 与 SQLite 双后端的 384 项冻结 MCP 差分对照、进程级生命周期测试与扩展原生正则测试。
 
 开发与测试构建默认只保留文件名和行号所需的调试信息（`debug = "line-tables-only"`），并启用增量编译，以减少本地产物占用。需要在调试器中查看变量和类型时，可临时使用 `CARGO_PROFILE_DEV_DEBUG=2 cargo build --locked`；测试使用 `CARGO_PROFILE_TEST_DEBUG=2 cargo test --locked`。Release 构建仍关闭调试信息。
 
