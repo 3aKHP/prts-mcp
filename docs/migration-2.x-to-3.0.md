@@ -17,11 +17,11 @@ PRTS-MCP 3.0 将底层业务实现统一为原生 Rust，同时完整保留 2.8.
 
 ```bash
 # 方案 A：保留 2.x 的 prts-mcp-ts 命令名，直接升级到 3.x
-npm install -g prts-mcp-ts@3.0.0
+npm install -g prts-mcp-ts@3.2.4
 prts-mcp-ts-stdio
 
 # 方案 B：改用 3.x 新主包 prts-mcp（默认启动 HTTP，可通过环境变量切 stdio）
-npm install -g prts-mcp@3.0.0
+npm install -g prts-mcp@3.2.4
 ```
 
 > **关于版本标签的说明**：3.0.0 发布后，不带版本标签的 `npm install -g prts-mcp-ts` 与 `ghcr.io/3akhp/prts-mcp:latest` 会安装 3.x。已固定 GHCR `:2`、npm `@lts-2.8`、精确 `2.8.x` 版本号或未更新锁文件的部署不会被自动升级到 3.x。`lts/2.8` 与 `lts/1.7` 分支将继续接收维护修复至 **2027-07-02**。
@@ -34,12 +34,13 @@ npm install -g prts-mcp@3.0.0
 
 | 启动命令 / 入口 | 默认传输模式 | 切换传输模式的方式 |
 | --- | --- | --- |
-| **`prts-mcp`**（原生二进制 / npm 新主包） | **Streamable HTTP**（`:3000/mcp`） | 设置 `PRTS_TRANSPORT=stdio` 切换为 stdio。 |
+| **`prts-mcp`**（原生二进制 / Cargo / npm 新主包）与 **`prtsctl serve`** | **Streamable HTTP**（`:3000/mcp`） | 设置 `PRTS_TRANSPORT=stdio` 切换为 stdio。 |
 | **`prts-mcp-ts` / `prts-mcp-ts-bun`**（兼容命令） | **Streamable HTTP**（`:3000/mcp`） | 固定为 HTTP（忽略 `PRTS_TRANSPORT`）。 |
 | **`prts-mcp-ts-stdio`**（兼容命令） | **stdio** | 固定为 stdio（忽略 `PRTS_TRANSPORT`）。 |
+| **PyPI 3.2.2+ 原生 Wheel（`prts-mcp` / `python -m prts_mcp.server`）** | **stdio** | 设置 `PRTS_TRANSPORT=http` 切换为 HTTP。 |
 | **Docker 镜像 / `prts-mcp-ghcr`** | **stdio** | 传入 `-e PRTS_TRANSPORT=http` 切换为 HTTP。 |
 
-- **从 Python `prts-mcp` 命令行迁移的特别提醒**：2.x 的 Python `prts-mcp` 命令默认是 `stdio`；而 3.x 的同名 `prts-mcp`（原生二进制与 npm 新主包）默认是 **Streamable HTTP**。如果本地 MCP 客户端直接拉起 `prts-mcp` 子进程，请在客户端配置的 `env` 中加上 `PRTS_TRANSPORT=stdio`，或改用固定 stdio 的 `prts-mcp-ts-stdio`。
+- **从 Python `prts-mcp` 命令行迁移的特别提醒**：如果继续通过 **3.2.2+ PyPI 原生 Wheel** 升级，`prts-mcp` 与 `python -m prts_mcp.server` 仍默认使用 `stdio`；若改用**原生归档包、Cargo 或 npm 新主包**，同名 `prts-mcp` 命令默认启动 **Streamable HTTP**，本地 MCP 客户端拉起子进程时须在 `env` 中加上 `PRTS_TRANSPORT=stdio`（或改用固定 stdio 的 `prts-mcp-ts-stdio`）。
 - **无需 Bun**：兼容命令 `prts-mcp-ts-bun` 仅保留名称以兼容旧启动脚本，实际直接运行 Rust 二进制，无需安装 Bun。
 - **工具面与协议完全兼容**：24 个工具（`IMAGES_ENABLED=false` 时为 23 个）、`get_operator_basic_info` 的 `basic` / `skills` / `stats` 三种 `action`、`PRTS_OUTPUT_CHANNEL`（`content` / `structured` / `both`）以及 `2026-07-28` 现代协议信封行为均与 2.8.1 一致（协议时代说明见 [2.5 → 2.6 迁移指南](migration-2.5-to-2.6.md)）。
 
@@ -59,15 +60,16 @@ npm install -g prts-mcp@3.0.0
 
 ---
 
-## 4. 已知实现细节变化（`D-001` – `D-007`）
+## 4. 已知实现细节变化（`D-001` – `D-008`）
 
-Rust 实现与 TS/v2.8.1 基线之间有 7 项经批准的实现差异，完整记录在 [`contracts/baseline.json`](../contracts/baseline.json) 中，主要包括：
+Rust 实现与 TS/v2.8.1 基线之间有 8 项经批准的实现差异，完整记录在 [`contracts/baseline.json`](../contracts/baseline.json) 中，主要包括：
 
 - **诊断与指标结构（`D-001`、`D-002`）**：`/debug/cache` 保留领域缓存统计，`/debug/metrics` 中的 `process.runtime` 标识为 `"rust"`，内存指标改为 OS 原生驻留集（RSS / Working Set）与峰值统计，不再输出 V8/Python 堆字段。如果你在 2.x 中部署了自定义指标采集脚本，请按新的 Rust 指标字段更新解析逻辑。
 - **底层依赖错误文案（`D-003`）**：无效正则表达式等错误的底层依赖报错文本可能与旧实现不同。
 - **分发包装（`D-004`）**：发行物改用 Rust 原生程序，npm 包保留 Node 启动桥；安装方式见前文。
 - **JSON 输入边界（`D-005`、`D-006`）**：HTTP 请求体包含孤立的 UTF-16 代理码元或无法解析的 JSON 时，返回 HTTP 400 与 JSON-RPC `-32700` 解析错误。stdio 中无法解析的行仍按原有规则跳过。
 - **正则大小写折叠（`D-007`）**：ASCII 字符范围和 Unicode 属性转义（含反向属性）沿用 Rust 原有的 Unicode 大小写折叠语义，例如 `[a-zA-Z]` 对 `ſ`、`K` 的匹配与 Bun 不同。具体案例见[已批准的正则差异](../contracts/cases/native-regex-differences.json)。
+- **Wiki 立绘下载上限（`D-008`）**：3.2.4 起将 `LOCAL_IMAGE=false` 时的单张立绘默认下载上限提高至 8 MiB，并支持通过 `PRTS_MAX_IMAGE_BYTES` 调整。
 
 ---
 

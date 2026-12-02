@@ -29,8 +29,8 @@ Use one of the following private channels instead:
 
 Reports in either English or Chinese are welcome. To help us triage and reproduce the issue quickly, please include as much of the following information as possible:
 
-- **Affected package and version** (Rust native archive, `prts-mcp` / `prts-mcp-ts` npm package, Docker image, legacy Python package, or Git commit/branch).
-- **Runtime and transport mode** (Rust `stdio` or Streamable HTTP, legacy Python/TypeScript, Docker, npm, or native binary, plus OS and CPU architecture).
+- **Affected package and version** (Rust native archive, `prts-mcp` / `prts-mcp-ts` npm package, native PyPI wheel or legacy 2.x/1.x Python package, `crates.io` install, Docker image, or Git commit/branch).
+- **Runtime and transport mode** (`prts-mcp`, `prtsctl`, `prts-mcp-ts*`, or `prts-mcp-ghcr`; `stdio` or Streamable HTTP; legacy Python/TypeScript if applicable; plus OS and CPU architecture).
 - **Clear reproduction steps** or a minimal proof of concept.
 - **Security impact** (for example: path traversal, unsafe archive extraction, unintended local file access, credential exposure, denial of service, or HTTP session/transport vulnerabilities).
 - **Sanitized logs and configuration** (with all private tokens and credentials redacted).
@@ -58,7 +58,7 @@ Reports in either English or Chinese are welcome. To help us triage and reproduc
 
 Most PRTS-MCP tool results relay content from upstream sources: PRTS Wiki articles, game tables, story text, and artwork metadata. The server formats this content but does not detect or remove instruction-like text in it. MCP client integrators should treat every tool result as untrusted data, even when the text reads like an instruction.
 
-- TLS certificates for PRTS Wiki and GitHub are validated against the embedded `webpki-roots` store. When `NODE_EXTRA_CA_CERTS` is set, the Wiki client also trusts the roots in that file.
+- TLS certificates for PRTS Wiki and GitHub are validated against the embedded `webpki-roots` store. When `NODE_EXTRA_CA_CERTS` is configured (via environment variable or TOML `[runtime]`), the Wiki client also trusts the roots in that file.
 - Synced packages are checked against their manifest SHA-256 digests, which detects corrupted or incomplete transfers. The manifest and the packages come from the same release, and both pass through a `GITHUB_MIRRORS` mirror when the direct download fails. The digest check therefore does not prove who published the content: configured mirrors and custom data source repositories are trusted by the deployer.
 - Content that passes every check can still carry malicious text if an upstream site or data source repository is compromised.
 
@@ -101,8 +101,8 @@ PRTS-MCP 为最新稳定版本线以及 `1.7`、`2.8` 两条 LTS 长期支持线
 
 报告可使用中文或英文撰写。为便于快速复现与评估，请尽量附上以下信息：
 
-- **受影响的发行包与版本号**（Rust 原生归档包、`prts-mcp` / `prts-mcp-ts` npm 包、Docker 镜像、旧版 PyPI 包或源码分支/Commit）。
-- **运行环境与传输模式**（Rust `stdio` 或 Streamable HTTP、旧版 Python/TypeScript、Docker / npm / 原生二进制，以及操作系统与 CPU 架构）。
+- **受影响的发行包与版本号**（Rust 原生归档包、`prts-mcp` / `prts-mcp-ts` npm 包、3.2.2+ PyPI 原生 Wheel 或旧版 Python 包、`crates.io` 源码安装、Docker 镜像或源码分支/Commit）。
+- **运行环境与传输模式**（`prts-mcp`、`prtsctl`、`prts-mcp-ts*` 或 `prts-mcp-ghcr`、`stdio` 或 Streamable HTTP、旧版 Python/TypeScript，以及操作系统与 CPU 架构）。
 - **清晰的复现步骤**或最小概念验证（PoC）。
 - **潜在安全影响**（例如：路径穿越、不安全的归档解压、非预期的本地文件读写、凭据泄露、拒绝服务或远程传输/会话隔离缺陷）。
 - **脱敏后的日志与配置**（请务必先移除个人 Token 与敏感路径）。
@@ -130,7 +130,7 @@ PRTS-MCP 为最新稳定版本线以及 `1.7`、`2.8` 两条 LTS 长期支持线
 
 PRTS-MCP 的工具输出大多直接转述上游数据源的内容，包括 PRTS Wiki 词条、游戏表格、剧情台词与立绘信息。服务端只做格式整理，不识别也不过滤其中可能出现的指令性文本。MCP 客户端集成者应把每一次工具返回都当作不可信数据处理，即使其中的文字看起来像一条指令。
 
-- 连接 PRTS Wiki 与 GitHub 时，服务端使用内嵌的 `webpki-roots` 根证书库校验 TLS 证书。设置 `NODE_EXTRA_CA_CERTS` 后，Wiki 客户端还会信任该文件中的根证书。
+- 连接 PRTS Wiki 与 GitHub 时，服务端使用内嵌的 `webpki-roots` 根证书库校验 TLS 证书。当通过环境变量或 TOML `[runtime]` 配置 `NODE_EXTRA_CA_CERTS` 后，Wiki 客户端还会信任该文件中的根证书。
 - 同步的数据包按 manifest 校验 SHA-256，可以发现传输损坏和不完整的下载。manifest 与数据包来自同一个 Release，直连失败后改走 `GITHUB_MIRRORS` 镜像时两者都经由镜像获取。因此 SHA-256 校验不能证明内容由谁发布，所配置的镜像与自定义数据源仓库都属于部署者自行信任的范围。
 - 即使通过了上述全部校验，上游站点或数据源仓库本身被篡改时，内容仍可能包含恶意文本。
 

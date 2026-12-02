@@ -1,6 +1,6 @@
 # PRTS MCP Server
 
-[![PyPI 2.x](https://img.shields.io/pypi/v/prts-mcp?label=PyPI%202.x)](https://pypi.org/project/prts-mcp/)
+[![PyPI](https://img.shields.io/pypi/v/prts-mcp?label=PyPI)](https://pypi.org/project/prts-mcp/)
 [![npm stable](https://img.shields.io/npm/v/prts-mcp?label=npm%20stable)](https://www.npmjs.com/package/prts-mcp)
 [![npm prts-mcp-ts](https://img.shields.io/npm/v/prts-mcp-ts?label=npm%20prts-mcp-ts)](https://www.npmjs.com/package/prts-mcp-ts)
 [![License: MIT](https://img.shields.io/github/license/3aKHP/prts-mcp)](LICENSE)
@@ -27,7 +27,7 @@ Starting with 3.x, PRTS-MCP is unified into a single native Rust implementation 
 | Line | Version | Tools | Status |
 |------|---------|-------|--------|
 | Public stable (`main`) | 3.2.4 | 24 | Native Rust stable release on npm (`latest`), PyPI, crates.io, GitHub Releases, and GHCR (`:latest`, `:3`). |
-| Rust (`develop`) | 3.2.5-dev.0 | 24 | Active 3.x development line (`prtsctl` CLI, local runtime control, and PyPI wheel packaging). |
+| Rust (`develop`) | 3.2.5-dev.0 | 24 | Active 3.x development line. |
 | `lts/2.8` | 2.8.x | 24 | Python/TypeScript long-term maintenance (PyPI `>=2.8,<2.9`, npm `lts-2.8`, GHCR `:2`); EOL 2027-07-02. |
 | `lts/1.7` | 1.7.x | 32 | Python/TypeScript long-term maintenance; EOL 2027-07-02. |
 
@@ -97,7 +97,7 @@ Source and `crates.io` installs do not bundle fallback game data; they rely on a
 
 #### 5. Python / PyPI
 
-From 3.2.2, PyPI distributes five-platform native Rust wheels (`Python >= 3.11`, reusing the audited Rust binaries without bundled fallback data). The server defaults to `stdio`; set `PRTS_TRANSPORT=http` for HTTP. To remain on the Python LTS implementation, pin `prts-mcp>=2.8,<2.9`.
+From 3.2.2, PyPI distributes five-platform native Rust wheels (`Python >= 3.11`, reusing the prebuilt Rust binaries without bundled fallback data). The server defaults to `stdio`; set `PRTS_TRANSPORT=http` for HTTP. To remain on the Python LTS implementation, pin `prts-mcp>=2.8,<2.9`.
 
 ```bash
 # Install the native package from PyPI (defaults to stdio):
@@ -184,7 +184,7 @@ Public Rust native archives, Docker images, and npm packages ship with a verifie
 
 ### Development
 
-- [Management CLI](docs/admin/cli.md) — `prtsctl` configuration, diagnostics and data management in the 3.2.2 release.
+- [Management CLI](docs/admin/cli.md) — `prtsctl` configuration, diagnostics, data sync, and service management.
 - [Documentation Index](docs/README.md) — overview of user, administrator, developer, and migration guides.
 - [Project Status](STATUS.md) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Security Policy](SECURITY.md#english)
 - [Contributing Guide](CONTRIBUTING.md) and [Development Environment Setup](docs/dev/ENVIRONMENT.md) — instructions for building and testing on Linux/WSL, Windows, and macOS.
@@ -209,7 +209,7 @@ Public Rust native archives, Docker images, and npm packages ship with a verifie
 | 版本线 | 版本 | 工具数 | 状态 |
 |--------|------|--------|------|
 | 公开稳定版（`main`） | 3.2.4 | 24 | 原生 Rust 正式版，已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
-| Rust 开发线（`develop`） | 3.2.5-dev.0 | 24 | 3.x 主开发线（含 `prtsctl` 管理 CLI、本机在线控制与 PyPI Wheel 打包）。 |
+| Rust 开发线（`develop`） | 3.2.5-dev.0 | 24 | 3.x 主开发线。 |
 | `lts/2.8` | 2.8.x | 24 | Python/TypeScript 长期维护线（PyPI `>=2.8,<2.9`、npm `lts-2.8`、GHCR `:2`），维护至 2027-07-02（EOL）。 |
 | `lts/1.7` | 1.7.x | 32 | Python/TypeScript 长期维护线，维护至 2027-07-02（EOL）。 |
 
@@ -279,7 +279,7 @@ cargo build --locked --release --bins
 
 #### 5. Python / PyPI 安装
 
-自 `3.2.2` 起，PyPI 提供五平台原生 Rust Wheel（要求 `Python >= 3.11`，复用已审计的 Rust 二进制，不含内置备用数据）。服务默认 `stdio`，设置 `PRTS_TRANSPORT=http` 切换为 HTTP。如需继续使用 Python LTS 实现，请固定 `prts-mcp>=2.8,<2.9`。
+自 `3.2.2` 起，PyPI 提供五平台原生 Rust Wheel（要求 `Python >= 3.11`，复用预编译 Rust 二进制，不含内置备用数据）。服务默认 `stdio`，设置 `PRTS_TRANSPORT=http` 切换为 HTTP。如需继续使用 Python LTS 实现，请固定 `prts-mcp>=2.8,<2.9`。
 
 ```bash
 # 从 PyPI 安装原生版本（默认启动 stdio）：
@@ -290,7 +290,7 @@ prts-mcp
 python -m prts_mcp.server
 ```
 
-各大 MCP 客户端的零基础入门、配置片段与工具串联工作流请参阅[Agent 与 MCP 零基础入门指南](docs/user/mcp-and-agent-basics.md)、[客户端接入与快速上手指南](docs/user/quick-start.md)和[工具使用与同人创作工作流指南](docs/user/tools-guide.md)；服务器常驻部署、`systemd` 托管、Docker 卷挂载与故障排查请参阅[服务端部署与容器运维指南](docs/admin/deployment.md)和[管理 CLI 使用指南](docs/admin/cli.md)。
+各大 MCP 客户端的零基础入门、配置片段与工具串联工作流请参阅 [Agent 与 MCP 零基础入门指南](docs/user/mcp-and-agent-basics.md)、[客户端接入与快速上手指南](docs/user/quick-start.md) 和 [工具使用与同人创作工作流指南](docs/user/tools-guide.md)；服务器常驻部署、`systemd` 托管、Docker 卷挂载与故障排查请参阅 [服务端部署与容器运维指南](docs/admin/deployment.md) 和 [管理 CLI 使用指南](docs/admin/cli.md)。
 
 ### 工具集
 
@@ -318,7 +318,7 @@ python -m prts_mcp.server
 | `get_stage_info(stage_id)` | 根据关卡 ID 获取关卡详细信息 |
 | `list_items(category?, limit?, offset?)` | 列出 `item_table.json` 中的物品/材料，支持按类别过滤和分页 |
 | `get_item_info(name)` | 获取物品/材料详情、用途、获取方式、掉落、基建产出和商店关联 |
-| `get_operator_memoirs(name)` | 解析干员密录的 story_key，便于后续 `read_story` 调用 |
+| `get_operator_memoirs(name)` | 解析干员密录的 `story_key`，便于后续 `read_story` 调用 |
 | `find_character_appearances(name, scope?, max_events?)` | 查找角色在哪些章节/活动中开口（对话）或被提及（名字子串） |
 | `find_speakers_in(event_id)` | 列出指定活动中所有发言角色及其对话行数 |
 | `operator_artwork(operator_name, action, artwork_id?, variant?)` | 列出干员立绘/时装（本地模式附带皮肤系列/获取方式等元数据）并获取图片变体（base64）；默认走 MediaWiki，`LOCAL_IMAGE=true` 时使用 AKDP 本地资产 |
@@ -366,7 +366,7 @@ python -m prts_mcp.server
 
 ### 开发与贡献
 
-- [管理 CLI](docs/admin/cli.md) — 3.2.2 的 `prtsctl` 配置、诊断与数据管理。
+- [管理 CLI](docs/admin/cli.md) — `prtsctl` 配置、诊断、数据同步与服务管理指南。
 - [文档总目录](docs/README.md) — 汇总用户指南、运维手册、开发规范与迁移文档。
 - [项目状态](STATUS.zh-CN.md) · [更新日志](CHANGELOG.zh-CN.md) · [路线图](ROADMAP.zh-CN.md) · [安全政策](SECURITY.md#中文)
 - [贡献指南](CONTRIBUTING.zh-CN.md) 与 [开发环境指南](docs/dev/ENVIRONMENT.md) — 介绍 Linux/WSL、Windows 与 macOS 下的构建与验证流程。

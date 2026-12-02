@@ -25,31 +25,33 @@
 
 ## 3.2.4 — Artwork Fix and Dependency Maintenance
 
-Wiki artwork downloads now default to an 8 MiB limit, configurable through `PRTS_MAX_IMAGE_BYTES` in the environment or TOML, while preserving original image bytes. ZIP is upgraded to 9.0.5, and the dependency license inventory is generated and checked in CI.
+Wiki artwork downloads default to an 8 MiB limit (configurable via `PRTS_MAX_IMAGE_BYTES` in the environment or TOML) while preserving original image bytes. The `zip` crate was upgraded to `9.0.5`, and locked dependency license inventory generation and CI verification were added.
 
-## 3.2.3 Unified Application Configuration
+## 3.2.3 — Unified Application Configuration
 
-TOML now covers proxies, Wiki CA certificates and local management settings alongside existing runtime options. Server and CLI clients share a startup configuration; environment overrides remain compatible, and network/control changes require restart. See the [CLI guide](docs/admin/cli.md).
+Unified TOML configuration now covers network proxies, extra Wiki CA certificates, and local management settings alongside existing runtime options. Both server and `prtsctl` entry points share this startup configuration with environment overrides taking precedence; changes to network or control-channel settings take effect after a restart. See the [CLI guide](docs/admin/cli.md).
 
-## 3.2.2 Management CLI and Native PyPI Distribution
+## 3.2.2 — Management CLI and Native PyPI Distribution
 
-`prtsctl` adds local configuration, diagnostics, one-shot sync, systemd lifecycle commands and opt-in runtime management. PyPI provides five native wheels with Python >=3.11 and no fallback data; Cargo installation includes all six public binaries. Both channels use OIDC publication. See the [CLI guide](docs/admin/cli.md) and [release candidates](docs/dev/RELEASE-CANDIDATES.md).
+- **Management CLI (`prtsctl`)**: Adds local configuration management, diagnostics, one-shot data sync, `systemd` lifecycle commands, and opt-in local runtime administration.
+- **Distribution**: PyPI distributes five-platform native Rust wheels (`Python >= 3.11`, without bundled fallback data), while Cargo installation provides all six public binaries. See the [CLI guide](docs/admin/cli.md) and [release candidates](docs/dev/RELEASE-CANDIDATES.md).
 
-## 3.2.1 Cargo Source Distribution
+## 3.2.1 — Cargo Source Distribution
 
-The crates.io channel installs the native server from source with Rust >=1.89 and a C compiler. The source archive contains five public binaries and excludes the internal test harness. It carries no fallback game data. See [release candidates](docs/dev/RELEASE-CANDIDATES.md#5-cargo-源码发行) for installation verification, first registration and OIDC setup.
+The `crates.io` channel installs the native Rust server from source (requiring `Rust >= 1.89` and a C compiler) without bundled fallback game data. See [release candidates](docs/dev/RELEASE-CANDIDATES.md#5-cargo-源码发行) for verification and publishing details.
 
-## 3.2 SQLite Default and v2 Artwork
+## 3.2 — SQLite Default and v2 Artwork
 
-Game data uses the SQLite backend by default. With none of `PRTS_DATA_BACKEND`, `PRTS_DATA_DB` or custom JSON paths set, JSON fallback serves requests until a validated DB is ready, after which new requests switch automatically. Explicit SQLite or a configured `PRTS_DATA_DB` stays strict, and `PRTS_DATA_BACKEND=json` keeps using existing JSON volumes. Local artwork synchronization supports both v1 and v2 multipart releases; AKDP production artwork is still v1. See [data and sync](docs/admin/data-and-sync.md).
+- **SQLite default**: Game data uses the SQLite backend by default. When none of `PRTS_DATA_BACKEND`, `PRTS_DATA_DB`, or custom JSON paths are set, JSON fallback serves requests until a validated database is ready, after which new requests switch automatically. Explicitly selecting SQLite or `PRTS_DATA_DB` disables JSON fallback, while `PRTS_DATA_BACKEND=json` continues using existing JSON volumes.
+- **v2 artwork**: Local artwork synchronization supports both v1 and v2 multipart releases (AKDP production artwork currently remains on v1). See [data and sync](docs/admin/data-and-sync.md).
 
-## 3.1.3 Custom GitHub Data Source
+## 3.1.3 — Custom GitHub Data Source
 
-`PRTS_DATA_SOURCE_REPO=owner/repo` selects a compatible repository for data and local artwork synchronization. Custom sources use isolated directories; default-source deployments retain their existing paths and volumes. See [data and sync](docs/admin/data-and-sync.md#自定义-github-数据源).
+Setting `PRTS_DATA_SOURCE_REPO=owner/repo` selects a compatible GitHub repository for data and local artwork synchronization using isolated directories, while default-source deployments keep their existing paths and volumes. See [data and sync](docs/admin/data-and-sync.md#自定义-github-数据源).
 
-## 3.1 SQLite Backend
+## 3.1 — Optional SQLite Backend
 
-Version 3.1 uses JSON by default with opt-in SQLite through `PRTS_DATA_BACKEND=sqlite` or `PRTS_DATA_DB`. Tool contracts and existing JSON data volumes are preserved.
+Version 3.1 introduced opt-in SQLite support via `PRTS_DATA_BACKEND=sqlite` or `PRTS_DATA_DB` while keeping JSON as the default and preserving all tool contracts and existing JSON volumes.
 
 ## 3.0 Migration Progress
 

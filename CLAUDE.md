@@ -43,7 +43,7 @@ PRTS-MCP 的 3.x 开发线是位于仓库根目录的原生 Rust 工程，业务
 2. **契约与架构红线**：
    - 工具名、参数、输出格式与数据同步语义严格对齐 TS/v2.8.1 基线；8 项已批准的实现差异封闭枚举在 [`contracts/baseline.json`](contracts/baseline.json) 中，未经维护者批准不得扩大差异或重录 golden 快照。
    - `stdout` 仅用于输出 MCP 协议报文，所有日志必须输出到 `stderr`。
-   - 原生主命令 `prts-mcp`（默认 HTTP）、兼容命令 `prts-mcp-ts*`（各自固定传输模式）与 Docker 入口 `prts-mcp-ghcr`（默认 stdio）的入口行为分别维护，不得相互混淆。
+   - 原生主命令 `prts-mcp`（默认 HTTP）、兼容命令 `prts-mcp-ts*`（各自固定传输模式）、Docker 与 3.2.2+ PyPI Wheel 入口 `prts-mcp-ghcr`（默认 stdio），以及管理 CLI `prtsctl`（无参数仅输出帮助、`prtsctl serve` 默认 HTTP）的入口行为分别维护，不得相互混淆。
 3. **仓库卫生**：
    - 严禁将 Token、密钥、个人绝对路径、私有代理地址、下载的游戏数据、构建产物（`target/`、`artifacts/`）或本地工作目录（`dev/`、`.runtime/`、`.reference/`）提交进 Git。
    - 提交前请核查 `git diff HEAD -- AGENTS.md CLAUDE.md`，切勿将临时本机环境适配混入公共协作文件。
@@ -117,10 +117,10 @@ Standard PR 及以上级别的改动采用**“远端 KHPilot Bot + 本地独立
 仅用于修复 `main` 上已发布稳定版的阻断性生产回归或需立即发布的安全漏洞：从 `main` 创建 `fix/vX.Y.Z-<topic>` → 最小修复与回归测试 → 更新 CHANGELOG → PR 合并至 `main` 并打补丁 tag → 同步/移植至 `lts/2.8` 与 `develop`（版本号衔接遵循 [`VERSIONING.md`](docs/dev/VERSIONING.md)）。
 
 ### 路径 D：正式版发布（`release/vX.Y.Z` → `main` + 回灌 `develop`）
-1. 从 `develop` 创建 `release/vX.Y.Z` 分支，将 `Cargo.toml` 与 `Cargo.lock` 去掉 `-dev.0` 设为正式版本号，将中英文 `CHANGELOG` 的 `Unreleased` 改为带日期的正式版本段，并更新 `README.md`、`STATUS.*`、`ROADMAP.*`。
+1. 从 `develop` 创建 `release/vX.Y.Z` 分支，将 `Cargo.toml` 与 `Cargo.lock` 去掉 `-dev.0` 设为正式版本号，同步更新 `versions.json` 及登记的锚点文档（`README.md`、`STATUS.*`、`ROADMAP.*` 等），并将中英文 `CHANGELOG` 的 `Unreleased` 改为带日期的正式版本段。
 2. 打开 Release PR 至 `main`，完成全量验证、双轨 CR 与候选产物核对。
 3. 维护者合并至 `main` 后，在合并提交上打 `vX.Y.Z` tag 触发正式发布，核验各公开渠道与 `latest` 标签就位。
-4. 在同一 `release/vX.Y.Z` 分支上追加一个 Reopen 提交（将 `Cargo.toml` / `Cargo.lock` 推进至下一目标 `-dev.0`，并在中英文 `CHANGELOG` 顶部重开空的 `Unreleased` 段落），打开 PR 回灌至 `develop`（不 squash）。
+4. 在同一 `release/vX.Y.Z` 分支上追加一个 Reopen 提交（将 `Cargo.toml`、`Cargo.lock` 与 `versions.json` 推进至下一目标 `-dev.0`，同步对应锚点文档，并在中英文 `CHANGELOG` 顶部重开空的 `Unreleased` 段落），打开 PR 回灌至 `develop`（不 squash）。
 
 ### 路径 E：既有 LTS 分支发版
 按 `lts/2.8` 或 `lts/1.7` 分支内的发版流程更新双端版本号与 CHANGELOG，合并后推送成对的 `python/v*` 与 `ts/v*` tag（切勿使用 `git push --tags` 一次性乱推本地所有标签）。
