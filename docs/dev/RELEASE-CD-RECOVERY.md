@@ -13,7 +13,7 @@
 1. 构建与汇总阶段生成唯一且经过完整校验的 `rust-release-candidate` 工件（内含 5 平台原生包、9 个 npm tarball、5 个 PyPI 原生 Wheel、2 个 Docker 镜像归档及 `RELEASE.json` 哈希清单，并含预生成的 `github/` 公开附件）以及独立的 `cargo-source-candidate` 源码包工件；
 2. `publish-npm`、`publish-crates`、`publish-pypi` 与 `publish-non-npm`（GHCR + GitHub Release）四个发布任务只读取已验证的候选工件并核对 SHA-256 后向外发布，不在发布阶段重新编译二进制或容器镜像。
 
-一旦某个版本的任意一个 npm 包、Docker 镜像或 GitHub Release 资产已经对外公开，该版本的字节内容即视为**不可变（Immutable）**：
+一旦某个版本的任意一个原生归档、npm 包、PyPI Wheel、`crates.io` 源码包、Docker 镜像或 GitHub Release 资产已经对外公开，该版本的字节内容即视为**不可变（Immutable）**：
 - **切勿点击“Re-run all jobs”全量重跑**：全量重跑会重新执行五平台编译和容器构建，导致归档时间戳、OS 基础包或镜像 digest 发生变化，从而与已公开的包产生哈希冲突。
 - **始终优先使用“Re-run failed jobs”**：复用原始 run 中已汇总成功的 `rust-release-candidate` 快照，仅重跑失败的发布任务。
 - **若源码或打包逻辑本身有误**：不要试图删除已发布的 npm 版本或强推移动 Git tag；请直接修复问题后**递增版本号（如发布下一个 `alpha.N` 或补丁版本）**。
@@ -61,7 +61,7 @@ gh run rerun "$release_run_id" --failed
 - **npm（`publish-npm.mjs`）**：按依赖顺序逐包检查。若某包在 registry 上已存在且 `dist.integrity` 与 `rust-release-candidate` 中的 tarball 完全一致，脚本会自动跳过重复上传，仅核对并修复缺失的 dist-tag（如 `next`）。
 - **GHCR（`publish-docker.mjs`）**：若远端已存在同版本镜像且 Image ID 一致，复用该镜像；多架构 manifest 按两个原生架构的 digest 核对并补齐。若已有镜像或版本 manifest 不一致则立即报错中止，防止覆盖。
 - **GitHub Release（`publish-github.mjs`）**：核验快照中 `github/` 的 7 项公开附件，并逐项比对已上传资产的 SHA-256，仅补传缺失的附件，且绝不使用 `--clobber` 覆盖哈希不匹配的同名文件。
-- **crates.io（`tools/cargo/publish.mjs`）**：复用原始 `cargo-source-candidate`，按同一提交与 Cargo 版本重现源码归档，摘要一致后才允许上传。已有同版索引摘要一致时跳过上传，摘要冲突或 yanked 时中止。上传后传播超时可重跑该发布任务，不重新验证或构建原生候选；首次人工发布和 OIDC 配置见[Cargo 源码发行](RELEASE-CANDIDATES.md#5-cargo-源码发行)。
+- **crates.io（`tools/cargo/publish.mjs`）**：脚本会复用原始 `cargo-source-candidate`，基于同一提交与 Cargo 版本重现源码归档并在 SHA-256 一致后才允许上传；若远端已存在同版本且摘要一致则自动跳过，发现摘要冲突或版本已被 yank 时立即中止。上传后若遇到索引传播超时，直接重跑该发布任务即可，无需重新构建原生候选（详见 [Cargo 源码发行](RELEASE-CANDIDATES.md#5-cargo-源码发行)）。
 
 ---
 
@@ -73,7 +73,7 @@ gh run rerun "$release_run_id" --failed
 | **npm 版本已可读且 `integrity` 一致，但 `next` 标签未更新** | 包内容已成功落地，仅标签更新步骤中断。 | 执行 `gh run rerun <id> --failed` 让发布脚本自动补齐标签并完成校验（或由维护者手动修正目标 dist-tag）。 |
 | **报错 `integrity` / SHA-256 / Docker digest 与远端已有同版本不一致** | 发生了跨 run 重建，或远端已存在不同来源的同名版本。 | **立即停止覆盖尝试**。保留远端已有版本原状，递增版本号发布新版本。 |
 | **npm 报 `401` / `403` 或 OIDC Trusted Publisher 拒绝** | npm 包维护者权限、`rust-release` Environment 名称或工作流文件路径配置不匹配。 | 在 npm 后台核对 Trusted Publisher 绑定配置（仓库 `3aKHP/prts-mcp`、工作流 `release-rust.yml`、环境 `rust-release`），修正后重跑 `--failed`。 |
-| **工作流在入口 `version-gate` 阶段即被拒绝** | Git tag 与 `Cargo.toml` 版本不一致、提交不在允许的发布分支上，或 M5 前尝试发布稳定版但 `RUST_STABLE_RELEASE_ENABLED` 未开启。 | 属于发布前置门禁拦截（尚未对外发布任何制品）。修正分支/版本后使用新版本重新走发布流程。 |
+| **工作流在入口 `version` 阶段即被拒绝** | Git tag 与 `Cargo.toml` 版本不一致、提交不在允许的发布分支上，或尝试发布正式版时仓库变量 `RUST_STABLE_RELEASE_ENABLED` 未开启。 | 属于发布前置门禁拦截（尚未对外发布任何制品）。修正分支/版本或启用开关后重新走发布流程。 |
 | **构建或 `collect.mjs` 汇总阶段失败** | 某平台编译/探测未通过，或构建产物缺失。 | 此时尚未进入外部发布阶段。修复代码或 CI 问题后，在新提交上重新准备发布。 |
 
 > **哈希算法核对提示**：比对校验值时请注意区分算法——仓库 `SHA256SUMS` 与 `.sha256` 文件使用 **SHA-256**（十六进制），npm `dist.integrity` 使用 **SHA-512 SRI**（`sha512-...` Base64），而 `dist.shasum` 为 **SHA-1**，三者不可直接跨算法字面比较。
