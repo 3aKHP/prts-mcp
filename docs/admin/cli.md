@@ -45,7 +45,7 @@ prtsctl serve
 | 发行渠道 | `prtsctl` 获取与调用方式 |
 | --- | --- |
 | **预编译原生归档包** | 解压后位于 `bin/prtsctl`（Windows 下为 `bin\prtsctl.exe`），无运行时依赖。 |
-| **npm 包（`prts-mcp`）** | 全局安装主包后可直接运行 `prtsctl`；项目本地安装后使用 `npx prtsctl` 或 `node_modules/.bin/prtsctl`。临时调用可执行 `npx --yes --package prts-mcp prtsctl --help`（需目标发布渠道已包含 `3.2.2+`，预发布阶段可指定 `prts-mcp@next`）。 |
+| **npm 包（`prts-mcp`）** | 全局安装主包后可直接运行 `prtsctl`；项目本地安装后使用 `npx prtsctl` 或 `node_modules/.bin/prtsctl`。临时调用可执行 `npx --yes --package prts-mcp prtsctl --help`。 |
 | **PyPI Wheel（`prts-mcp`）** | 安装 `3.2.2+` 原生 Wheel 后直接提供 `prtsctl` 命令入口（旧 `2.8.x` LTS 不含 `prtsctl`）。 |
 | **Cargo 源码安装** | 默认 `cargo install prts-mcp --locked` 会一并安装 `prtsctl`；若仅需安装管理 CLI，可执行 `cargo install prts-mcp --locked --bin prtsctl`。 |
 | **Docker 容器镜像** | 通过覆盖入口点调用：`docker run --rm --entrypoint /app/bin/prtsctl <image> --help`。检查或操作生产数据时，请挂载相同的数据卷（如 `-v prts-data:/data`）并传入一致的环境变量。 |
@@ -146,7 +146,10 @@ prtsctl serve
   - 配置文件内部书写的相对路径，统一**相对于该配置文件所在的目录**解析；而通过环境变量或命令行参数传入的相对路径，则保持相对于当前工作目录（CWD）解析。
   - 环境变量名遵循操作系统大小写规则（Windows 下不区分大小写，Unix 下区分大小写）；TOML 配置文件中的键名在所有平台下**始终区分大小写**。
 
-未在 TOML 中设置代理字段时，保留启动时捕获的环境与系统代理发现结果；显式使用 TOML 代理字段后，以合并环境覆盖后的配置为准，不再隐式读取系统代理。代理地址必须能由实际网络客户端解析；凭据中的空格、非 ASCII 字符或保留字符应使用百分号编码。应用运行期间不会因进程环境变化重新选择代理。`NODE_EXTRA_CA_CERTS` 仍只影响 Wiki 请求。
+- **网络代理与附加 CA 解析边界**：
+  - 未在 TOML 中配置代理字段时，沿用启动时捕获的环境变量与系统代理发现结果；一旦在 TOML 中显式写入代理字段，则以合并环境变量覆盖后的配置为准，不再隐式读取系统代理。
+  - 代理地址须能被网络客户端正常解析，凭据中的空格、非 ASCII 字符或保留字符应先做百分号编码；进程运行期间不会因外部环境变化重新选择代理。
+  - `NODE_EXTRA_CA_CERTS` 仅对 PRTS Wiki 请求生效。
 
 ### 3.2 配置文件结构与编写规范
 
@@ -167,7 +170,7 @@ LOCAL_IMAGE = false
 
 编写与修改配置文件时请注意：
 
-- **字段命名与范围**：`[runtime]` 表下的键名直接沿用[运行时环境变量完整参考](environment-variables.md)中的业务变量名。操作系统基础目录发现（如 `XDG_DATA_HOME`、`LOCALAPPDATA`）、容器内部布局标记（`PRTS_MCP_ROOT`）以及内部启动桥参数不属于配置文件字段；自 3.2.3 起，网络代理（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`）、Wiki 附加 CA（`NODE_EXTRA_CA_CERTS`）和本机管理设置（`PRTS_CONTROL_ENDPOINT`、`PRTS_INSTANCE_NAME`）也可写入 `[runtime]`。代理字段的环境变量兼容小写别名，仍优先于文件；代理、镜像与令牌输出自动脱敏。
+- **字段命名与范围**：`[runtime]` 表下的键名直接沿用[运行时环境变量完整参考](environment-variables.md)中的业务变量名，涵盖运行参数、网络代理（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`，环境变量兼容小写别名且优先级更高）、Wiki 附加 CA（`NODE_EXTRA_CA_CERTS`）及本机管理设置（`PRTS_CONTROL_ENDPOINT`、`PRTS_INSTANCE_NAME`）。操作系统基础目录发现（如 `XDG_DATA_HOME`、`LOCALAPPDATA`）、容器内部布局标记（`PRTS_MCP_ROOT`）以及内部启动桥参数不属于配置文件字段。
 - **强类型校验**：不同于环境变量的宽松回退，TOML 文件中的字段执行严格校验——布尔开关必须使用原生布尔字面量 `true` / `false`，端口与同步间隔秒数使用整数，会话超时毫秒数允许有限数值，路径必须为非空字符串。未知字段名、非法枚举值或互相冲突的配置组合均会被拒绝。
 - **切勿盲目取消所有注释**：模板中被注释掉的高级选项具有特定联动语义。例如，显式写入 `PRTS_DATA_BACKEND = "sqlite"` 会关闭首次同步完成前的默认 JSON 备用回退；写入 `GAMEDATA_PATH` 则会直接关闭对应的 JSON 自动同步。只需取消注释你需要修改的字段即可。
 
@@ -299,7 +302,7 @@ prtsctl service template --executable /opt/prts/bin/prts-mcp \
 
   - **系统级服务（`--account <user>`）**：模板默认配置 `RuntimeDirectory=prts-mcp-<instance>`（控制端点位于 `/run/prts-mcp-<instance>/control.sock`），安装目标为 `multi-user.target`。
   - **用户级服务（`--user`，省略 `--account`）**：模板使用 `%t/prts-mcp-<instance>/control.sock`（对应 `$XDG_RUNTIME_DIR`），安装目标为 `default.target`。
-  - **安装与平台范围**：模板仅打印到标准输出，写入单元目录及执行 `systemctl daemon-reload` 由管理员完成。`service` 子命令适用于 Linux 下的 Cargo、原生归档及 npm/Bun 部署；Windows 与 macOS 环境可使用 `runtime` 在线管理命令，目前暂不支持 Windows SCM 或 macOS `launchd` 服务生命周期管理。
+  - **安装与平台范围**：模板仅打印到标准输出，写入单元目录及执行 `systemctl daemon-reload` 由管理员完成。`service` 子命令适用于 Linux 下的 Cargo、原生归档及 npm 部署；Windows 与 macOS 环境可使用 `runtime` 在线管理命令，目前暂不支持 Windows SCM 或 macOS `launchd` 服务生命周期管理。
 
 ---
 
@@ -336,9 +339,9 @@ prtsctl runtime config reload --expected-revision 1 -o json
 ```
 
 - **白名单字段与原子校验**：
-  - 代理、附加 CA、本机管理端点与实例名称的变更要求重启；配置差异比较实际值，不因脱敏显示相同而遗漏变化。
   - 支持在线热重载的字段为 `PRTS_AUTO_SYNC_INTERVAL_SECONDS`、`GITHUB_TOKEN` 与 `GITHUB_MIRRORS`。
-  - 重载时服务端会对整個候选配置文件执行完整校验：只要候选配置中包含任何需要重启才能生效的变更，或存在语法/类型错误，整批重载都会被原子拒绝。
+  - 代理、附加 CA、本机管理端点与实例名称修改后需重启服务生效；配置差异对比基于实际值，不会因脱敏显示相同而遗漏变更。
+  - 重载时服务端会对整个候选配置文件执行完整校验：只要候选配置中包含任何需要重启才能生效的变更，或存在语法/类型错误，整批重载都会被原子拒绝。
   - 若在查看差异后已有其他管理员完成了重载，旧的 `--expected-revision` 会被拒绝，请重新执行 `runtime config diff` 确认最新 `revision`。
 - **覆盖优先级与作用范围**：
   - 服务端始终保留进程启动时的命令行参数与环境变量快照，这些启动覆盖项仍优先于 TOML 配置文件；若修改了 `systemd` 的 `Environment=` 或 `EnvironmentFile=`，仍需重启服务。
