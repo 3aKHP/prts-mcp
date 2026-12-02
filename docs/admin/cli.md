@@ -74,7 +74,7 @@ prtsctl serve
 | `config init [--force] [--dry-run]` | 在目标路径创建带注释的 TOML 配置模板；覆盖已有文件须显式加 `--force` |
 | `config set <key> <value> [--dry-run]` | 修改已有配置文件中的指定字段（保留原有注释与排版） |
 | `config unset <key> [--dry-run]` | 从配置文件中删除指定字段；若字段原本不存在也视为成功 |
-| `doctor [--network]` | 检查本地配置、数据路径、数据源归属及可观察的目录权限条件 |
+| `doctor [--network]` | 检查本地配置、数据路径、数据源归属、可观察的目录权限与目标文件系统可用磁盘空间 |
 | `data status` | 查看本地磁盘上的数据候选状态、当前激活代际与内置备用数据路径 |
 | `data verify` | 按当前生效的数据后端与立绘配置，对本地 SQLite、JSON/剧情 ZIP 或立绘分片执行完整校验 |
 | `data sync [--target game\|images\|all] [--wait-timeout <seconds>]` | 执行一次性同步并退出，不启动周期性后台轮询 |
@@ -95,7 +95,7 @@ prtsctl serve
 
 ### 2.3 环境诊断（`doctor`）
 
-- **默认本地只读检查**：`prtsctl doctor` 默认完全在本地运行，检查配置文件与环境变量组合、数据目录路径、自定义数据源归属绑定（见 `PRTS_DATA_SOURCE_REPO`）以及目录读写权限条件。权限检查不会尝试在磁盘上创建测试文件；当受操作系统机制限制无法仅凭元数据可靠判断写权限时，状态会诚实标记为 `unknown`。
+- **默认本地只读检查**：`prtsctl doctor` 默认完全在本地运行，检查配置文件与环境变量组合、数据目录路径、自定义数据源归属绑定（见 `PRTS_DATA_SOURCE_REPO`）、目录读写权限条件，以及各同步目录所在文件系统的可用磁盘空间。权限检查不会尝试在磁盘上创建测试文件；当受操作系统机制限制无法仅凭元数据可靠判断写权限时，状态会诚实标记为 `unknown`。磁盘空间检查只读查询最近已存在祖先目录所在文件系统的可用余量，并对照同步更新建议余量（SQLite 约 1.1 GiB、JSON 512 MiB、本地立绘 3 GiB / 含原图 6 GiB）在 JSON 的 `disk_space` 字段及 `checks` 中输出 `ok` / `warning` / `unknown`，不会自动清理任何文件。
 - **可选上游网络探测（`--network`）**：传入 `prtsctl doctor --network` 时，会额外对 GitHub 数据源与 PRTS Wiki 发起轻量连通性探测（每项超时上限为 5 秒，仅测试连接与响应，不下载实际数据资产）。
 
 ### 2.4 数据检查与完整性校验（`data status` 与 `data verify`）
