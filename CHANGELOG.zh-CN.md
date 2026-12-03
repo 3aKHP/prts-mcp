@@ -8,9 +8,19 @@
 
 ## [Unreleased]
 
+## [3.2.5-rc.1] - 2026-12-03
+
+**预发布说明**：本版本为 `3.2.x` 收官稳定版与里程碑纪念版本 `3.2.5`（24 工具）的候选预发布版，仅发布至预发布通道（npm `@next`、Docker `:next`、PyPI `3.2.5rc1`、crates.io `3.2.5-rc.1`、GitHub Pre-release），不影响默认稳定通道 `latest` 安装。
+
 ### 新增
 
-- `prtsctl doctor` 新增只读磁盘空间余量检查（`disk_space`），报告各同步目录所在文件系统的可用空间并在低于同步更新建议余量（SQLite 约 1.1 GiB、JSON 512 MiB、本地立绘 3 GiB / 含原图 6 GiB）时给出 `warning` 提示。
+- `prtsctl doctor` 新增只读磁盘空间余量检查（`disk_space`），报告各同步目录所在文件系统的可用空间并在低于同步更新建议余量（SQLite 约 1.1 GiB、JSON 512 MiB、本地立绘 3 GiB / 含原图 6 GiB）时给出 `warning` 提示（#365）。
+
+### 变更
+
+- 将 v1 本地立绘 SHA-256 校验移出异步工作线程（`spawn_blocking`）并复用有界流式 `ring` 摘要实现（#366）。
+- 自动生成的 GitHub Release 说明补齐全部五条发行渠道（原生归档、npm、PyPI、crates.io、GHCR，#363），npm 发布改为按依赖波次并发校验注册表传播（#364）。
+- 完成全仓公开文档全量审查与修订，修正根目录、用户/运维指南、迁移文档、开发规范及近期 ADR 中的事实漂移与排版问题（#367、#368）。
 
 ## [3.2.4] - 2026-11-09
 
