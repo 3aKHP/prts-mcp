@@ -1572,6 +1572,56 @@ async fn stronghold_handles_null_collections_and_empty_mode_metadata() {
 }
 
 #[tokio::test]
+async fn stronghold_supports_versioned_autochess_block_and_picks_latest_version() {
+    let mut source = stronghold();
+    let v3_1 = json!({
+        "stageDatasDict": {
+            "act3autochess_m01": { "weight": 40, "mode": ["mode_single_1"] }
+        },
+        "modeDataDict": {
+            "mode_single_1": { "name": "初版模式" }
+        }
+    });
+    let v3_1_1 = json!({
+        "stageDatasDict": {
+            "act3autochess_m01": { "weight": 50, "mode": ["mode_single_1"] }
+        },
+        "modeDataDict": {
+            "mode_single_1": { "name": "规程模式" }
+        }
+    });
+    source["basicInfo"]["act3autochess"] = json!({ "name": "卫戍协议:规程" });
+    source["activity"]["AUTOCHESS"] = json!({
+        "act3autochess": {
+            "V3_1": v3_1,
+            "V3_1_1": v3_1_1
+        }
+    });
+
+    let fixture = Fixture::new(&[(ACTIVITY_TABLE, &source.to_string())], &[]);
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let seasons = call(&app, "list_modes", json!({"path":"/stronghold_protocol"})).await;
+        assert_eq!(
+            paths(&structured(&seasons)["items"]),
+            vec![
+                "/stronghold_protocol/act1autochess",
+                "/stronghold_protocol/act2autochess",
+                "/stronghold_protocol/act3autochess",
+            ]
+        );
+        let stage = call(
+            &app,
+            "get_mode_entry",
+            json!({"path":"/stronghold_protocol/act3autochess/stages/act3autochess_m01"}),
+        )
+        .await;
+        assert_eq!(structured(&stage)["weight"], 50);
+        assert_eq!(structured(&stage)["modes"][0]["name"], "规程模式");
+    }
+}
+
+#[tokio::test]
 async fn mode_prefixes_follow_path_segments() {
     let mut source = roguelike();
     source["topics"]["rogue_10"] = json!({"name":"用于验证路径边界的主题"});

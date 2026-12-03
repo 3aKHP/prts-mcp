@@ -37,6 +37,7 @@ export async function stdio(child, version, name = '阿米娅') {
     const hello = await call('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'npm-package-probe',version:'1'}});
     assert.equal(hello.result.serverInfo.version,version);
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+    // Only the legacy Docker rollback probe runs 2.x (frozen TS 2.8.1 with IMAGES_ENABLED=false, hence 23 tools); 3.3+ exposes 25 tools when images are disabled.
     const expectedTools = version.startsWith('2.') ? 23 : 25;
     const listed = await call('tools/list',{});
     assert.equal(listed.result.tools.length,expectedTools);

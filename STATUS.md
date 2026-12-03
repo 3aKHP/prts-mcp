@@ -15,7 +15,7 @@
 ## 3.x Architecture and Repository Layout
 
 - **Runtime**: Native Rust server at the repository root with a statically linked C regular-expression engine (`vendor/quickjs-regexp/`), requiring no JavaScript or Python business runtime.
-- **Capabilities**: 24 MCP tools (`23` when `IMAGES_ENABLED=false`), supporting both legacy session-based and modern stateless (`2026-07-28`) MCP protocol eras over Streamable HTTP and stdio, with generation-aware background sync for game tables, levels, stories, and artwork.
+- **Capabilities**: 26 MCP tools (`25` when `IMAGES_ENABLED=false`, `24`/`23` on `3.2.x` stable), supporting both legacy session-based and modern stateless (`2026-07-28`) MCP protocol eras over Streamable HTTP and stdio, with generation-aware background sync for game tables, levels, stories, and artwork.
 - **Entry Point Defaults**:
   - `prts-mcp` (native binary, Cargo install, and npm main package) defaults to Streamable HTTP (`:3000/mcp`); set `PRTS_TRANSPORT=stdio` for stdio mode.
   - `prts-mcp-ts`, `prts-mcp-ts-bun` (HTTP), and `prts-mcp-ts-stdio` (stdio) preserve fixed 2.x transport modes on top of the Rust binary.
