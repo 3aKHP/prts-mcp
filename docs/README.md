@@ -17,7 +17,7 @@ English readers: the root [README](../README.md#english) and [Security Policy](.
 
 - [user/mcp-and-agent-basics.md](user/mcp-and-agent-basics.md)：Agent 与 MCP 零基础入门指南（用方舟考据实例讲清大模型、MCP 与客户端的关系、`stdio` 与 `HTTP` 模式怎么选、客户端推荐与首次使用的基本操作）。
 - [user/quick-start.md](user/quick-start.md)：客户端接入与快速上手指南（本地 `stdio` 一键启动、连接 HTTP 端点、各大客户端配置片段、输出通道与常见接入问题）。
-- [user/tools-guide.md](user/tools-guide.md)：工具使用与同人创作工作流指南（五大场景化工具串联工作流、24 个工具的 JSON 调用参数速查表、使用技巧，以及面向客户端集成者的工具输出信任边界）。
+- [user/tools-guide.md](user/tools-guide.md)：工具使用与同人创作工作流指南（六大场景化工具串联工作流、26 个工具的 JSON 调用参数速查表、使用技巧，以及面向客户端集成者的工具输出信任边界）。
 
 ---
 
@@ -86,7 +86,7 @@ English readers: the root [README](../README.md#english) and [Security Policy](.
 
 | 文档 | 中文入口 | English | 说明 |
 | --- | --- | --- | --- |
-| 项目总览与工具表 | [README](../README.md#中文) | [README](../README.md#english) | 功能简介、快速开始、24 个工具说明与数据源 |
+| 项目总览与工具表 | [README](../README.md#中文) | [README](../README.md#english) | 功能简介、快速开始、26 个工具说明与数据源 |
 | 项目状态 | [STATUS.zh-CN.md](../STATUS.zh-CN.md) | [STATUS.md](../STATUS.md) | 各分支状态、仓库结构与历史版本发布表 |
 | 贡献指南 | [CONTRIBUTING.zh-CN.md](../CONTRIBUTING.zh-CN.md) | [CONTRIBUTING.md](../CONTRIBUTING.md) | 外部贡献流程、Issue 规范与仓库卫生 |
 | 路线图 | [ROADMAP.zh-CN.md](../ROADMAP.zh-CN.md) | [ROADMAP.md](../ROADMAP.md) | 3.0 迁移阶段与后续规划 |

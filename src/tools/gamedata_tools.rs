@@ -10,7 +10,9 @@ use serde_json::Value;
 use super::output::ToolOutcome;
 use super::zodish::{validation_error, Args};
 use super::{AppHandle, DispatchResult};
-use crate::domain::{enemy, item, operator, operator_stats, search, skill, stage, stage_enemy};
+use crate::domain::{
+    enemy, item, modes, operator, operator_stats, search, skill, stage, stage_enemy,
+};
 
 fn invalid_args(tool: &str, joined: String) -> DispatchResult {
     DispatchResult::Outcome(ToolOutcome::error_text(validation_error(tool, &joined)))
@@ -317,39 +319,42 @@ pub fn get_item_info(app: &AppHandle, arguments: &Value) -> DispatchResult {
 // --- unified search ---------------------------------------------------------
 
 pub fn search(app: &AppHandle, arguments: &Value) -> DispatchResult {
-    const SCOPES: [&str; 6] = [
+    const SCOPES: [&str; 7] = [
         "operators",
         "enemies",
         "stages",
         "items",
         "building_skills",
         "skills",
+        "modes",
     ];
     let mut args = Args::new(arguments);
     let scope = args.required_enum("scope", &SCOPES);
     let pattern = args.required_string("pattern");
     let max_results = args.int_default("max_results", 1, Some(100), 30);
+    let path_prefix = args.string("path_prefix");
     if let Err(joined) = args.finish() {
         return invalid_args("search", joined);
     }
-    let Some(scope) = scope else {
-        return invalid_args(
-            "search",
-            "scope: Invalid option: expected one of \"operators\"|\"enemies\"|\"stages\"|\"items\"|\"building_skills\"|\"skills\""
-                .to_string(),
-        );
-    };
-    let Some(pattern) = pattern else {
-        return invalid_args(
-            "search",
-            "pattern: Invalid input: expected string, received undefined".to_string(),
-        );
-    };
+    let scope = scope.expect("required_enum ok");
+    let pattern = pattern.expect("required_string ok");
     let view = app.snapshot();
-    match search::build_search(&view, &app.excel_path(), &scope, &pattern, max_results) {
-        Ok(data) => {
-            DispatchResult::Outcome(ToolOutcome::structured(search::render_search(&data), data))
-        }
+    match search::build_search(
+        &view,
+        &app.excel_path(),
+        &scope,
+        &pattern,
+        max_results,
+        path_prefix.as_deref(),
+    ) {
+        Ok(data) => DispatchResult::Outcome(ToolOutcome {
+            summary_override: if scope == "modes" {
+                modes::mode_search_warning_summary(&data)
+            } else {
+                None
+            },
+            ..ToolOutcome::structured(search::render_search(&data), data)
+        }),
         Err(text) => DispatchResult::Outcome(ToolOutcome::text(text)),
     }
 }

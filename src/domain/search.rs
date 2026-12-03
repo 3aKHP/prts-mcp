@@ -187,14 +187,21 @@ pub fn render_operator_search(data: &Value) -> String {
     blocks.join("")
 }
 
-/// `buildSearch`: dispatch across the six scopes.
+/// Dispatch across the searchable data scopes.
 pub fn build_search(
     view: &DataView,
     excel_path: &Path,
     scope: &str,
     pattern: &str,
     max_results: i64,
+    path_prefix: Option<&str>,
 ) -> Result<Value, String> {
+    if scope == "modes" {
+        return crate::domain::modes::build_mode_search(view, pattern, max_results, path_prefix);
+    }
+    if path_prefix.is_some_and(|prefix| !prefix.trim().is_empty()) {
+        return Err("path_prefix 仅适用于 scope=modes。".into());
+    }
     if let Some(db) = view.database() {
         if db.derived_ready()
             && db
@@ -229,7 +236,7 @@ pub fn build_search(
         }
         "skills" => crate::domain::skill::build_skill_search(view, excel_path, pattern, max_results),
         other => Err(format!(
-            "不支持的搜索域：'{other}'。可选：operators、enemies、stages、items、building_skills、skills。"
+            "不支持的搜索域：'{other}'。可选：operators、enemies、stages、items、building_skills、skills、modes。"
         )),
     }
 }
@@ -242,6 +249,7 @@ pub fn render_search(data: &Value) -> String {
         "items" => crate::domain::item::render_item_search(data),
         "building_skills" => crate::domain::building::render_building_skill_search(data),
         "skills" => crate::domain::skill::render_skill_search(data),
+        "modes" => crate::domain::modes::render_mode_search(data),
         other => unreachable!("unregistered scope {other} cannot reach render"),
     }
 }

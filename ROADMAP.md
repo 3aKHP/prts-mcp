@@ -4,6 +4,10 @@
 
 The current public stable release is `3.2.5`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.0-dev.0`).
 
+## 3.3 — Gamemode VFS Architecture (In Progress on `develop`)
+
+Introduces a Linux VFS-style mount tree (`ModeProvider` plugin layer) and two general-purpose tools (`list_modes`, `get_mode_entry`) alongside `search(scope="modes", path_prefix=...)`, bringing the tool surface to **26 tools** (`25` when `IMAGES_ENABLED=false`) without per-mode tool proliferation. Phase 1 ships full coverage for **Integrated Strategies** (`rogue_1`–`rogue_6` shared categories + theme-specific modules gated by `moduleTypes`) and **Stronghold Protocol** (`AUTOCHESS_SEASON` formal seasons `act1autochess` / `act2autochess`) with zero SQLite schema changes (`user_version=1`) and verified cross-tool links to `read_story`, `get_operator_basic_info`, and `get_stage_info`. See [ADR-0024](docs/dev/adr/ADR-0024-gamemode-vfs-architecture.md).
+
 ## 3.2.5 — Stabilization, Five-Channel Verification & Milestone Release
 
 Closed out the `3.2.x` line across all five native distribution channels (`Blade Signifier`), adding `prtsctl doctor` disk-space diagnostics, `spawn_blocking` + `ring` v1 artwork verification, five-channel release notes, layered npm publication verification, and a full-repository public documentation audit.

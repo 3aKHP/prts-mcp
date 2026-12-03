@@ -28,7 +28,7 @@ app.rs             ← 进程启动、配置加载与 DataState 编排
 cli/               ← prtsctl 管理 CLI、TOML 配置编辑、本地诊断/校验/同步与旧入口参数兼容
 control/           ← 本机运行期管理通道（Unix socket / Windows 命名管道）、systemd 协同、在线同步任务与配置热重载
 protocol/          ← stdio / Streamable HTTP 传输、JSON-RPC、协议时代与会话管理
-tools/             ← 24 个工具的 Schema 声明、参数校验、分发与输出通道包装
+tools/             ← 26 个工具的 Schema 声明、参数校验、分发与输出通道包装
 domain/            ← 干员 / 敌人 / 关卡 / 物品 / 剧情 / 搜索 / 立绘等领域逻辑与缓存
 storage/           ← DirectoryStore / ZipStore / SqliteStore 抽象、文件身份（FileIdentity）与代际解析
 sync/              ← GitHub Release 发现、下载、manifest/SHA-256 校验、跨进程锁与代际激活

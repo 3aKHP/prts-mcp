@@ -4,6 +4,10 @@
 
 当前公开稳定版为 `3.2.5`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.3.0-dev.0`）。
 
+## 3.3 — 子玩法虚拟文件系统架构（`develop` 集成中）
+
+引入类 Linux 虚拟文件系统（VFS）挂载树与 `ModeProvider` 插件层，新增 `list_modes` / `get_mode_entry` 两个通用工具并扩展 `search(scope="modes", path_prefix=...)`，将工具总数封顶在 **26 个**（`IMAGES_ENABLED=false` 时为 **25 个**），避免工具面随子玩法线性膨胀。一期覆盖**集成战略**（`rogue_1`–`rogue_6` 通用资料及按 `moduleTypes` 显式门控的各主题独有机制模块）与**卫戍协议**（`AUTOCHESS_SEASON` 正式赛季全 9 类资料），阶段一零 SQLite Schema 侵入（保持 `user_version=1`），并与 `read_story`、`get_operator_basic_info`、`get_stage_info` 建立经快照核验的跨工具跳转。详见 [ADR-0024](docs/dev/adr/ADR-0024-gamemode-vfs-architecture.md)。
+
 ## 3.2.5 — 稳定化、五渠道验收与里程碑收官
 
 作为 `3.2.x` 五渠道原生发行的收官纪念版本（利刃所指），交付了 `prtsctl doctor` 磁盘空间余量诊断、v1 立绘 `spawn_blocking` + `ring` 流式校验、五渠道发布说明补齐、npm 分层并行发布提速以及全仓公开文档全量审查与修订。

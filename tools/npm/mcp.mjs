@@ -37,15 +37,16 @@ export async function stdio(child, version, name = '阿米娅') {
     const hello = await call('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'npm-package-probe',version:'1'}});
     assert.equal(hello.result.serverInfo.version,version);
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+    const expectedTools = version.startsWith('2.') ? 23 : 25;
     const listed = await call('tools/list',{});
-    assert.equal(listed.result.tools.length,23);
+    assert.equal(listed.result.tools.length,expectedTools);
     const basic = await call('tools/call',{name:'get_operator_basic_info',arguments:{name}});
     assert(!basic.error && !basic.result.isError,JSON.stringify(basic));
     assert.match(JSON.stringify(basic.result),new RegExp(name));
     child.stdin.end();
     assert.deepEqual(await Promise.race([closed,timeout]),{code:0,signal:null});
     assert.equal(buffer.trim(),'');
-    return {tools:23,chineseTool:true,eofExit:0};
+    return {tools:expectedTools,chineseTool:true,eofExit:0};
   } finally {
     clearTimeout(timer);
     if (child.exitCode === null && child.signalCode === null) child.kill();
