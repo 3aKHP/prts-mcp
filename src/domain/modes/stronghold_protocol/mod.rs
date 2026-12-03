@@ -36,9 +36,10 @@ impl ModeProvider for StrongholdProtocol {
         let Some(table) = read_mode_table::<ActivityTable>(view, "activity_table.json")? else {
             return Ok(None);
         };
-        let Some(mut seasons) = table.activity.and_then(|activity| activity.seasons) else {
+        let Some(activity) = table.activity else {
             return Ok(None);
         };
+        let mut seasons = activity.into_seasons();
         seasons.remove("act1vautochess");
         if seasons.is_empty() {
             return Ok(None);
@@ -82,6 +83,40 @@ struct ActivityInfo {
 struct ActivityBlocks {
     #[serde(rename = "AUTOCHESS_SEASON")]
     seasons: Option<BTreeMap<String, Season>>,
+    #[serde(rename = "AUTOCHESS")]
+    versioned_seasons: Option<BTreeMap<String, BTreeMap<String, Season>>>,
+}
+
+impl ActivityBlocks {
+    fn into_seasons(self) -> BTreeMap<String, Season> {
+        let mut merged = self.seasons.unwrap_or_default();
+        if let Some(versioned) = self.versioned_seasons {
+            for (season_id, versions) in versioned {
+                if let Some((_, season)) = versions
+                    .into_iter()
+                    .max_by(|(a, _), (b, _)| compare_version_keys(a, b))
+                {
+                    merged.insert(season_id, season);
+                }
+            }
+        }
+        merged
+    }
+}
+
+fn compare_version_keys(a: &str, b: &str) -> std::cmp::Ordering {
+    parse_version_key(a)
+        .cmp(&parse_version_key(b))
+        .then_with(|| a.cmp(b))
+}
+
+fn parse_version_key(key: &str) -> Vec<u32> {
+    let trimmed = key.trim_start_matches(['v', 'V']);
+    trimmed
+        .split(['.', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<u32>().unwrap_or(0))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -315,7 +350,9 @@ fn search_summary(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_text;
+    use std::cmp::Ordering;
+
+    use super::{clean_text, compare_version_keys};
 
     #[test]
     fn strips_unity_color_tags_and_preserves_conditions() {
@@ -324,5 +361,12 @@ mod tests {
             clean_text("<condition <color=#FF0000>text</color>>"),
             "〈condition text〉"
         );
+    }
+
+    #[test]
+    fn orders_autochess_version_keys_semantically() {
+        assert_eq!(compare_version_keys("V3_1_1", "V3_1"), Ordering::Greater);
+        assert_eq!(compare_version_keys("V3_2", "V3_1_1"), Ordering::Greater);
+        assert_eq!(compare_version_keys("V3_10", "V3_2"), Ordering::Greater);
     }
 }
