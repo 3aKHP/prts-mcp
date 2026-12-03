@@ -6,6 +6,20 @@ This file records user-visible changes across PRTS-MCP implementations: Python a
 
 The original per-implementation changelogs at the 2.8.1 baseline remain available on the [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) ([Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)), and the 1.7.1/1.7.2 maintenance records come from the published [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) and [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) tags.
 
+## [3.2.5] - 2026-12-03
+
+**3.2.x Milestone Release (*Blade Signifier*)**: Stabilization and cross-channel verification milestone closing out the `3.2.x` line across all five distribution channels (GitHub native archives, npm, PyPI, crates.io, and GHCR), with a playful nod to the Arknights community's "325 on *Blade Signifier*" tournament meme.
+
+### Added
+
+- `prtsctl doctor` now reports read-only available disk space (`disk_space`) for active sync roots and warns when free space is below the recommended update headroom (SQLite ~1.1 GiB, JSON 512 MiB, local artwork 3 GiB / 6 GiB with originals) (#365).
+
+### Changed
+
+- Offload v1 local artwork SHA-256 verification to `spawn_blocking` using the bounded streaming `ring` hasher (#366).
+- List all five distribution channels (GitHub native archives, npm, PyPI, crates.io, GHCR) in generated GitHub Release notes (#363) and verify npm registry propagation concurrently by dependency wave (#364).
+- Complete a full-repository public documentation audit aligning root, user/admin, migration, developer, and ADR docs with the current 3.2.x five-channel implementation (#367, #368).
+
 ## [3.2.4] - 2026-11-09
 
 ### Changed

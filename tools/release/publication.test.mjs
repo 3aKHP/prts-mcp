@@ -207,11 +207,14 @@ test('accepted upload waits for a public version before publishing its dependenc
     const r=f.run('publish-npm');assert.equal(r.status,0,r.stderr);assert.equal(f.commands().filter(c=>c.args[0]==='publish').length,9);
   }finally{f.cleanup();}
 });
-test('an upload that never becomes public stops before advancing to later packages',()=>{
+test('an upload that never becomes public stops before advancing to dependent waves',()=>{
   const f=fixture();try{
     f.env.RUST_NPM_PUBLISH_ENABLED='true';f.env.TEST_NPM_MODE='invisible';f.env.NODE_OPTIONS='--import='+join(f.root,'mock/fetch.mjs');
     const r=f.run('publish-npm');assert.notEqual(r.status,0);assert.match(r.stderr,/within thirty minutes/);
-    assert.equal(f.commands().filter(c=>c.args[0]==='publish').length,1);assert(!f.commands().some(c=>c.args[0]==='dist-tag'));
+    const published=f.commands().filter(c=>c.args[0]==='publish').map(c=>c.args[1]);
+    assert.equal(published.length,6);
+    assert.deepEqual(published,f.manifest.packages.slice(0,6).map(p=>join(f.root,'artifacts/release',p.filename)));
+    assert(!f.commands().some(c=>c.args[0]==='dist-tag'));
   }finally{f.cleanup();}
 });
 
@@ -249,7 +252,9 @@ for(const mode of ['tags-delayed','tags-invisible'])test(`public version with ${
       assert.equal(r.status,0,r.stderr);assert.equal(f.commands().filter(c=>c.args[0]==='publish').length,9);
     }else{
       assert.notEqual(r.status,0);assert.match(r.stderr,/within thirty minutes/);
-      assert.equal(f.commands().filter(c=>c.args[0]==='publish').length,1);
+      const published=f.commands().filter(c=>c.args[0]==='publish').map(c=>c.args[1]);
+      assert.equal(published.length,6);
+      assert.deepEqual(published,f.manifest.packages.slice(0,6).map(p=>join(f.root,'artifacts/release',p.filename)));
     }
     assert(!f.commands().some(c=>c.args[0]==='dist-tag'),'Tag visibility waits must not write or repair labels');
   }finally{f.cleanup();}
@@ -281,6 +286,9 @@ for (const version of ['3.0.0-rc.1', '3.0.0']) test(`GitHub ${version} notes pre
     assert(notes.includes('### 新增\n\n- 已审定的中文发行说明。'));
     assert(notes.includes(`npm install -g prts-mcp@${version}`));
     assert(notes.includes(version === '3.0.0' ? '@latest' : '@next'));
+    assert(notes.includes(`pip install prts-mcp==${version === '3.0.0' ? '3.0.0' : '3.0.0rc1'}`));
+    assert(notes.includes(`cargo install prts-mcp --locked --version ${version} --bin prts-mcp`));
+    assert(notes.includes(`ghcr.io/3akhp/prts-mcp:${version}`));
     assert(!notes.includes('Historical English text') && !notes.includes('中文历史记录'));
     assert(!notes.includes('remain M4') && !notes.includes('gates remain open'));
     assert(notes.includes(`/blob/${f.manifest.commit}/docs/migration-2.x-to-3.0.md`));

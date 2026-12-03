@@ -1,11 +1,18 @@
 // Build-time conversion only. The frozen TS oracle keeps its original files.
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const compiler = join(root, 'target/release/examples/data_compiler' + (process.platform === 'win32' ? '.exe' : ''));
-execFileSync('cargo', ['build', '--locked', '--release', '--example', 'data_compiler'], {cwd:root, stdio:'inherit'});
+const configuredCompiler = process.env.PRTS_DATA_COMPILER ? resolve(root, process.env.PRTS_DATA_COMPILER) : null;
+const compiler = configuredCompiler ?? join(root, 'target/release/examples/data_compiler' + (process.platform === 'win32' ? '.exe' : ''));
+if (configuredCompiler) {
+  if (!existsSync(compiler)) {
+    throw new Error(`PRTS_DATA_COMPILER not found: ${compiler}`);
+  }
+} else if (!(process.env.PRTS_SKIP_DATA_COMPILER_BUILD === '1' && existsSync(compiler))) {
+  execFileSync('cargo', ['build', '--locked', '--release', '--example', 'data_compiler'], {cwd:root, stdio:'inherit'});
+}
 for (const name of readdirSync(join(root, '.runtime/fixtures'))) {
   if (!/^(minimal-gamedata-v[12]|empty-gamedata-v1|full-story-r2|minimal-images-v1|activated-minimal-v1)$/.test(name)) continue;
   const fixture = join(root, '.runtime/fixtures', name);

@@ -6,7 +6,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/prts-rustup.sh
 bash /tmp/prts-rustup.sh -y --no-modify-path --profile minimal --default-toolchain 1.96.1
 export PATH="$CARGO_HOME/bin:$PATH"
 rustup toolchain install 1.89.0 --profile minimal
-cargo +1.89.0 check --locked --bins --example package_data --example data_compiler --target "$PRTS_NATIVE_TARGET"
+CARGO_TARGET_DIR=/work/.native-cache/msrv-target cargo +1.89.0 check --locked --bins --example package_data --example data_compiler --target "$PRTS_NATIVE_TARGET"
 cargo test --locked --target "$PRTS_NATIVE_TARGET" --lib --test native_text_corpus --test regex_corpus --test cli --test cli_inspection --test cli_process --test runtime_control --test runtime_jobs --test service_systemd --test cli_sync --test story_index --test data_backends --test database_sync --example package_data --example data_compiler
 cargo build --locked --release --bins --example package_data --example data_compiler --target "$PRTS_NATIVE_TARGET"
 cargo metadata --locked --format-version 1 --filter-platform "$PRTS_NATIVE_TARGET" > "$out/cargo-metadata.json"

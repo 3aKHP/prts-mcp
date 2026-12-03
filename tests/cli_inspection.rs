@@ -314,3 +314,24 @@ fn artwork_hash_checks_are_explicit_and_leave_files_unchanged() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(snapshot(&f.0), before);
 }
+
+#[test]
+fn doctor_reports_disk_space_without_mutating_directories() {
+    let f = Fixture::new();
+    let before = snapshot(&f.0);
+    let out = f.command().args(["doctor", "-o", "json"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body = json(&out);
+    let disk_space = body["disk_space"]
+        .as_array()
+        .expect("doctor JSON includes disk_space array");
+    assert!(!disk_space.is_empty());
+    assert!(disk_space.iter().all(|entry| {
+        entry["recommended_bytes"].as_u64().is_some_and(|n| n > 0)
+            && entry["available_bytes"].as_u64().is_some()
+            && matches!(entry["status"].as_str(), Some("ok" | "warning"))
+    }));
+    let checks = body["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|c| c["name"] == "disk_space"));
+    assert_eq!(snapshot(&f.0), before);
+}

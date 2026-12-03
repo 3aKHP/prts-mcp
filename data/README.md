@@ -23,7 +23,10 @@
 - **Windows**：`%LOCALAPPDATA%\prts-mcp`（若未设置 `LOCALAPPDATA`，则回退至用户目录下的 `AppData\Local\prts-mcp`）
 - **Docker 容器**：`/data`
 
-> **注意**：在 JSON 后端下，只要显式设置了 `GAMEDATA_PATH`（哪怕赋值为空字符串）就会立即禁用游戏表与关卡的自动同步，且在未设置 `PRTS_DATA_BACKEND` 时指定非空 `GAMEDATA_PATH` 或 `STORYJSON_PATH` 会自动切回 JSON 后端；设置了非空 `STORYJSON_PATH` 会禁用剧情自动同步，设置了非空 `PRTS_DATA_DB` 会选择只读 SQLite 并禁用游戏数据自动同步。因此，请勿将尚未同步完整的空目录设为自定义数据路径。详细规则见[环境变量参考](../docs/admin/environment-variables.md)与[数据同步管理](../docs/admin/data-and-sync.md)。
+> **注意**：以下路径环境变量会改变后端选择或关闭对应自动同步，请勿将尚未同步完整的空目录设为自定义路径（详见[环境变量参考](../docs/admin/environment-variables.md)与[数据同步管理](../docs/admin/data-and-sync.md)）：
+> - **`GAMEDATA_PATH`**：只要显式设置该变量（哪怕赋值为空字符串），就会禁用游戏表与关卡的自动同步；未设置 `PRTS_DATA_BACKEND` 时也会自动切回 JSON 后端。
+> - **`STORYJSON_PATH`**：设为非空值时会禁用剧情自动同步，未设置 `PRTS_DATA_BACKEND` 时同样会切回 JSON 后端。
+> - **`PRTS_DATA_DB`**：设为非空值时会选择只读 SQLite 数据库并禁用游戏数据自动同步。
 
 ## 正式发行物的内置备用数据
 

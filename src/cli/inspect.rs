@@ -242,9 +242,78 @@ pub fn data(cfg: &RuntimeConfig, full: bool) -> (Value, i32) {
     )
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * MIB;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    }
+}
+
+fn recommended_disk_bytes(cfg: &RuntimeConfig, root: &Path) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let mut bytes = 0u64;
+    if cfg.data_backend == DataBackend::Sqlite
+        && cfg.custom_database.is_none()
+        && root == cfg.database_dir
+    {
+        // SQLite active + previous generations plus download/decompression peak (~1.1 GiB).
+        bytes = bytes.saturating_add(1126 * MIB);
+    } else if cfg.data_backend == DataBackend::Json
+        && ((!cfg.is_custom_gamedata && (root == cfg.gamedata_path || root == cfg.levels_path))
+            || (cfg.story_sync_enabled
+                && cfg.storyjson_zip.parent().unwrap_or(Path::new(".")) == root))
+    {
+        bytes = bytes.saturating_add(512 * MIB);
+    }
+    if cfg.images_enabled && cfg.local_image && root == cfg.images_path {
+        bytes = bytes.saturating_add(if cfg.original_image { 6 * GIB } else { 3 * GIB });
+    }
+    bytes.max(512 * MIB)
+}
+
+fn evaluate_disk_space(
+    root: &Path,
+    probe_path: Option<&Path>,
+    available_bytes: Option<u64>,
+    recommended_bytes: u64,
+) -> (Value, Value) {
+    let (status, message) = match available_bytes {
+        Some(avail) if avail >= recommended_bytes => (
+            "ok",
+            format!(
+                "可用磁盘空间 {}，满足建议余量 {}",
+                format_bytes(avail),
+                format_bytes(recommended_bytes)
+            ),
+        ),
+        Some(avail) => (
+            "warning",
+            format!(
+                "可用磁盘空间 {} 低于同步更新建议余量 {}；更新暂存或换代可能失败",
+                format_bytes(avail),
+                format_bytes(recommended_bytes)
+            ),
+        ),
+        None => ("unknown", "无法查询目标文件系统的可用磁盘空间".to_owned()),
+    };
+    let entry = json!({
+        "path": super::report::path_value(Some(root)),
+        "probe_path": super::report::path_value(probe_path),
+        "available_bytes": available_bytes,
+        "recommended_bytes": recommended_bytes,
+        "status": status,
+    });
+    (entry, check("disk_space", status, &message, Some(root)))
+}
+
 pub fn local_doctor(cfg: &RuntimeConfig) -> Value {
     let (data, _) = data(cfg, false);
     let mut checks = data["checks"].as_array().cloned().unwrap_or_default();
+    let mut disk_space = Vec::new();
     checks.push(check(
         "configuration",
         "ok",
@@ -261,18 +330,34 @@ pub fn local_doctor(cfg: &RuntimeConfig) -> Value {
                 Some(&root),
             )),
             #[cfg(unix)]
-            Some(meta) if meta.permissions().readonly() => checks.push(check(
-                "sync_permissions",
-                "error",
-                "目录权限位不允许写入",
-                Some(&root),
-            )),
-            Some(_) => checks.push(check(
-                "sync_permissions",
-                "unknown",
-                "未执行写入探测；实际可写性由运行身份与 ACL 决定",
-                Some(&root),
-            )),
+            Some(meta) if meta.permissions().readonly() => {
+                checks.push(check(
+                    "sync_permissions",
+                    "error",
+                    "目录权限位不允许写入",
+                    Some(&root),
+                ));
+                let recommended = recommended_disk_bytes(cfg, &root);
+                let available = ancestor.and_then(crate::diagnostics::available_disk_bytes);
+                let (entry, disk_check) =
+                    evaluate_disk_space(&root, ancestor, available, recommended);
+                disk_space.push(entry);
+                checks.push(disk_check);
+            }
+            Some(_) => {
+                checks.push(check(
+                    "sync_permissions",
+                    "unknown",
+                    "未执行写入探测；实际可写性由运行身份与 ACL 决定",
+                    Some(&root),
+                ));
+                let recommended = recommended_disk_bytes(cfg, &root);
+                let available = ancestor.and_then(crate::diagnostics::available_disk_bytes);
+                let (entry, disk_check) =
+                    evaluate_disk_space(&root, ancestor, available, recommended);
+                disk_space.push(entry);
+                checks.push(disk_check);
+            }
             None => checks.push(check(
                 "sync_directory",
                 "error",
@@ -325,5 +410,66 @@ pub fn local_doctor(cfg: &RuntimeConfig) -> Value {
             Some(path),
         ));
     }
-    json!({"schema_version":1,"scope":"local","ok":successful(&checks),"checks":checks,"data":data})
+    json!({"schema_version":1,"scope":"local","ok":successful(&checks),"checks":checks,"disk_space":disk_space,"data":data})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_disk_space_classifies_ok_warning_and_unknown() {
+        let root = Path::new("/tmp/prts-db");
+        let probe = Path::new("/tmp");
+        let rec = 1126 * 1024 * 1024;
+
+        let (entry_ok, check_ok) = evaluate_disk_space(root, Some(probe), Some(rec), rec);
+        assert_eq!(entry_ok["status"], "ok");
+        assert_eq!(entry_ok["available_bytes"], rec);
+        assert_eq!(entry_ok["recommended_bytes"], rec);
+        assert_eq!(check_ok["name"], "disk_space");
+        assert_eq!(check_ok["status"], "ok");
+
+        let (entry_warn, check_warn) = evaluate_disk_space(root, Some(probe), Some(rec - 1), rec);
+        assert_eq!(entry_warn["status"], "warning");
+        assert_eq!(check_warn["status"], "warning");
+        assert!(successful(&[check_warn]));
+
+        let (entry_unk, check_unk) = evaluate_disk_space(root, Some(probe), None, rec);
+        assert_eq!(entry_unk["status"], "unknown");
+        assert!(entry_unk["available_bytes"].is_null());
+        assert_eq!(check_unk["status"], "unknown");
+        assert!(successful(&[check_unk]));
+    }
+
+    #[test]
+    fn recommended_disk_bytes_scales_with_backend_and_artwork() {
+        let cfg = RuntimeConfig::try_from_lookup(|_| None).unwrap();
+        assert_eq!(
+            recommended_disk_bytes(&cfg, &cfg.database_dir),
+            1126 * 1024 * 1024
+        );
+
+        let mut env = std::collections::HashMap::new();
+        env.insert("PRTS_DATA_BACKEND", "json");
+        env.insert("LOCAL_IMAGE", "true");
+        let json_cfg =
+            RuntimeConfig::try_from_lookup(|k| env.get(k).map(|v| (*v).to_owned())).unwrap();
+        assert_eq!(
+            recommended_disk_bytes(&json_cfg, &json_cfg.gamedata_path),
+            512 * 1024 * 1024
+        );
+        assert_eq!(
+            recommended_disk_bytes(&json_cfg, &json_cfg.images_path),
+            3 * 1024 * 1024 * 1024
+        );
+
+        env.insert("ORIGINAL_IMAGE", "true");
+        let orig_cfg =
+            RuntimeConfig::try_from_lookup(|k| env.get(k).map(|v| (*v).to_owned())).unwrap();
+        assert_eq!(
+            recommended_disk_bytes(&orig_cfg, &orig_cfg.images_path),
+            6 * 1024 * 1024 * 1024
+        );
+    }
 }

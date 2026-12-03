@@ -1,6 +1,6 @@
 # PRTS MCP Server
 
-[![PyPI 2.x](https://img.shields.io/pypi/v/prts-mcp?label=PyPI%202.x)](https://pypi.org/project/prts-mcp/)
+[![PyPI](https://img.shields.io/pypi/v/prts-mcp?label=PyPI)](https://pypi.org/project/prts-mcp/)
 [![npm stable](https://img.shields.io/npm/v/prts-mcp?label=npm%20stable)](https://www.npmjs.com/package/prts-mcp)
 [![npm prts-mcp-ts](https://img.shields.io/npm/v/prts-mcp-ts?label=npm%20prts-mcp-ts)](https://www.npmjs.com/package/prts-mcp-ts)
 [![License: MIT](https://img.shields.io/github/license/3aKHP/prts-mcp)](LICENSE)
@@ -26,12 +26,12 @@ Starting with 3.x, PRTS-MCP is unified into a single native Rust implementation 
 
 | Line | Version | Tools | Status |
 |------|---------|-------|--------|
-| Public stable (`main`) | 3.2.4 | 24 | Native Rust stable release on npm (`latest`), PyPI, crates.io, GitHub Releases, and GHCR (`:latest`, `:3`). |
-| Rust (`develop`) | 3.2.4-dev.0 | 24 | Active 3.x development line (`prtsctl` CLI, local runtime control, and PyPI wheel packaging). |
+| Public stable (`main`) | 3.2.5 | 24 | Native Rust stable release on npm (`latest`), PyPI, crates.io, GitHub Releases, and GHCR (`:latest`, `:3`). |
+| Rust (`develop`) | 3.2.5-dev.0 | 24 | Active 3.x development line. |
 | `lts/2.8` | 2.8.x | 24 | Python/TypeScript long-term maintenance (PyPI `>=2.8,<2.9`, npm `lts-2.8`, GHCR `:2`); EOL 2027-07-02. |
 | `lts/1.7` | 1.7.x | 32 | Python/TypeScript long-term maintenance; EOL 2027-07-02. |
 
-On npm, install `prts-mcp` (or pin `3.2.4`). If you want to keep existing 2.x command names (`prts-mcp-ts`, `prts-mcp-ts-bun`, `prts-mcp-ts-stdio`), install `prts-mcp-ts`; from 3.0.0 it is also backed by the Rust binary. On crates.io, install `prts-mcp` (`3.2.4`). To stay on 2.8.x, pin `prts-mcp-ts@lts-2.8`, `ghcr.io/3akhp/prts-mcp:2`, or `pip install 'prts-mcp>=2.8,<2.9'`. See the [roadmap](ROADMAP.md), [2.x → 3.0 migration guide](docs/migration-2.x-to-3.0.md), and [2.8.1 documentation](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1).
+On npm, install `prts-mcp` (or pin `3.2.5`). If you want to keep existing 2.x command names (`prts-mcp-ts`, `prts-mcp-ts-bun`, `prts-mcp-ts-stdio`), install `prts-mcp-ts`; from 3.0.0 it is also backed by the Rust binary. On crates.io, install `prts-mcp` (`3.2.5`). To stay on 2.8.x, pin `prts-mcp-ts@lts-2.8`, `ghcr.io/3akhp/prts-mcp:2`, or `pip install 'prts-mcp>=2.8,<2.9'`. See the [roadmap](ROADMAP.md), [2.x → 3.0 migration guide](docs/migration-2.x-to-3.0.md), and [2.8.1 documentation](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1).
 
 Prebuilt binaries are provided for **Linux x64/ARM64** (`glibc >= 2.28`), **Windows x64**, and **macOS ARM64/x64** (macOS 14.0+). Linux musl/Alpine and other CPU architectures are not supported by the prebuilt native archives. Docker images are published for Linux x64 and ARM64. See [NATIVE-PLATFORMS.md](docs/dev/NATIVE-PLATFORMS.md) for platform ABI baselines and verification details.
 
@@ -41,21 +41,21 @@ Prebuilt binaries are provided for **Linux x64/ARM64** (`glibc >= 2.28`), **Wind
 
 ```bash
 # Install globally and start Streamable HTTP (default on port 3000):
-npm install -g prts-mcp@3.2.4
+npm install -g prts-mcp@3.2.5
 prts-mcp
 
 # Or run in stdio mode for local MCP clients:
 PRTS_TRANSPORT=stdio prts-mcp
 
 # Or keep legacy 2.x command names via the compatibility package:
-npm install -g prts-mcp-ts@3.2.4
+npm install -g prts-mcp-ts@3.2.5
 prts-mcp-ts-stdio
 ```
 
 For a one-off trial without global installation:
 
-- **HTTP mode**: `npx -y prts-mcp@3.2.4`
-- **stdio mode**: `npx -y --package=prts-mcp-ts@3.2.4 prts-mcp-ts-stdio`
+- **HTTP mode**: `npx -y prts-mcp@3.2.5`
+- **stdio mode**: `npx -y --package=prts-mcp-ts@3.2.5 prts-mcp-ts-stdio`
 
 Default transport behavior by entry point:
 
@@ -67,15 +67,15 @@ Default transport behavior by entry point:
 
 ```bash
 # Run as an HTTP service with persistent data:
-docker run -d --name prts-mcp -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.4
+docker run -d --name prts-mcp -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.5
 
 # Or run in stdio mode (default for the Docker image) for local MCP clients:
-docker run -i --rm -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.4
+docker run -i --rm -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.5
 ```
 
 #### 3. Prebuilt Native Archives
 
-Download the archive for your OS and CPU from the [3.2.4 GitHub Release](https://github.com/3aKHP/prts-mcp/releases/tag/v3.2.4), verify its SHA-256 checksum, extract it while keeping the `bin/` and `data/` directory structure intact, and run `bin/prts-mcp` (`bin\prts-mcp.exe` on Windows; set `PRTS_TRANSPORT=stdio` for stdio clients).
+Download the archive for your OS and CPU from the [3.2.5 GitHub Release](https://github.com/3aKHP/prts-mcp/releases/tag/v3.2.5), verify its SHA-256 checksum, extract it while keeping the `bin/` and `data/` directory structure intact, and run `bin/prts-mcp` (`bin\prts-mcp.exe` on Windows; set `PRTS_TRANSPORT=stdio` for stdio clients).
 
 #### 4. Cargo (`crates.io`) & Source Builds
 
@@ -83,7 +83,7 @@ Installing from `crates.io` or building from a Git checkout requires `Rust >= 1.
 
 ```bash
 # Install the server binary from crates.io:
-cargo install prts-mcp --version 3.2.4 --locked --bin prts-mcp
+cargo install prts-mcp --version 3.2.5 --locked --bin prts-mcp
 prts-mcp
 
 # Or run in stdio mode for local MCP clients:
@@ -97,11 +97,11 @@ Source and `crates.io` installs do not bundle fallback game data; they rely on a
 
 #### 5. Python / PyPI
 
-From 3.2.2, PyPI distributes five-platform native Rust wheels (`Python >= 3.11`, reusing the audited Rust binaries without bundled fallback data). The server defaults to `stdio`; set `PRTS_TRANSPORT=http` for HTTP. To remain on the Python LTS implementation, pin `prts-mcp>=2.8,<2.9`.
+From 3.2.2, PyPI distributes five-platform native Rust wheels (`Python >= 3.11`, reusing the prebuilt Rust binaries without bundled fallback data). The server defaults to `stdio`; set `PRTS_TRANSPORT=http` for HTTP. To remain on the Python LTS implementation, pin `prts-mcp>=2.8,<2.9`.
 
 ```bash
 # Install the native package from PyPI (defaults to stdio):
-pip install prts-mcp==3.2.4
+pip install prts-mcp==3.2.5
 prts-mcp
 
 # Or run via the Python module entry point:
@@ -184,7 +184,7 @@ Public Rust native archives, Docker images, and npm packages ship with a verifie
 
 ### Development
 
-- [Management CLI](docs/admin/cli.md) — `prtsctl` configuration, diagnostics and data management in the 3.2.2 release.
+- [Management CLI](docs/admin/cli.md) — `prtsctl` configuration, diagnostics, data sync, and service management.
 - [Documentation Index](docs/README.md) — overview of user, administrator, developer, and migration guides.
 - [Project Status](STATUS.md) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md) · [Security Policy](SECURITY.md#english)
 - [Contributing Guide](CONTRIBUTING.md) and [Development Environment Setup](docs/dev/ENVIRONMENT.md) — instructions for building and testing on Linux/WSL, Windows, and macOS.
@@ -208,12 +208,12 @@ Public Rust native archives, Docker images, and npm packages ship with a verifie
 
 | 版本线 | 版本 | 工具数 | 状态 |
 |--------|------|--------|------|
-| 公开稳定版（`main`） | 3.2.4 | 24 | 原生 Rust 正式版，已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
-| Rust 开发线（`develop`） | 3.2.4-dev.0 | 24 | 3.x 主开发线（含 `prtsctl` 管理 CLI、本机在线控制与 PyPI Wheel 打包）。 |
+| 公开稳定版（`main`） | 3.2.5 | 24 | 原生 Rust 正式版，已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
+| Rust 开发线（`develop`） | 3.2.5-dev.0 | 24 | 3.x 主开发线。 |
 | `lts/2.8` | 2.8.x | 24 | Python/TypeScript 长期维护线（PyPI `>=2.8,<2.9`、npm `lts-2.8`、GHCR `:2`），维护至 2027-07-02（EOL）。 |
 | `lts/1.7` | 1.7.x | 32 | Python/TypeScript 长期维护线，维护至 2027-07-02（EOL）。 |
 
-通过 npm 安装时，请安装 `prts-mcp`（或指定精确版本 `3.2.4`）。若希望保留 2.x 的旧命令名（`prts-mcp-ts`、`prts-mcp-ts-bun`、`prts-mcp-ts-stdio`），可安装兼容包 `prts-mcp-ts`，它自 3.0.0 起同样运行 Rust 二进制。通过 crates.io 安装可使用 `prts-mcp`（`3.2.4`）。如需继续使用 2.8.x，请固定 `prts-mcp-ts@lts-2.8`、`ghcr.io/3akhp/prts-mcp:2` 或 `pip install 'prts-mcp>=2.8,<2.9'`。详见[路线图](ROADMAP.zh-CN.md)、[2.x → 3.0 迁移指南](docs/migration-2.x-to-3.0.md)与 [2.8.1 旧版文档](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1)。
+通过 npm 安装时，请安装 `prts-mcp`（或指定精确版本 `3.2.5`）。若希望保留 2.x 的旧命令名（`prts-mcp-ts`、`prts-mcp-ts-bun`、`prts-mcp-ts-stdio`），可安装兼容包 `prts-mcp-ts`，它自 3.0.0 起同样运行 Rust 二进制。通过 crates.io 安装可使用 `prts-mcp`（`3.2.5`）。如需继续使用 2.8.x，请固定 `prts-mcp-ts@lts-2.8`、`ghcr.io/3akhp/prts-mcp:2` 或 `pip install 'prts-mcp>=2.8,<2.9'`。详见[路线图](ROADMAP.zh-CN.md)、[2.x → 3.0 迁移指南](docs/migration-2.x-to-3.0.md)与 [2.8.1 旧版文档](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1)。
 
 预编译二进制支持 **Linux x64/ARM64**（`glibc >= 2.28`）、**Windows x64** 与 **macOS ARM64/x64**（macOS 14.0+）；暂不支持 Linux musl/Alpine 及其他 CPU 架构。Docker 镜像支持 Linux x64 与 ARM64。各平台的 ABI 基线与验证详情见[原生平台说明](docs/dev/NATIVE-PLATFORMS.md)。
 
@@ -223,21 +223,21 @@ Public Rust native archives, Docker images, and npm packages ship with a verifie
 
 ```bash
 # 全局安装并启动 Streamable HTTP 服务（默认监听 3000 端口）：
-npm install -g prts-mcp@3.2.4
+npm install -g prts-mcp@3.2.5
 prts-mcp
 
 # 本地客户端以 stdio 子进程方式接入：
 PRTS_TRANSPORT=stdio prts-mcp
 
 # 若需保留 2.x 旧命令配置，可安装兼容入口包：
-npm install -g prts-mcp-ts@3.2.4
+npm install -g prts-mcp-ts@3.2.5
 prts-mcp-ts-stdio
 ```
 
 免安装临时试用可直接通过 `npx` 启动：
 
-- **HTTP 模式**：`npx -y prts-mcp@3.2.4`
-- **stdio 模式**：`npx -y --package=prts-mcp-ts@3.2.4 prts-mcp-ts-stdio`
+- **HTTP 模式**：`npx -y prts-mcp@3.2.5`
+- **stdio 模式**：`npx -y --package=prts-mcp-ts@3.2.5 prts-mcp-ts-stdio`
 
 各入口的默认传输方式如下：
 
@@ -249,15 +249,15 @@ prts-mcp-ts-stdio
 
 ```bash
 # 以 HTTP 模式后台运行镜像，并挂载数据卷：
-docker run -d --name prts-mcp -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.4
+docker run -d --name prts-mcp -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.5
 
 # 或以默认 stdio 模式供本地 MCP 客户端直接调用：
-docker run -i --rm -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.4
+docker run -i --rm -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.5
 ```
 
 #### 3. 预编译原生归档包
 
-从 [3.2.4 Release](https://github.com/3aKHP/prts-mcp/releases/tag/v3.2.4) 下载对应系统与架构的归档包，校验 SHA-256 后解压（请完整保留解压目录内的 `bin/` 与 `data/` 相对结构），直接运行 `bin/prts-mcp`（Windows 为 `bin\prts-mcp.exe`；本地客户端接入可设 `PRTS_TRANSPORT=stdio`）。
+从 [3.2.5 Release](https://github.com/3aKHP/prts-mcp/releases/tag/v3.2.5) 下载对应系统与架构的归档包，校验 SHA-256 后解压（请完整保留解压目录内的 `bin/` 与 `data/` 相对结构），直接运行 `bin/prts-mcp`（Windows 为 `bin\prts-mcp.exe`；本地客户端接入可设 `PRTS_TRANSPORT=stdio`）。
 
 #### 4. Cargo（`crates.io`）安装与源码构建
 
@@ -265,7 +265,7 @@ docker run -i --rm -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.4
 
 ```bash
 # 从 crates.io 编译安装服务端二进制：
-cargo install prts-mcp --version 3.2.4 --locked --bin prts-mcp
+cargo install prts-mcp --version 3.2.5 --locked --bin prts-mcp
 prts-mcp
 
 # 本地客户端以 stdio 子进程方式接入：
@@ -279,18 +279,18 @@ cargo build --locked --release --bins
 
 #### 5. Python / PyPI 安装
 
-自 `3.2.2` 起，PyPI 提供五平台原生 Rust Wheel（要求 `Python >= 3.11`，复用已审计的 Rust 二进制，不含内置备用数据）。服务默认 `stdio`，设置 `PRTS_TRANSPORT=http` 切换为 HTTP。如需继续使用 Python LTS 实现，请固定 `prts-mcp>=2.8,<2.9`。
+自 `3.2.2` 起，PyPI 提供五平台原生 Rust Wheel（要求 `Python >= 3.11`，复用预编译 Rust 二进制，不含内置备用数据）。服务默认 `stdio`，设置 `PRTS_TRANSPORT=http` 切换为 HTTP。如需继续使用 Python LTS 实现，请固定 `prts-mcp>=2.8,<2.9`。
 
 ```bash
 # 从 PyPI 安装原生版本（默认启动 stdio）：
-pip install prts-mcp==3.2.4
+pip install prts-mcp==3.2.5
 prts-mcp
 
 # 或通过 Python 模块入口启动：
 python -m prts_mcp.server
 ```
 
-各大 MCP 客户端的零基础入门、配置片段与工具串联工作流请参阅[Agent 与 MCP 零基础入门指南](docs/user/mcp-and-agent-basics.md)、[客户端接入与快速上手指南](docs/user/quick-start.md)和[工具使用与同人创作工作流指南](docs/user/tools-guide.md)；服务器常驻部署、`systemd` 托管、Docker 卷挂载与故障排查请参阅[服务端部署与容器运维指南](docs/admin/deployment.md)和[管理 CLI 使用指南](docs/admin/cli.md)。
+各大 MCP 客户端的零基础入门、配置片段与工具串联工作流请参阅 [Agent 与 MCP 零基础入门指南](docs/user/mcp-and-agent-basics.md)、[客户端接入与快速上手指南](docs/user/quick-start.md) 和 [工具使用与同人创作工作流指南](docs/user/tools-guide.md)；服务器常驻部署、`systemd` 托管、Docker 卷挂载与故障排查请参阅 [服务端部署与容器运维指南](docs/admin/deployment.md) 和 [管理 CLI 使用指南](docs/admin/cli.md)。
 
 ### 工具集
 
@@ -318,7 +318,7 @@ python -m prts_mcp.server
 | `get_stage_info(stage_id)` | 根据关卡 ID 获取关卡详细信息 |
 | `list_items(category?, limit?, offset?)` | 列出 `item_table.json` 中的物品/材料，支持按类别过滤和分页 |
 | `get_item_info(name)` | 获取物品/材料详情、用途、获取方式、掉落、基建产出和商店关联 |
-| `get_operator_memoirs(name)` | 解析干员密录的 story_key，便于后续 `read_story` 调用 |
+| `get_operator_memoirs(name)` | 解析干员密录的 `story_key`，便于后续 `read_story` 调用 |
 | `find_character_appearances(name, scope?, max_events?)` | 查找角色在哪些章节/活动中开口（对话）或被提及（名字子串） |
 | `find_speakers_in(event_id)` | 列出指定活动中所有发言角色及其对话行数 |
 | `operator_artwork(operator_name, action, artwork_id?, variant?)` | 列出干员立绘/时装（本地模式附带皮肤系列/获取方式等元数据）并获取图片变体（base64）；默认走 MediaWiki，`LOCAL_IMAGE=true` 时使用 AKDP 本地资产 |
@@ -366,7 +366,7 @@ python -m prts_mcp.server
 
 ### 开发与贡献
 
-- [管理 CLI](docs/admin/cli.md) — 3.2.2 的 `prtsctl` 配置、诊断与数据管理。
+- [管理 CLI](docs/admin/cli.md) — `prtsctl` 配置、诊断、数据同步与服务管理指南。
 - [文档总目录](docs/README.md) — 汇总用户指南、运维手册、开发规范与迁移文档。
 - [项目状态](STATUS.zh-CN.md) · [更新日志](CHANGELOG.zh-CN.md) · [路线图](ROADMAP.zh-CN.md) · [安全政策](SECURITY.md#中文)
 - [贡献指南](CONTRIBUTING.zh-CN.md) 与 [开发环境指南](docs/dev/ENVIRONMENT.md) — 介绍 Linux/WSL、Windows 与 macOS 下的构建与验证流程。

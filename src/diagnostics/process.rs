@@ -28,3 +28,48 @@ pub(super) fn page_size() -> u64 {
         unsafe { prts_page_size() }
     })
 }
+
+#[cfg(unix)]
+pub(crate) fn available_disk_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn prts_available_disk_bytes(path: *const std::os::raw::c_char, available: *mut u64)
+            -> i32;
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut available = 0u64;
+    // SAFETY: c_path is NUL-terminated and lives for this synchronous call;
+    // available points to a valid initialized u64 and is not retained.
+    if unsafe { prts_available_disk_bytes(c_path.as_ptr(), &mut available) } == 0 {
+        None
+    } else {
+        Some(available)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn available_disk_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "C" {
+        fn prts_available_disk_bytes(path: *const u16, available: *mut u64) -> i32;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    let mut available = 0u64;
+    // SAFETY: wide is NUL-terminated UTF-16 and lives for this synchronous call;
+    // available points to a valid initialized u64 and is not retained.
+    if unsafe { prts_available_disk_bytes(wide.as_ptr(), &mut available) } == 0 {
+        None
+    } else {
+        Some(available)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn available_disk_bytes(_path: &std::path::Path) -> Option<u64> {
+    None
+}

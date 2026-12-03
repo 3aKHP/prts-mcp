@@ -67,7 +67,7 @@
 
 ### 2.3 本地 `stdio` 模式的三种安装途径怎么挑？
 
-PRTS-MCP 的公开安装包都**已经内置了完整的离线游戏数据（干员、关卡、物品、剧情）**，你可以按电脑现有环境三选一：
+下面三种安装包都**已经内置了完整的离线游戏数据（干员、关卡、物品、剧情）**，你可以按电脑现有环境三选一：
 1. **直接下载预编译压缩包（零依赖，最适合纯新手）**：不需要装 Node.js，也不需要装 Docker。去 Release 页面下载对应系统的 `.tar.gz`（macOS/Linux）或 `.zip`（Windows），解压后把里面的 `bin/prts-mcp`（Windows 为 `bin\prts-mcp.exe`）路径填进客户端，并在环境变量 `env` 中加上 `"PRTS_TRANSPORT": "stdio"`。完整配置见[快速上手指南](quick-start.md)。
 2. **使用 `npx`（适合电脑已装 Node.js `>= 22` 的用户）**：无需手动下载解压，客户端会自动通过 `npx` 拉取并运行。
 3. **使用 Docker（适合电脑已装 Docker Desktop 的用户）**：一行 `docker run -i --rm ...` 命令即可运行，环境完全隔离。
