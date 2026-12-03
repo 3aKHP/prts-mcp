@@ -6,8 +6,8 @@
 
 | 分支 / 版本线 | 当前状态 |
 | --- | --- |
-| 公开稳定版（`main`） | [`3.2.4`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.2.4)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
-| 主开发分支（`develop`） | `3.2.5-dev.0`（根目录原生 Rust Cargo 工程）。 |
+| 公开稳定版（`main`） | [`3.2.5`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.2.5)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
+| 主开发分支（`develop`） | `3.3.0-dev.0`（根目录原生 Rust Cargo 工程）。 |
 | `lts/2.8` | Python 与 TypeScript 2.8.x 长期维护线（最新补丁版本 `2.8.2`，功能基线 `2.8.1`，24 个工具）。 |
 | `lts/1.7` | Python 与 TypeScript 1.7.x 长期维护线（最新补丁版本 `1.7.3`，功能基线 `1.7.0`，32 个工具）。 |
 | LTS 维护截止日（EOL） | `lts/2.8` 与 `lts/1.7` 均维护至 **2027-07-02**。 |
@@ -23,33 +23,39 @@
   - `prtsctl`（3.2.2 新增）：提供管理子命令（`config`、`doctor`、`data`、`service`、`runtime`、`serve`、`completion`），无参数运行时仅输出帮助信息。
 - **仓库目录结构**：根目录包含 `Cargo.toml`、`src/`、`native/`、`vendor/`、`tests/`、`contracts/`、`tools/`、`packaging/` 与 `Dockerfile`。旧 Python 与 TypeScript 实现在 `lts/2.8` 与 `lts/1.7` 分支独立维护（见 [LTS 维护政策](docs/dev/LTS.md)）。源码许可证与第三方内容版权声明分别见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 
+## 3.2.5 — 稳定化、五渠道验收与里程碑收官
+
+`3.2.x` 收官纪念版本（利刃所指）：为 `prtsctl doctor` 新增只读磁盘空间余量检查，将 v1 本地立绘 SHA-256 校验迁至 `spawn_blocking` + 流式 `ring` 摘要，在自动生成的 GitHub Release 说明中补齐全部五条发行渠道，通过 3 层依赖波次并行校验提速 npm 发布，并完成全仓 80 篇公开文档全量审查与修订。
+
 ## 3.2.4 — 立绘修复与依赖维护
 
-Wiki 立绘默认下载上限提高至 8 MiB，可通过环境变量或 TOML 的 `PRTS_MAX_IMAGE_BYTES` 调整，保留图片原始字节。升级 ZIP 依赖至 9.0.5，并加入依赖许可证清单的自动生成与 CI 校验。
+Wiki 立绘默认下载上限提高至 8 MiB（可通过环境变量或 TOML 的 `PRTS_MAX_IMAGE_BYTES` 调整），并完整保留图片原始字节。同时将 `zip` 依赖升级至 `9.0.5`，并在 CI 中加入了锁定依赖许可证清单的自动生成与校验。
 
-## 3.2.3 统一应用配置
+## 3.2.3 — 统一应用配置
 
-TOML 现可集中配置代理、Wiki 附加 CA、本机管理通道及已有运行参数。服务器与 CLI 客户端共用启动配置，保留环境变量覆盖；网络和管理通道变更要求重启。详见[CLI 手册](docs/admin/cli.md)。
+统一 TOML 配置已覆盖网络代理、Wiki 附加 CA、本机管理通道与既有运行参数。服务端与 `prtsctl` 共用这套启动配置，环境变量仍保持更高优先级；修改网络或管理通道设置后需重启服务生效。详见 [CLI 手册](docs/admin/cli.md)。
 
-## 3.2.2 管理 CLI 与 PyPI 原生发行
+## 3.2.2 — 管理 CLI 与 PyPI 原生发行
 
-`prtsctl` 提供本地配置、诊断、一次性同步、systemd 生命周期命令与显式启用的运行期管理。PyPI 提供五平台原生 Wheel，要求 Python >=3.11，不含备用数据；Cargo 安装包含全部六个公开二进制入口。两条渠道均使用 OIDC 发布。详见[CLI 手册](docs/admin/cli.md)与[候选发行流程](docs/dev/RELEASE-CANDIDATES.md)。
+- **管理 CLI（`prtsctl`）**：提供本地配置管理、环境诊断、一次性同步、`systemd` 生命周期控制，以及显式启用的本机运行期管理。
+- **多渠道分发**：PyPI 开始提供五平台原生 Rust Wheel（要求 `Python >= 3.11`，不含内置备用数据），Cargo 安装则包含全部六个公开二进制入口。详见 [CLI 手册](docs/admin/cli.md) 与 [候选发行流程](docs/dev/RELEASE-CANDIDATES.md)。
 
-## 3.2.1 Cargo 源码发行
+## 3.2.1 — Cargo 源码发行
 
-crates.io 渠道使用 Rust >=1.89 与 C 编译器从源码安装原生服务器。源码归档包含五个公开二进制入口，排除内部测试程序，不携带备用游戏数据。安装验证、首次注册及 OIDC 配置见[候选发行流程](docs/dev/RELEASE-CANDIDATES.md#5-cargo-源码发行)。
+`crates.io` 渠道支持从源码安装原生服务器（需 `Rust >= 1.89` 与 C 编译器），不含内置备用游戏数据。安装验证与发布配置见 [候选发行流程](docs/dev/RELEASE-CANDIDATES.md#5-cargo-源码发行)。
 
-## 3.2 默认 SQLite 与 v2 图片
+## 3.2 — 默认 SQLite 与 v2 图片
 
-游戏数据默认使用 SQLite 后端。未设置 `PRTS_DATA_BACKEND`、`PRTS_DATA_DB` 且无自定义 JSON 路径时，DB 就绪前使用 JSON 备用，之后新请求自动切换；显式 SQLite 或设置 `PRTS_DATA_DB` 时保持严格模式，设 `PRTS_DATA_BACKEND=json` 可继续使用既有 JSON 卷。本地图片同步同时支持 v1 与 v2 多分片发布；AKDP 生产图片目前仍为 v1。详见[数据同步说明](docs/admin/data-and-sync.md)。
+- **默认 SQLite 后端**：游戏数据默认采用 SQLite 后端。未设置 `PRTS_DATA_BACKEND`、`PRTS_DATA_DB` 且无自定义 JSON 路径时，服务会在数据库完成校验前自动使用 JSON 备用数据，就绪后自动切换新请求；显式指定 SQLite 后端或 `PRTS_DATA_DB` 时不回落 JSON，设置 `PRTS_DATA_BACKEND=json` 则继续使用既有 JSON 数据卷。
+- **v2 立绘同步**：本地立绘同步同时支持 v1 与 v2 多分片发布（AKDP 生产立绘目前仍为 v1）。详见 [数据同步说明](docs/admin/data-and-sync.md)。
 
-## 3.1.3 自定义 GitHub 数据源
+## 3.1.3 — 自定义 GitHub 数据源
 
-`PRTS_DATA_SOURCE_REPO=owner/repo` 为数据与本地立绘同步选择兼容仓库。自定义源使用独立目录；默认源部署保留既有路径与数据卷。详见[数据同步说明](docs/admin/data-and-sync.md#自定义-github-数据源)。
+通过 `PRTS_DATA_SOURCE_REPO=owner/repo` 可指定兼容的 GitHub 仓库作为数据与本地立绘同步源，并在独立目录下隔离存储；默认源部署继续沿用既有路径与数据卷。详见 [数据同步说明](docs/admin/data-and-sync.md#自定义-github-数据源)。
 
-## 3.1 SQLite 后端
+## 3.1 — 可选 SQLite 后端
 
-3.1 默认 JSON，SQLite 为可选后端，通过 `PRTS_DATA_BACKEND=sqlite` 或 `PRTS_DATA_DB` 启用。工具契约与既有 JSON 数据卷保持兼容。
+3.1 默认仍使用 JSON 后端，同时新增了通过 `PRTS_DATA_BACKEND=sqlite` 或 `PRTS_DATA_DB` 启用的可选 SQLite 后端，并完整保持工具契约与既有 JSON 数据卷兼容。
 
 ## 3.0 迁移阶段进展
 

@@ -16,10 +16,16 @@
 - **文档同改原则**：当改动影响工具行为、配置项、协议、部署契约或用户可见说明时，必须在同一 PR 中同步更新拥有该事实的文档。
 - **存疑向上分级**：难以判断某次变更属于哪一等级时，一律**向上分级**。
 - **如实披露验证边界**：因环境或条件限制未能执行的验证项，必须在 PR 描述或交接记录中明确标注为“未验证”，严禁当作已通过。
-- **CI 触发与成本控制**：PR 仅在目标分支为 `main` 或带有 `ci:full` 标签时运行全量五平台矩阵，其余 PR 运行普通 Linux CI。添加或移除标签、修改合并目标及更新 PR HEAD 时均重新判断，并自动取消同一 PR 的在途旧运行。短分支日常 push 不单独运行 CI；`main` / `develop` 的 push 运行普通 CI。原生矩阵保留手动运行入口，`v3.*` tag 的发布工作流继续构建和验证完整候选产物。
-- **普通 CI 验证范围**：涵盖 `cargo fmt`、`cargo clippy`、全量 Rust 单元与集成测试、JSON/SQLite 双后端的 384 项冻结差分、进程生命周期、扩展正则、Shell 补全探针、源码包安装、对照实验工具单测（`tools/experiments/tests`）、PyPI 打包脚本在 Python `3.11`–`3.15` 下的兼容测试（`pypi-python`）以及发布策略校验。同时普通 CI 会运行 `package_data` 辅助程序测试，并并行执行 Rust `1.89.0`（MSRV）的 `--bins --example package_data` 编译检查。热缓存耗时以约 5 分钟为目标；完整数据打包、五平台原生构建、跨平台 npm/PyPI 安装探测、Docker 构建与候选聚合由全量 CI 执行。
-- **CI 合并门禁**：`CI gate` 从运行开始即等待验证结果。`CI result` 要求选中的全部检查成功，失败、取消或意外跳过均不能通过。选择与最终门禁均核对 PR 当前 HEAD、目标分支和验证级别，过期运行须改用最新 PR 运行。标题、描述及无关标签的编辑复用最近一次匹配的验证结果并刷新门禁，不重跑昂贵验证，也不取消有效运行。重跑失败任务时须覆盖 `CI result`，不确定时选择 `Re-run all jobs`。
-- **分支保护部署**：`develop` 须要求 `CI gate`，`main` 还须要求 `Full CI gate`；普通 CI 不生成全量检查名。启用相应分支保护前，须先将新工作流部署到该目标分支；手动运行的检查不替代 PR 事件产生的合并门禁。当前以 GitHub Rulesets 落地（`main-protect` / `develop-protect`），配置快照导出在 [tools/ci/rulesets/](../../tools/ci/rulesets/)；仓库迁移或规则丢失时在仓库 Rules 设置页导入对应 JSON 即可恢复。
+### CI 分级触发与合并门禁
+
+| CI 级别 | 触发条件 | 验证范围 |
+| --- | --- | --- |
+| **文档快路径（`docs`）** | 仅改动根目录 `*.md`、`docs/*.{md,png,svg,jpg,jpeg,webp}` 或 `.agents/**/*.md`（且文件数 `< 300`）的 PR | 仅运行 `workflow-lint`（含 `versions.json` 校验与工作流策略检查），跳过编译与测试。 |
+| **普通 CI（`ordinary`）** | 其余面向非 `main` 分支的常规 PR，以及 `main` / `develop` 的 push | `cargo fmt`、`cargo clippy`、全量 Rust 单元与集成测试（含 `package_data`）、JSON/SQLite 双后端 384 项冻结差分、进程生命周期、扩展正则、Shell 补全探针、Linux 源码包安装、`tools/experiments/tests`、PyPI 打包脚本在 Python `3.11`–`3.15` 下的测试、发布策略校验，以及并行执行的 Rust `1.89.0`（MSRV）编译检查（热缓存目标约 5 分钟）。 |
+| **全量 CI（`full`）** | 目标分支为 `main` 或带有 `ci:full` 标签的 PR（原生矩阵另保留手动触发入口；`v3.*` tag 始终由发布流水线构建并校验完整候选） | 在普通 CI 基础上，增加完整备用数据打包、五平台原生构建、跨平台 npm/PyPI 安装探测、Docker 构建与候选聚合。 |
+
+- **触发刷新与复用**：短分支日常 push 不单独运行 CI；调整 PR 标签、修改合并目标或更新 PR HEAD 时会重新判定级别并取消同 PR 的旧在途运行。仅修改标题、描述或无关标签时会复用最近一次匹配的验证结果并刷新门禁，不重复触发昂贵任务。
+- **合并门禁与分支保护**：`CI gate` 与 `CI result` 核对当前 HEAD、目标分支与验证级别，要求所选检查全部成功（失败、取消或意外跳过均不通过；重跑失败任务时须同时覆盖 `CI result`）。GitHub Rulesets（快照导出在 [tools/ci/rulesets/](../../tools/ci/rulesets/)）要求 `develop` 通过 `CI gate`、`main` 额外通过 `Full CI gate`。
 
 ---
 
@@ -124,8 +130,8 @@ gh pr view "$pr" --json reviews --jq '[.reviews[] | select(.author.login | start
 
 ### 依赖安全更新
 
-- **仅自动提出漏洞修复 PR**：Cargo、GitHub Actions 和 Docker 的普通版本更新均设 `open-pull-requests-limit: 0`；漏洞告警与安全更新 PR 在仓库设置中单独开启，不启用自动合并。该配置需进入默认分支 `main` 才生效；普通更新限额不限制安全更新 PR。新版本本身不构成升级理由，必要的非安全更新由维护者单独安排。
-- **按修复紧迫程度分流**：Dependabot 安全更新自动面向默认分支。普通安全修复由维护者把 PR 的 base 改为 `develop`，重新核对差异、冲突及锁文件并跑该目标分支要求的 CI，随补丁发布；需立即发布的修复保留 `main`，走 Hot-Fix 并回灌 `develop`。改 base 不改变后续安全 PR 的自动创建目标，也不保证 Bot 会按新目标继续维护；出现重建或冲突时由维护者接管。
-- **报告与验收边界**：只合入 `develop` 不代表默认分支的漏洞已解决，须在修复进入 `main` 后核对告警。安全 PR 同样须核对 MSRV、API、许可证和平台兼容性；漏洞告警不替代镜像操作系统漏洞与 EOL 检查。
+- **配置范围**：Cargo、GitHub Actions 与 Docker 的常规版本更新均设 `open-pull-requests-limit: 0`，仅在仓库设置中开启 Dependabot 漏洞告警与安全更新 PR（需配置进入默认分支 `main` 后生效，始终由人工审阅合并）。非安全依赖升级由维护者按需单独安排。
+- **按紧迫度分流**：Dependabot 安全更新 PR 默认指向 `main`。常规漏洞修复由维护者将 PR 目标分支改为 `develop`，核对锁文件与差异并跑通对应 CI 后随补丁发布；需要立即发布的紧急修复保留 `main` 走 Hot-Fix 流程，随后回灌 `develop`。若修改目标分支后出现重建或冲突，由维护者直接接管。
+- **合并前核查**：安全更新 PR 同样须检查 MSRV、API 变更、许可证清单与平台兼容性，并待修复进入 `main` 后再核对安全告警关闭状态（容器基础镜像 OS 漏洞与 EOL 另行定期检查）。
 
 GitHub 的[安全更新配置说明](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/secure-your-dependencies/configure-security-updates)与[目标分支规则](https://docs.github.com/en/code-security/tutorials/secure-your-dependencies/customizing-dependabot-prs)说明了普通更新限额和安全更新的区别；手动修改目标分支使用 [PR base 修改功能](https://docs.github.com/en/pull-requests/how-tos/create-pull-requests/changing-the-base-branch-of-a-pull-request)。

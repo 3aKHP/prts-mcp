@@ -5,7 +5,7 @@
 - 分支管理、PR 分级与发布操作流程见 [`WORKFLOW.md`](WORKFLOW.md) 与 [`CLAUDE.md`](../../CLAUDE.md)
 - `lts/1.7` 与 `lts/2.8` 两条长期支持线的专门规则见 [`LTS.md`](LTS.md)
 
-> **Core promise (EN):** PRTS-MCP follows SemVer-shaped versioning with a closed, enumerated set of deviations declared in this document — not open-ended maintainer discretion. For every Patch and Minor release within a Major line, the default goal is a zero-config upgrade (`npm install -g`, native archive replacement, or Docker image update; plus `pip install -U` on legacy lines) without breaking existing configurations or client workflows.
+> **Core promise (EN):** PRTS-MCP follows SemVer-shaped versioning with a closed, enumerated set of deviations declared in this document — not open-ended maintainer discretion. For every Patch and Minor release within a Major line, the default goal is a zero-config upgrade (`npm install -g`, `pip install -U`, `cargo install`, native archive replacement, or Docker image update) without breaking existing configurations or client workflows.
 
 ---
 
@@ -18,7 +18,7 @@
 
 **纯增量变更均视为兼容**：包括新增工具、为既有工具新增带默认值的可选参数、新增输出内容类型（如 2.5.0 新增立绘输出）、新增带安全默认值的环境变量，以及新增可选协议路径或端点。
 
-**兼容承诺的边界**：承诺覆盖下表列出的工具、环境变量、部署与数据读取契约，内部 Rust 模块 API 不属于向后兼容承诺范围。`contracts/baseline.json` 中的 `D-001`–`D-007` 是 TS/v2.8.1 → Rust 3.0 迁移时已批准的实现差异；3.x 后续变更仍须遵循本文件的兼容性承诺与例外规则。
+**兼容承诺的边界**：承诺覆盖下表列出的工具、环境变量、部署与数据读取契约，内部 Rust 模块 API 不属于向后兼容承诺范围。`contracts/baseline.json` 中的 `D-001`–`D-008` 是 TS/v2.8.1 → Rust 3.x 已批准的实现差异；3.x 后续变更仍须遵循本文件的兼容性承诺与例外规则。
 
 ---
 
@@ -67,7 +67,7 @@
   - *注：在 `lts/1.7` 与 `lts/2.8` 旧线中，`python/pyproject.toml` 遵循 PEP 440 格式（如 `2.6.0a1`），旧线 CD 会自动将 tag 中的 `-alpha.` 归一化为 `a` 后比对。*
 - **3.x 单一版本源**：在 3.x Rust 工程中，`Cargo.toml` 是唯一版本源，`Cargo.lock`、Cargo `.crate` 源码包、9 个 npm 包、5 个 PyPI 原生 Wheel（按 PEP 440 映射）、Docker 镜像与 MCP `serverInfo.version` 必须严格一致。3.x 发布使用裸版本 tag（`v3.x.y` 或 `v3.x.y-alpha.N`）；旧线继续使用成对前缀 tag（`python/v2.8.x` + `ts/v2.8.x`）。
 - **PyPI 版本表示**：原生 Wheel 从同一 Cargo 产品版本生成 PEP 440 元数据（例如 `3.2.2-rc.1` → `3.2.2rc1`，本地开发包 `3.2.2-dev.0` → `3.2.2.dev0`），而 MCP `serverInfo.version` 与 `BUILD.json` 仍保留原始产品版本字符串；发布校验按该映射关系核对，不另建独立的渠道版本号，开发包不公开发布。
-- **开发分支版本后缀**：`develop` 分支上的版本号始终设为**下一计划发布的目标版本 + `-dev.0`**（当前为 `3.2.5-dev.0`；旧线 Python 对应 `.dev0`）。
+- **开发分支版本后缀**：`develop` 分支上的版本号始终设为**下一计划发布的目标版本 + `-dev.0`**（当前为 `3.3.0-dev.0`；旧线 Python 对应 `.dev0`）。
 - **Patch 是日常累积更新的常规载体**：非紧急的缺陷修复、性能优化和小型兼容增补一律合入 `develop` 累积，随常规 Patch 版本发布；只有命中 [`WORKFLOW.md`](WORKFLOW.md) Hot-Fix 紧急修复标准的变更才走直通 `main` 的 Hot-Fix 流程。
 
 ### 发布回灌后的 `develop` 版本号推进规则
@@ -86,7 +86,8 @@
 
 上文“3.x 单一版本源”约束的是发布产物口径；文档与协作指令中的版本号副本由仓库根的 [`versions.json`](../../versions.json) 统一声明，覆盖 `Cargo.toml` 无法覆盖的线：`stable`（`main` 公开稳定版）、`develop`（开发线当前版本）、`lts`（两条旧线的最新补丁）、`ltsEol`（旧线 EOL 日期）。
 
-- `occurrences` 以锚定正则登记每一处必须同步的文档位置。`node tools/ci/versions.mjs` 校验所有登记处与声明一致（锚点失配或数值不符均失败，逐处报出文件与行号），并交叉校验 `Cargo.toml` 与目标分支（`main` → `stable`、`develop` → `develop`，其余分支跳过）。该检查在普通 CI 与 `scripts/check-runtime.sh` 快速段中运行；`--list` 按版本线打印登记文件，即发版时的改动清单。
+- `occurrences` 以锚定正则登记每一处必须同步的文档位置。`node tools/ci/versions.mjs` 会在普通 CI 与 `scripts/check-runtime.sh` 快速段中逐处校验文档数值与声明一致（锚点失配或数值不符时报告具体文件与行号），并交叉核对 `Cargo.toml` 与目标分支（`main` → `stable`、`develop` → `develop`，其余分支跳过）。
+- 运行 `node tools/ci/versions.mjs --list` 可按版本线打印全部登记文件，作为发版时的改动清单。
 - 发版或推进版本线时，在同一 PR 中更新：`Cargo.toml`（如涉及）、`versions.json` 声明值、`occurrences` 登记的所有文档。登记点的周边措辞改动导致锚点失配时，同步更新对应正则。
 - 历史记录（`CHANGELOG*`、`docs/archive/`、`docs/dev/adr/`）合法引用旧版本号，不属于登记范围。
 

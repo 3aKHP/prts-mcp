@@ -12,7 +12,6 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use super::activation::safe_extract_zip;
 use super::discovery::{asset_url, list_releases, list_releases_paginated};
@@ -101,43 +100,40 @@ fn shard_variant_names(shard_keys: &[String]) -> BTreeSet<String> {
 
 /// Verify each synced variant PNG matches its index sha256 (#100); a wanted
 /// variant file that is absent counts as a mismatch (incomplete shard).
+/// Runs off the async worker pool using the bounded streaming `ring` hasher.
 async fn verify_variant_hashes(
     staging: &Path,
     index: &ImagesIndex,
     shard_keys: &[String],
 ) -> Result<(), String> {
     let wanted = shard_variant_names(shard_keys);
-    let mut checked = 0usize;
-    let mut mismatches = 0usize;
+    let mut targets: Vec<(PathBuf, String)> = Vec::new();
     for entry in index.artworks.values() {
         for (vname, variant) in &entry.variants {
-            if !wanted.contains(vname) {
-                continue;
-            }
-            let png_path = staging.join(&variant.file);
-            let actual = match tokio::fs::read(&png_path).await {
-                Ok(bytes) => {
-                    let digest = format!("{:x}", Sha256::digest(&bytes));
-                    checked += 1;
-                    digest
-                }
-                Err(_) => {
-                    mismatches += 1;
-                    checked += 1;
-                    continue;
-                }
-            };
-            if actual != variant.sha256 {
-                mismatches += 1;
+            if wanted.contains(vname) {
+                targets.push((staging.join(&variant.file), variant.sha256.clone()));
             }
         }
     }
-    if mismatches > 0 {
-        return Err(format!(
-            "images sha256 verification failed: {mismatches} of {checked} variants mismatch"
-        ));
-    }
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let mut checked = 0usize;
+        let mut mismatches = 0usize;
+        for (png_path, expected) in targets {
+            checked += 1;
+            match crate::storage::digest::hash_file(&png_path) {
+                Ok(actual) if actual == expected => {}
+                _ => mismatches += 1,
+            }
+        }
+        if mismatches > 0 {
+            return Err(format!(
+                "images sha256 verification failed: {mismatches} of {checked} variants mismatch"
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("images sha256 verification task failed: {e}"))?
 }
 
 fn offline_or_no_data(image_dir: &Path, error: &str) -> SyncResult {

@@ -61,13 +61,11 @@ PRTS-MCP 运行依赖两类外部数据源：
 
 ### 自定义 GitHub 数据源
 
-设置 `PRTS_DATA_SOURCE_REPO=owner/repo` 可让游戏表、关卡、剧情、SQLite 和本地图片同步使用指定仓库。源仓库须提供相应的兼容 Release、manifest 与图片 index；所选后端及各数据集的同步开关继续生效。变量未设置、为空或显式填写默认仓库时，目录和同步行为保持原样。
+通过 `PRTS_DATA_SOURCE_REPO=owner/repo` 可以将游戏表、关卡、剧情、SQLite 与本地立绘的自动同步切换至兼容的第三方或自建 GitHub 仓库（须提供兼容的 Release、manifest 与立绘 index）。变量未设置、为空或填写默认仓库时，目录和同步行为与默认配置完全一致。
 
-自定义源的默认目录为原数据根下的 `sources/<owner>/<repo>/`，仓库名转为小写。例如 Linux 的 `team/assets` 源位于 `$XDG_DATA_HOME/prts-mcp/sources/team/assets/`，Docker 中位于 `/data/sources/team/assets/`。该目录内仍使用 `gamedata/`、`gamedata-levels/`、`storyjson/`、`database/` 和 `images/` 布局。切回默认源会重新使用原数据目录，不删除自定义源的缓存。为保证跨平台目录身份一致，Windows 设备名（如 `con`、`com1.zip`）及以点结尾的组件，在所有平台均编码为 `~` 加小写 ASCII 十六进制。
-
-显式路径变量仍优先于默认路径。参与自动同步的自定义源目录首次使用必须为空；程序会写入来源标记，后续启动只允许同一源使用。目录内已有未标记数据、来源不匹配或标记损坏时，启动失败并提示另选目录，不自动迁移或覆盖旧数据。若空目录在进程启动后被另一个源绑定，原进程会拒绝后续同步和数据读取。不要通过删除来源标记复用旧卷。`GAMEDATA_PATH`、非空 `STORYJSON_PATH` 和 `PRTS_DATA_DB` 所指定的本地只读输入仍按原规则关闭相应同步，不要求绑定来源。
-
-自定义源是部署者显式选择的信任来源。当前校验仍使用 TLS 和产物 SHA-256，来源标记只防止本地缓存混用，不认证发布者。`GITHUB_TOKEN` 与 `GITHUB_MIRRORS` 保持原有语义，镜像仍只在直连失败后尝试。网络失败时沿用该源目录内的缓存；内置备用数据机制仍有效，首次同步前可能读取发行包内置的默认源 JSON 快照，不会自动读取另一个源目录的缓存。
+- **独立目录布局**：自定义源默认存放在数据根目录下的 `sources/<owner>/<repo>/`（仓库名统一转为小写，如 Linux 下的 `$XDG_DATA_HOME/prts-mcp/sources/team/assets/` 或 Docker 中的 `/data/sources/team/assets/`），内部沿用 `gamedata/`、`gamedata-levels/`、`storyjson/`、`database/` 与 `images/` 结构。切回默认源后会重新使用原默认目录，不会删除自定义源缓存。为保证跨平台路径一致，Windows 保留设备名（如 `con`、`com1.zip`）以及以点结尾的路径段会在所有平台上编码为 `~` 加小写十六进制。
+- **来源绑定与显式路径**：显式路径变量优先于默认路径。参与自动同步的自定义源目录首次使用时必须为空，服务端会写入来源标记文件，后续仅允许同一源使用；若目录中已有未标记数据、属于不同源或标记损坏，服务会直接拒绝启动并提示另选目录（不会自动迁移或覆盖旧数据，请勿手动删除标记文件复用旧卷）。`GAMEDATA_PATH`、非空 `STORYJSON_PATH` 与 `PRTS_DATA_DB` 等只读本地路径按原规则关闭对应同步，不需要绑定来源。
+- **校验与网络回退**：传输校验依赖 TLS 与产物 SHA-256（来源标记仅用于防止本地缓存混用，不代表发布者身份认证）。`GITHUB_TOKEN` 与 `GITHUB_MIRRORS` 的语义与默认源相同，镜像仅在直连失败后尝试；网络不可用时继续读取当前源目录内的已有缓存，首次同步前可回退至发行包内置的默认源 JSON 备用快照，但不会跨源读取其他自定义源的缓存。
 
 ---
 
@@ -79,7 +77,7 @@ PRTS-MCP 运行依赖两类外部数据源：
 1. **用户数据优先**：只要可写数据根目录（如 `/data`）中存在完整且校验通过的用户数据，服务端始终优先读取用户数据。
 2. **无缝离线兜底**：当首次启动尚未完成后台同步，或处于完全无外网的离线环境且用户数据目录为空时，服务端自动回退读取安装包内置的备用数据，确保 26 个工具中的本地数据工具立即可用。
 3. **只读隔离**：后台自动同步始终只写入可写的用户数据目录，绝不会修改安装目录或容器镜像内的 `/app/data`。
-4. **源码编译例外**：直接通过 `cargo build` 或 `cargo package` 构建的二进制不包含内置备用数据，首次启动需完成自动同步或显式挂载本地数据目录后方可查询。
+4. **源码编译、`crates.io` 与 PyPI 例外**：通过 `cargo build`、`cargo install`（`crates.io`）或 `3.2.2+` PyPI Wheel 安装的版本不包含内置备用数据，首次启动需完成自动同步或显式提供本地数据路径后方可查询。
 
 ---
 
@@ -115,11 +113,11 @@ PRTS-MCP 运行依赖两类外部数据源：
 如果你在宿主机上自己维护了 `ArknightsGameData` 仓库克隆或离线 `zh_CN.zip` 剧情包，可通过 `GAMEDATA_PATH` 与 `STORYJSON_PATH` 指向本地路径：
 
 ```bash
-docker run -d --name prts-mcp -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v /srv/ArknightsGameData:/data/custom:ro -e GAMEDATA_PATH=/data/custom -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.4
+docker run -d --name prts-mcp -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v /srv/ArknightsGameData:/data/custom:ro -e GAMEDATA_PATH=/data/custom -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.5
 ```
 
 **管理员必须注意的三条路径规则**：
-1. **`GAMEDATA_PATH` 存在即停用同步**：在 JSON 后端下，只要进程环境变量中定义了 `GAMEDATA_PATH`（**哪怕赋值为空字符串 `GAMEDATA_PATH=`**），游戏表与关卡战斗数据的后台自动同步就会立即关闭（且未显式设置 `PRTS_DATA_BACKEND` 时，非空 `GAMEDATA_PATH` 会自动选择 JSON 后端）。若使用默认自动同步，请保持该变量**未设置（unset）**。
+1. **`GAMEDATA_PATH` 存在即停用同步**：只要进程环境变量中定义了 `GAMEDATA_PATH`（**哪怕赋值为空字符串 `GAMEDATA_PATH=`**），未显式设置 `PRTS_DATA_BACKEND` 时就会自动选择 JSON 后端，且游戏表与关卡战斗数据的后台自动同步会立即关闭。若使用默认自动同步，请保持该变量**未设置（unset）**。
 2. **`STORYJSON_PATH` 非空停用剧情同步**：当 `STORYJSON_PATH` 设为非空路径（指向本地 `zh_CN.zip`）时，剧情后台自动同步关闭；SQLite 后端下则可通过 `PRTS_DATA_DB` 指定只读预编译 `.sqlite` 文件并关闭游戏数据自动同步。
 3. **相邻路径推导陷阱**：如果只设置了 `GAMEDATA_PATH`，而未显式设置 `STORYJSON_PATH`、`PRTS_IMAGE_DIR` 或 `PRTS_DATA_DIR`，服务端会默认从 `GAMEDATA_PATH` 的**父目录**推导相邻的 `storyjson/zh_CN.zip` 与 `images/` 路径，并将 `PRTS_DATA_DIR` 推导为 `GAMEDATA_PATH/database`。因此，使用自定义 `GAMEDATA_PATH` 时，强烈建议把所需的其他路径变量也显式配齐。
 

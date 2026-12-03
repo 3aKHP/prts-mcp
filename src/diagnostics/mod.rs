@@ -294,6 +294,7 @@ pub fn cache_snapshot() -> Value {
 // ---------------------------------------------------------------------------
 
 mod process;
+pub(crate) use process::available_disk_bytes;
 
 /// Current RSS in bytes (`/proc/self/statm` resident pages).
 pub fn rss_bytes() -> u64 {

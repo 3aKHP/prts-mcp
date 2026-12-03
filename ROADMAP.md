@@ -2,31 +2,36 @@
 
 [简体中文](ROADMAP.zh-CN.md)
 
-The current public stable release is `3.2.4`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.2.5-dev.0`), while the `3.3.0` Minor theme is being integrated on `next/3.3`.
+The current public stable release is `3.2.5`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.0-dev.0`).
 
-## 3.3 — Gamemode VFS Architecture (In Progress on `next/3.3`)
+## 3.3 — Gamemode VFS Architecture (In Progress on `develop`)
 
 Introduces a Linux VFS-style mount tree (`ModeProvider` plugin layer) and two general-purpose tools (`list_modes`, `get_mode_entry`) alongside `search(scope="modes", path_prefix=...)`, bringing the tool surface to **26 tools** (`25` when `IMAGES_ENABLED=false`) without per-mode tool proliferation. Phase 1 ships full coverage for **Integrated Strategies** (`rogue_1`–`rogue_6` shared categories + theme-specific modules gated by `moduleTypes`) and **Stronghold Protocol** (`AUTOCHESS_SEASON` formal seasons `act1autochess` / `act2autochess`) with zero SQLite schema changes (`user_version=1`) and verified cross-tool links to `read_story`, `get_operator_basic_info`, and `get_stage_info`. See [ADR-0024](docs/dev/adr/ADR-0024-gamemode-vfs-architecture.md).
 
+## 3.2.5 — Stabilization, Five-Channel Verification & Milestone Release
+
+Closed out the `3.2.x` line across all five native distribution channels (`Blade Signifier`), adding `prtsctl doctor` disk-space diagnostics, `spawn_blocking` + `ring` v1 artwork verification, five-channel release notes, layered npm publication verification, and a full-repository public documentation audit.
+
 ## 3.2.4 — Artwork Fix and Dependency Maintenance
 
-Wiki artwork downloads now default to an 8 MiB limit, configurable through `PRTS_MAX_IMAGE_BYTES` in the environment or TOML, while preserving original image bytes. ZIP is upgraded to 9.0.5, and the dependency license inventory is generated and checked in CI.
+Wiki artwork downloads default to an 8 MiB limit (configurable via `PRTS_MAX_IMAGE_BYTES` in the environment or TOML) while preserving original image bytes. The `zip` crate was upgraded to `9.0.5`, and locked dependency license inventory generation and CI verification were added.
 
 ## 3.2.3 — Unified Application Configuration
 
-Delivered TOML configuration for proxies, Wiki CA certificates and local management settings, shared across server and CLI entry points. Existing environment deployments remain compatible.
+Unified TOML configuration covers network proxies, extra Wiki CA certificates, and local management settings across both server and `prtsctl` entry points, while remaining compatible with existing environment-variable deployments.
 
 ## 3.2 — SQLite Default and v2 Artwork
 
-Delivered SQLite as the default backend. JSON fallback is used automatically until a DB is ready, then requests switch over. Artwork synchronization supports v1 and v2 multipart releases, incremental updates and verified reuse across baselines. AKDP production remains v1; the planned 2027 Spring Festival cutover is conditional on signing, supported-client releases and activation acceptance. LTS/2.8 compatibility is prepared independently.
+- **SQLite default**: Game data uses SQLite by default, serving from JSON fallback until a validated database is ready and switching new requests automatically.
+- **v2 artwork**: Local artwork sync supports both v1 and v2 multipart releases with incremental updates and verified cross-baseline reuse. AKDP production currently stays on v1; the planned 2027 Spring Festival cutover depends on publication signing and supported client readiness.
 
 ## 3.1.3 — Custom GitHub Data Source
 
-Delivered `PRTS_DATA_SOURCE_REPO` with per-source directories for compatible GitHub data and image releases. Object-storage sources and publication signatures remain separate work; see [ADR-0017](docs/dev/adr/ADR-0017-custom-github-data-source.md).
+Added `PRTS_DATA_SOURCE_REPO` to synchronize game data and local artwork from a compatible GitHub repository in isolated per-source directories. Object-storage sources and publication signing remain independent tracks; see [ADR-0017](docs/dev/adr/ADR-0017-custom-github-data-source.md).
 
 ## 3.1 — Optional SQLite Data Backend
 
-JSON/ZIP remains the default, preserving existing paths, volumes and sync switches. Version 3.1 provides opt-in SQLite with complete source retention, bounded story scans and independent atomic sync. SQLite is the ordinary default from 3.2; JSON remains supported throughout 3.x.
+Introduced an opt-in SQLite backend with full source retention, bounded story scans, and independent atomic sync while keeping JSON/ZIP as the 3.1 default. SQLite became the default in 3.2, with JSON supported throughout 3.x.
 
 ## 3.0 Rust Migration
 
@@ -44,13 +49,13 @@ JSON/ZIP remains the default, preserving existing paths, volumes and sync switch
 
 ## Post-3.0 Backlog
 
-Version 3.0 focuses strictly on the Rust runtime migration and distribution parity. New features and architectural additions are deferred until after 3.0.0 stable and will be prioritized one theme at a time:
+After completing the 3.0 Rust runtime migration, post-3.0 themes have been prioritized and shipped one at a time:
 
-- **Native PyPI distribution**: Version 3.2.2 adds five-platform native wheels and OIDC publication alongside the management CLI. Wheels require Python >=3.11 and exclude fallback game data.
-- **crates.io publication (3.2.1)**: Source installation and guarded publication are implemented. First registration used a maintainer token; 3.2.2 uses the configured OIDC Trusted Publisher. See [release candidates](docs/dev/RELEASE-CANDIDATES.md#5-cargo-源码发行).
-- **Management CLI (3.2.2)**: `prtsctl` covers configuration, diagnostics and one-shot data operations with text/JSON output. Existing server entries remain compatible. See the [CLI guide](docs/admin/cli.md). The same iteration adds systemd lifecycle control, local runtime queries, sync jobs and allowlisted configuration reload; a separate daemon remains deferred.
-- **New tools and data domains**: Recruitment tag reverse-lookup, operator module (模组) data, skill upgrade material costs, and attack-range visualizations.
-- **Data resilience & AKDP integration**: Backup object-storage mirrors and further pipeline/image optimizations.
+- **Shipped — Cargo (`crates.io`) distribution (3.2.1)**: Source installation and guarded OIDC publication are live; see [release candidates](docs/dev/RELEASE-CANDIDATES.md#5-cargo-源码发行).
+- **Shipped — Native PyPI distribution (3.2.2)**: Five-platform native Rust wheels (`Python >= 3.11`, without bundled fallback data) are published via OIDC.
+- **Shipped — Management CLI (3.2.2)**: `prtsctl` covers configuration, diagnostics, one-shot data operations, `systemd` lifecycle control, local runtime queries, online sync jobs, and allowlisted configuration reload; see the [CLI guide](docs/admin/cli.md). A separate daemon remains deferred.
+- **Backlog — New tools and data domains**: Recruitment tag reverse-lookup, operator module (模组) data, skill upgrade material costs, and attack-range visualizations.
+- **Backlog — Data resilience & AKDP integration**: Publication signing, backup object-storage mirrors, and further pipeline/image optimizations.
 
 ## Maintenance Policy
 
