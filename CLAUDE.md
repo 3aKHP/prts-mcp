@@ -123,7 +123,7 @@ Standard PR 及以上级别的改动采用**“远端 KHPilot Bot + 本地独立
 
 ### 路径 D：正式版发布（`release/vX.Y.Z` → `main` + 回灌 `develop`）
 1. 从 `develop` 创建 `release/vX.Y.Z` 分支，将 `Cargo.toml` 与 `Cargo.lock` 去掉 `-dev.0` 设为正式版本号，同步更新 `versions.json` 及登记的锚点文档（`README.md`、`STATUS.*`、`ROADMAP.*` 等），并将中英文 `CHANGELOG` 的 `Unreleased` 改为带日期的正式版本段。
-2. 打开 Release PR 至 `main`，完成全量验证、双轨 CR 与候选产物核对。
+2. 打开 Release PR 至 `main`（使用 `gh pr create --base main --template release.md` 或本地 `--body-file .github/PULL_REQUEST_TEMPLATE/release.md`），完成全量验证、双轨 CR 与候选产物核对。
 3. 维护者合并至 `main` 后，在合并提交上打 `vX.Y.Z` tag 触发正式发布，核验各公开渠道与 `latest` 标签就位。
 4. 在同一 `release/vX.Y.Z` 分支上追加一个 Reopen 提交（将 `Cargo.toml`、`Cargo.lock` 与 `versions.json` 推进至下一目标 `-dev.0`，同步对应锚点文档，并在中英文 `CHANGELOG` 顶部重开空的 `Unreleased` 段落），打开 PR 回灌至 `develop`（不 squash）。
 

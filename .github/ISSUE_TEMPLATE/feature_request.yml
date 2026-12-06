@@ -1,0 +1,37 @@
+name: 功能提案 / Feature or enhancement
+description: 提出新能力、工具改进或工程建议 / Propose a capability or improvement
+title: "[Enhancement] "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先搜索既有 Issue；已有同类提案点 👍 即可，不必重复开单。
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 动机与使用场景 / Motivation & use case
+      description: 这项改进解决什么实际问题？面向哪类使用者（同人创作者、客户端集成者或服务端管理员）？
+    validations:
+      required: true
+  - type: textarea
+    id: design_space
+    attributes:
+      label: 方案空间与建议设计 / Design space & proposal
+      description: 期望的接口、行为或备选方向与取舍（选填）。
+  - type: textarea
+    id: schema_parity
+    attributes:
+      label: 契约与兼容性影响 / Schema & parity impact
+      description: 是否涉及公共 MCP 工具 Schema 变更、配置项变更，或与 TS/v2.8.1 基线（`contracts/baseline.json`）产生新差异？
+  - type: textarea
+    id: constraints
+    attributes:
+      label: 约束与取舍 / Constraints & trade-offs
+      description: 影响方案选择的边界条件、目标范围与需要保留的既有行为。
+  - type: textarea
+    id: related
+    attributes:
+      label: 关联 / Related
+      description: 相关 Issue（#N）、ADR、文档或代码路径。

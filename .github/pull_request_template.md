@@ -1,0 +1,35 @@
+<!--
+  每个 PR 只承载一个主要意图（docs/dev/WORKFLOW.md「核心硬规则」）。
+
+  分级——保留适用的一项（docs/dev/WORKFLOW.md「变更分级与高风险域」）：
+    Quick PR        小/中型低风险改动，未触及高风险域
+    Standard PR     中型改动或触及高风险域；双轨 CR（先开 PR 触发 KHPilot，并行本地独立 CR）
+    Huge PR         跨模块大型改动；事前专题计划 + 拆分多个 Standard PR + 多透镜审查
+    Hot-Fix         main 稳定版阻断回归或紧急安全修复（目标 main，合并后回灌 develop）
+    Release         正式发布（目标 main；请显式选用 .github/PULL_REQUEST_TEMPLATE/release.md）
+
+  Issue 关联：完整解决时单独成行写 `Closes #<issue>`；部分关联或铺垫写 `Refs #<issue>`；无关联时删除。
+  文档同改：用户可见变更须同步更新权威文档与中英文 CHANGELOG 的 Unreleased 段落。
+-->
+
+Grade: Quick PR
+
+Closes #<issue>
+
+## Summary
+
+- ...
+
+## Test plan
+
+- [ ] `cargo fmt --all -- --check`
+- [ ] `cargo clippy --locked --all-targets -- -D warnings`
+- [ ] `cargo test --locked`
+- [ ] `./scripts/check-runtime.sh`（或触及契约/同步/传输/高风险域时运行 `./scripts/check-runtime.sh --full`）
+- [ ] `node tools/ci/versions.mjs` / `node tools/ci/issue-seal.mjs` / `node --test tools/ci/*.test.mjs`（如适用）
+- [ ] 公开文档技术事实、相对链接与双语同步核对（如适用）
+- 未验证项 / Not verified：无（如有受限未验证项，请在此如实说明）
+
+## Open items
+
+- 无 / None
