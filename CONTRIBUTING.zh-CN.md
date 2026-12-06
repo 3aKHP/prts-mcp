@@ -39,7 +39,7 @@
 
 - 切勿提交个人绝对路径、用户名、Token、私有代理/镜像地址或仅适用于个人终端 shim 的配置。
 - 提交前请执行 `git diff HEAD -- AGENTS.md CLAUDE.md` 检查；仅在有意更新仓库公共协作规则时才提交这两个文件的改动。请勿使用 `git update-index --skip-worktree` 或 `--assume-unchanged` 隐藏本地修改，以免后续拉取时漏掉上游更新。
-- 请勿提交 `.env`、`.mcp.json`、`docker-compose.override.yml`、`dev/` 下的本地工作文件、构建产物、运行日志或下载的游戏数据集。
+- 请勿提交 `CLAUDE.local.md`、`.env`、`.mcp.json`、`docker-compose.override.yml`、`dev/` 下的本地工作文件、构建产物、运行日志或下载的游戏数据集。
 
 ## 4. 提交 Issue
 

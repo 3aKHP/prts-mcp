@@ -9,6 +9,7 @@ build/
 .venv/
 venv/
 /dev/
+/CLAUDE.local.md
 .env
 .claude/*.local.*
 .claude/worktrees/

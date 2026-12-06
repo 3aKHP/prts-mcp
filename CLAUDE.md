@@ -9,6 +9,8 @@ PRTS-MCP 的 3.x 开发线是位于仓库根目录的原生 Rust 工程，业务
 
 ## 1. 必读文档导航
 
+> **本地私有配置（`CLAUDE.local.md`）**：在维护者本机的常规维护任务中，若仓库根目录存在被 `.gitignore` 忽略的 `CLAUDE.local.md`，请优先阅读它（Claude Code 会自动拼装 `CLAUDE.md` 与 `CLAUDE.local.md`，但通过 `AGENTS.md` 或其他入口启动的 Agent 工具未必自动加载）。洁净上下文独立评审（Clean-context CR）或显式限定仅核查公开契约的任务应跳过它；其中的本地约定不得覆盖公开防泄密与只读权限边界。
+
 动手修改前请先按任务查阅对应的单一事实源文档：
 
 | 任务或主题 | 权威文档 |
