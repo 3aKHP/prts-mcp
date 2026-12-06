@@ -74,7 +74,7 @@ sudo journalctl -u prts-mcp -f
 docker run -i --rm -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.5 2>prts-stderr.log
 ```
 
-**公开提交 Issue 前的日志脱敏检查**：虽然服务端自身不会将 `GITHUB_TOKEN` 或 `PRTS_DEBUG_TOKEN` 打印到日志中，但在贴出启动命令、环境变量列表或系统报错前，请务必手动隐去私有 Token、内部代理地址与个人敏感路径。
+**公开提交 Issue 前的日志脱敏检查**：虽然服务端自身不会将 `GITHUB_TOKEN` 或 `PRTS_DEBUG_TOKEN` 打印到日志中，但在贴出启动命令、环境变量列表或系统报错前，请务必手动隐去私有 Token、内部代理地址与个人敏感路径。若确需仅向维护者提供无法完全公开的非凭据诊断片段（例如内部代理/镜像地址或本机路径），可在剔除全部凭据后，按[贡献指南](../../CONTRIBUTING.zh-CN.md#4-提交-issue)中的 `issue-seal` 加密方式生成密文块再附入 Issue。
 
 ---
 

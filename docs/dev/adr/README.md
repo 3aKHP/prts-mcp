@@ -97,3 +97,4 @@
 | [ADR-0022](ADR-0022-local-runtime-management.md) | 本机运行实例管理与 systemd 托管 | Accepted | 2026-11-03 |
 | [ADR-0023](ADR-0023-wiki-image-byte-limit.md) | Wiki 立绘下载大小上限 | Accepted | 2026-11-08 |
 | [ADR-0024](ADR-0024-gamemode-vfs-architecture.md) | 3.3.0 子玩法资料的虚拟文件系统（VFS）挂载树架构 | Accepted | 2026-12-01 |
+| [ADR-0025](ADR-0025-issue-seal-encrypted-diagnostics.md) | 公开 Issue 的后量子加密诊断块机制（`issue-seal`） | Accepted | 2026-12-07 |

@@ -42,6 +42,9 @@ jobs:
       - name: Version consistency with versions.json
         if: steps.policy.outputs.run == 'true'
         run: node tools/ci/versions.mjs
+      - name: Verify issue-seal consistency
+        if: steps.policy.outputs.run == 'true'
+        run: node tools/ci/issue-seal.mjs
       - uses: actions/setup-go@v6
         if: steps.policy.outputs.run == 'true'
         with:
