@@ -8,6 +8,10 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+### Added
+
+- Add post-quantum encrypted diagnostic context support (`issue-seal` / `private-context:v1`) for public GitHub Issues, including the repository key manifest (`.github/issue-seal.json`), canonical `age` public key (`.github/private-context.pub`), offline GitHub Pages encryptor (`.github/pages/seal/`), CI consistency checks, and `ADR-0025`.
+
 ## [3.2.5] - 2026-12-03
 
 **3.2.x Milestone Release (*Blade Signifier*)**: Stabilization and cross-channel verification milestone closing out the `3.2.x` line across all five distribution channels (GitHub native archives, npm, PyPI, crates.io, and GHCR), with a playful nod to the Arknights community's "325 on *Blade Signifier*" tournament meme.

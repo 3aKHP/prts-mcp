@@ -44,6 +44,11 @@ Root `AGENTS.md` and `CLAUDE.md` define shared collaboration workflows for AI ag
 ## 4. Reporting Issues
 
 - **Bugs and feature requests**: open a public GitHub Issue. For bug reports, please include the package/version, entry point (`prts-mcp`, `prts-mcp-ts*`, or Docker), transport mode (`stdio` or Streamable HTTP), reproduction steps, expected vs. actual behavior, and sanitized `stderr` logs. For feature proposals, describe the use case and whether it requires changes to the MCP tool schemas.
+- **Encrypted diagnostic context (`issue-seal`)**: if a regular bug report requires sharing non-credential private text with maintainers (such as internal proxy/mirror URLs, host paths, or client config excerpts), encrypt it locally via one of these public methods (up to 24 KiB plaintext / 48 KiB block):
+  - Web encryptor: [PRTS-MCP encryptor page](https://3akhp.github.io/prts-mcp/seal/) (available once published on `main`, producing a `private-context:v1` Markdown block; serve via a local static HTTP server if opening a local copy offline).
+  - Native `age >= 1.3.0`: `age -a -R .github/private-context.pub` (outputs a bare `age` ciphertext block decrypted offline by maintainers).
+
+  Never include credentials, tokens, high-risk PII, or security vulnerabilities, and never drag screenshots into public GitHub editors. Keep the public issue body clear and sanitized so external contributors without the private key and automated triage can collaborate directly; if the public summary is insufficient, comment on the issue to ask maintainers for a sanitized minimal reproduction or summary. If the web page reports an expired or revoked key, do not encrypt until maintainers publish a replacement key.
 - **Security vulnerabilities**: do **not** open a public issue. Follow the private reporting instructions in [`SECURITY.md`](SECURITY.md#english).
 - **Automated triage**: the repository's KHPilot GitHub App may post initial AI-assisted triage comments on issues. Treat bot comments as informational pointers — final triage, prioritization, and scheduling decisions are made by human maintainers.
 

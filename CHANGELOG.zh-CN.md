@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 为公开 GitHub Issue 新增后量子加密诊断块支持（`issue-seal` / `private-context:v1`），提供仓库公钥清单（`.github/issue-seal.json`）、标准 `age` 公钥（`.github/private-context.pub`）、离线 GitHub Pages 加密页（`.github/pages/seal/`）、CI 一致性校验与 `ADR-0025`。
+
 ## [3.2.5] - 2026-12-03
 
 **3.2.x 收官纪念版（利刃所指）**：本版本为 3.2 系列稳定化收官与跨渠道验收里程碑（版本号致敬明日方舟社区第五届仙术杯「利刃所指 · 325」经典名场面），完整覆盖 GitHub 原生归档、npm、PyPI、crates.io 与 GHCR 五条发行渠道。

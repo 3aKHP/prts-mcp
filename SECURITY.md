@@ -20,7 +20,7 @@ PRTS-MCP provides security fixes for the latest stable release line as well as t
 
 ### Reporting a Vulnerability
 
-**Please do not report security vulnerabilities through public GitHub issues, pull requests, or discussions.**
+**Please do not report security vulnerabilities through public GitHub issues, pull requests, discussions, or the optional encrypted diagnostic context (`issue-seal`) block.** The encrypted diagnostic block is strictly for non-credential private diagnostic text in regular bug reports; never place vulnerabilities, API keys, `GITHUB_TOKEN`, `PRTS_DEBUG_TOKEN`, passwords, or other credentials in it.
 
 Use one of the following private channels instead:
 
@@ -92,7 +92,7 @@ PRTS-MCP 为最新稳定版本线以及 `1.7`、`2.8` 两条 LTS 长期支持线
 
 ### 报告安全漏洞
 
-**请勿通过公开的 GitHub Issue、Pull Request 或 Discussion 披露安全漏洞。**
+**请勿通过公开的 GitHub Issue、Pull Request、Discussion 或 Issue 中的「已加密诊断块（`issue-seal`）」披露安全漏洞。**加密诊断块仅用于普通故障排查中的非凭据隐私文本，切勿放入安全漏洞、API Key、`GITHUB_TOKEN`、`PRTS_DEBUG_TOKEN`、密码或其他凭据。
 
 请通过以下私密渠道之一提交报告：
 
