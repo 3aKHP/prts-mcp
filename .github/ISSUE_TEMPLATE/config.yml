@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全漏洞私密报告 / Report a Security Vulnerability
+    url: https://github.com/3aKHP/prts-mcp/blob/main/SECURITY.md
+    about: 请勿通过公开 Issue 或加密诊断块披露安全漏洞；请查看 SECURITY.md 使用邮件或私密漏洞报告渠道。 / Do not disclose security vulnerabilities in public issues or encrypted diagnostic blocks; follow SECURITY.md.

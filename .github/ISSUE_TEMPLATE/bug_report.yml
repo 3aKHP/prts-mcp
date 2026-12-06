@@ -1,0 +1,82 @@
+name: Bug 报告 / Bug report
+description: 报告可复现的缺陷 / Report a reproducible defect
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先搜索既有 Issue；已有同类问题点 👍 即可，不必重复开单。文字优于截图 / Prefer text over screenshots.
+
+        **公开与安全红线 / Public & Security Notice**：本表单为公开页面，向输入框拖入图片或文件会立即生成公开链接。请勿在此提交安全漏洞（见 [SECURITY.md](https://github.com/3aKHP/prts-mcp/blob/main/SECURITY.md)），也切勿包含 API Key、`GITHUB_TOKEN`、`PRTS_DEBUG_TOKEN`、密码或高风险个人信息。若普通排障确需仅向维护者提供无法公开的非凭据文本片段，请先使用 [PRTS-MCP 加密页](https://3akhp.github.io/prts-mcp/seal/) 或 `age >= 1.3.0`（`age -a -R .github/private-context.pub`）在本地加密，再将密文粘贴至末尾选填字段；截图与大体积日志请走私密渠道。
+  - type: textarea
+    id: phenomenon
+    attributes:
+      label: 现象 / Phenomenon
+      description: 发生了什么？实际结果与预期有何不符？
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤 / Reproduction
+      description: 精确的复现命令、MCP 工具调用参数与脱敏配置片段。
+      placeholder: |
+        1.
+        2.
+    validations:
+      required: true
+  - type: dropdown
+    id: channel
+    attributes:
+      label: 分发渠道 / Distribution channel
+      description: 从哪个渠道安装或运行 PRTS-MCP？
+      options:
+        - 原生预编译归档 / Native prebuilt archive
+        - npm (prts-mcp / prts-mcp-ts*)
+        - PyPI 原生 Wheel / PyPI native wheel (3.2.2+)
+        - crates.io (cargo install prts-mcp)
+        - Docker 镜像 / Docker image (GHCR)
+        - 源码构建 / Source build
+        - 旧版 LTS (2.8.x / 1.7.x Python or TypeScript)
+        - 不适用或未知 / N/A or unknown
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Version
+      description: 受影响的版本号、发行 tag 或 commit SHA（例如 `3.2.5`、`2.8.x`、`git describe --tags`）。
+    validations:
+      required: true
+  - type: input
+    id: entry_transport
+    attributes:
+      label: 运行入口与传输模式 / Entry point & transport
+      description: 如 `prts-mcp`、`prtsctl <subcommand>`（管理命令可无传输模式）、`prts-mcp-ts*` 或 `prts-mcp-ghcr`；`stdio` 或 Streamable HTTP；不适用填 N/A。
+      placeholder: e.g. prts-mcp (Streamable HTTP) / prtsctl doctor (N/A) / prts-mcp-ghcr (stdio)
+  - type: input
+    id: backend_env
+    attributes:
+      label: 数据后端与运行环境 / Data backend & environment
+      description: 后端偏好与实际生效状态（`sqlite` / `json` / 自动回退 / `PRTS_DATA_DB` / 不适用）、OS 与 CPU 架构、MCP 客户端名称及版本。
+      placeholder: e.g. sqlite (effective sqlite), Ubuntu 24.04 x86_64, Claude Desktop
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为 / Expected behavior
+      description: 正确的行为应该是什么？
+  - type: textarea
+    id: notes
+    attributes:
+      label: 脱敏日志与附注 / Sanitized logs & notes
+      description: 相关 `stderr` 日志、`/debug/*` 摘要或配置片段；请先隐去 `GITHUB_TOKEN`、`PRTS_DEBUG_TOKEN`、密码与私有代理凭据。
+  - type: textarea
+    id: encrypted_context
+    attributes:
+      label: 已加密诊断块（选填，只粘贴加密器输出） / Encrypted Context (Optional)
+      description: |
+        - 标准 `private-context:v1` 块：通过 [PRTS-MCP 加密页](https://3akhp.github.io/prts-mcp/seal/) 生成并粘贴折叠密文块（明文上限 24 KiB，密文块上限 48 KiB；若网页提示密钥过期或撤销，请停止加密并等待新公钥）。
+        - 原生 `age` CLI 备选：使用 `age >= 1.3.0` 执行 `age -a -R .github/private-context.pub`（产出裸 `age` 密文，由维护者离线解封）。
+        - 红线提醒：切勿在此粘贴明文、拖入截图，或放入凭据、Token、密码、高风险个人信息与安全漏洞。公开正文仍须保留脱敏复现信息，以便无私钥外部贡献者与 KHPilot 自动分诊协作；维护者可能在受控环境下借助 AI 辅助排查解密后的诊断文本。

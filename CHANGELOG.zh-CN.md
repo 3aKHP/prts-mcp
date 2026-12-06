@@ -11,6 +11,7 @@
 ### 新增
 
 - 为公开 GitHub Issue 新增后量子加密诊断块支持（`issue-seal` / `private-context:v1`），提供仓库公钥清单（`.github/issue-seal.json`）、标准 `age` 公钥（`.github/private-context.pub`）、离线 GitHub Pages 加密页（`.github/pages/seal/`）、CI 一致性校验与 `ADR-0025`。
+- 补齐结构化 GitHub Issue 模板（`.github/ISSUE_TEMPLATE/`，涵盖缺陷报告、功能提案、备忘与安全报告引导）及 Pull Request 模板（`.github/pull_request_template.md` 与 `.github/PULL_REQUEST_TEMPLATE/release.md`）。
 
 ## [3.2.5] - 2026-12-03
 
