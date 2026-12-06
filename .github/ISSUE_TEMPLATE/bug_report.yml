@@ -10,6 +10,8 @@ body:
         提交前请先搜索既有 Issue；已有同类问题点 👍 即可，不必重复开单。文字优于截图 / Prefer text over screenshots.
 
         **公开与安全红线 / Public & Security Notice**：本表单为公开页面，向输入框拖入图片或文件会立即生成公开链接。请勿在此提交安全漏洞（见 [SECURITY.md](https://github.com/3aKHP/prts-mcp/blob/main/SECURITY.md)），也切勿包含 API Key、`GITHUB_TOKEN`、`PRTS_DEBUG_TOKEN`、密码或高风险个人信息。若普通排障确需仅向维护者提供无法公开的非凭据文本片段，请先使用 [PRTS-MCP 加密页](https://3akhp.github.io/prts-mcp/seal/) 或 `age >= 1.3.0`（`age -a -R .github/private-context.pub`）在本地加密，再将密文粘贴至末尾选填字段；截图与大体积日志请走私密渠道。
+
+        This form is public—dragging files or images into any field immediately creates public URLs. Do not report security vulnerabilities here (see [SECURITY.md](https://github.com/3aKHP/prts-mcp/blob/main/SECURITY.md)) and never include credentials, tokens, passwords, or high-risk PII. To share non-credential private diagnostic text with maintainers only, encrypt it locally via the [PRTS-MCP encryptor page](https://3akhp.github.io/prts-mcp/seal/) or `age -a -R .github/private-context.pub` (`age >= 1.3.0`) and paste the ciphertext into the optional field below.
   - type: textarea
     id: phenomenon
     attributes:
@@ -54,8 +56,8 @@ body:
     id: entry_transport
     attributes:
       label: 运行入口与传输模式 / Entry point & transport
-      description: 如 `prts-mcp`、`prtsctl <subcommand>`（管理命令可无传输模式）、`prts-mcp-ts*` 或 `prts-mcp-ghcr`；`stdio` 或 Streamable HTTP；不适用填 N/A。
-      placeholder: e.g. prts-mcp (Streamable HTTP) / prtsctl doctor (N/A) / prts-mcp-ghcr (stdio)
+      description: 如 `prts-mcp`、`python -m prts_mcp.server`（PyPI Wheel 默认 stdio）、`prtsctl <subcommand>`（管理命令可无传输模式）、`prts-mcp-ts*` 或 `prts-mcp-ghcr`；`stdio` 或 Streamable HTTP；不适用填 N/A。
+      placeholder: e.g. prts-mcp (Streamable HTTP) / python -m prts_mcp.server (stdio) / prtsctl doctor (N/A)
   - type: input
     id: backend_env
     attributes:

@@ -36,4 +36,4 @@ labels: []
 
 ## 已加密诊断块（选填） / Encrypted Context
 
-<!-- 仅粘贴 PRTS-MCP 加密页（https://3akhp.github.io/prts-mcp/seal/）生成的 `private-context:v1` 折叠密文块，或原生 `age >= 1.3.0`（`age -a -R .github/private-context.pub`）产出的裸密文；勿包含明文隐私、截图或凭据。不需要时删除本节。 -->
+<!-- 仅粘贴 PRTS-MCP 加密页（https://3akhp.github.io/prts-mcp/seal/）生成的 `private-context:v1` 折叠密文块，或原生 `age >= 1.3.0`（`age -a -R .github/private-context.pub`）产出的裸密文；仅限非凭据私有辅助证据，切勿包含明文隐私、截图、凭据或安全漏洞（安全漏洞请走 SECURITY.md 私密渠道）。不需要时删除本节。 -->

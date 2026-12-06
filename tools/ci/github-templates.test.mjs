@@ -138,7 +138,7 @@ test('default pull request template includes its grade and headings', () => {
 
 test('release pull request template covers selection, CI and back-merge', () => {
   const source = readTemplate('PULL_REQUEST_TEMPLATE/release.md');
-  for (const text of ['--template .github/PULL_REQUEST_TEMPLATE/release.md', 'versions.json', 'CHANGELOG', 'Full CI gate']) {
+  for (const text of ['--template release.md', '?template=release.md', 'versions.json', 'CHANGELOG', 'Full CI gate']) {
     assert.ok(source.includes(text), `release.md must include ${text}`);
   }
   assert.match(source, /^- \[[ x]\] .*\bReopen\b.*(?:回灌至|back-merge to) `develop`/m,
