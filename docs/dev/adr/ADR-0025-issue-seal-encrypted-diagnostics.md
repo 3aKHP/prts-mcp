@@ -19,10 +19,10 @@ PRTS-MCP 的缺陷排查经常需要用户提供无法完全公开的非凭据�
 采纳方案 3，为 `3aKHP/prts-mcp` 引入独立的 `issue-seal` 加密诊断块机制：
 
 1. **公钥信任根与隔离**：为 `3aKHP/prts-mcp`（`repo_id = "1204990174"`）生成独立后量子密钥对（首个 `key_id` 为 `prts-mcp-2026-v1`）。`.github/issue-seal.json` 作为单源清单，`.github/private-context.pub` 为派生公钥文件（兼容原生 `age >= 1.3.0` 执行 `age -a -R .github/private-context.pub`）。密钥支持轮换与零 active 应急撤销。
-2. **零出网静态加密页与最小权限部署**：`.github/pages/seal/` 提供离线可用的静态加密页（强制 CSP `connect-src 'none'`、禁用输入拼写检查、明文 24 KiB / 内层 JSON 32 KiB / 密文块 48 KiB 上限）。`.github/workflows/pages.yml` 仅在 `refs/heads/main` 部署至 GitHub Pages，且将只读构建校验与携带 `pages: write` / `id-token: write` 的部署 job 分离。
+2. **零出网静态加密页与最小权限部署**：`.github/pages/seal/` 提供零出网静态加密页（强制 CSP `connect-src 'none'` 与 `script-src 'self'`、禁用输入拼写检查、明文 24 KiB / 内层 JSON 32 KiB / 密文块 48 KiB 上限；本地离线打开时需经由本机静态 HTTP 服务以匹配 `script-src 'self'`）。`.github/workflows/pages.yml` 仅在 `refs/heads/main` 部署至 GitHub Pages，且将只读构建校验与携带 `pages: write` / `id-token: write` 的部署 job 分离。
 3. **CI 一致性守门**：新增 `tools/ci/issue-seal.mjs` 及单元测试并接入 `ci.yml` 的 `workflow-lint` 与 `pages.yml` 的 `build` job，校验仓库身份绑定、清单不变量、`.pub` 逐字节一致性、静态页实际 CSP/脚本结构与 `recipient` 解析可用性，并支持针对基线核验 manifest 历史单调性。
-4. **安全分类与协作边界**：安全漏洞、API Key、Token、密码及高风险个人信息禁止放入加密诊断块，须继续走 `SECURITY.md` 规定的私密渠道。公开 Issue 正文仍须提供脱敏后的问题描述，确保无私钥外部贡献者与 KHPilot 自动分诊可以正常工作；维护者解密后的文本按外部不可信含隐私数据处理，防范提示词注入，严禁回流到公开评论、PR、commit、源码、测试或文档。
-5. **分支与上线节奏**：本机制按常规开发路径进入 `develop`，随正式版本发布合并至 `main` 后配合仓库 GitHub Pages 设置（Source 选 GitHub Actions）正式对外生效；不向 `lts/2.8` 与 `lts/1.7` 移植。若发生密钥泄露或需紧急停用，按 `CLAUDE.md` 路径 C（Hot-Fix）将撤销清单直接推进 `main` 并确认禁用页上线，再回灌 `develop`。
+4. **安全分类与协作边界**：安全漏洞须走 `SECURITY.md` 规定的私密渠道；API Key、Token、密码及高风险个人信息禁止放入公开 Issue、加密诊断块或未脱敏的漏洞报告中。公开 Issue 正文仍须提供脱敏后的问题描述，确保无私钥外部贡献者与 KHPilot 自动分诊可以正常工作；维护者解密后的文本按外部不可信含隐私数据处理，防范提示词注入，严禁回流到公开评论、PR、commit、源码、测试或文档。
+5. **分支与上线节奏**：本机制按常规开发路径进入 `develop`，随正式版本发布合并至 `main` 后配合仓库 GitHub Pages 设置（Source 选 GitHub Actions）正式对外生效；不向 `lts/2.8` 与 `lts/1.7` 移植。若发生密钥泄露或需紧急停用，按 `CLAUDE.md` 路径 C（Hot-Fix）经由 Hot-Fix PR 将撤销清单合入 `main` 并确认禁用页上线，再回灌 `develop`。
 
 ## 后果
 

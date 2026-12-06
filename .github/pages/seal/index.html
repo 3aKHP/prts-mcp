@@ -44,7 +44,7 @@
         <div><strong>公钥 SHA-256：</strong><span id="fingerprint">-</span></div>
         <div><strong>核对来源：</strong><a id="verify-link" rel="noopener noreferrer" target="_blank"></a></div>
       </div>
-      <div id="status-banner" class="banner-err">加密脚本尚未加载：若本地离线打开，请确保 index.html、vendor-crypto.js 与 seal.js 位于同一目录，或通过本地静态服务访问。</div>
+      <div id="status-banner" class="banner-err">加密脚本尚未加载。离线使用时，请在构建产物目录运行 python3 -m http.server --bind 127.0.0.1，然后打开 http://127.0.0.1:8000/。</div>
     </div>
 
     <div class="notice">
@@ -76,7 +76,7 @@
     </div>
 
     <footer>
-      <p>在线页依赖托管站点与浏览器完整性；离线打开时请将 <code>index.html</code>、<code>vendor-crypto.js</code> 与 <code>seal.js</code> 保留在同一目录。</p>
+      <p>在线页依赖托管站点与浏览器完整性；离线使用时，请在 <code>index.html</code>、<code>vendor-crypto.js</code> 与 <code>seal.js</code> 所在目录运行 <code>python3 -m http.server --bind 127.0.0.1</code>，然后打开 <code>http://127.0.0.1:8000/</code>。</p>
       <p>CLI 替代：使用 <code>issue-seal encrypt --manifest .github/issue-seal.json</code> 生成完整 <code>private-context:v1</code> 块；或使用 <code>age &gt;= 1.3.0</code> 执行 <code>age -a -R .github/private-context.pub</code>（产出裸 age 密文，维护者使用 <code>issue-seal open-raw</code> 解密）。</p>
       <p>第三方加密库许可声明：<a href="./THIRD-PARTY-LICENSES.txt" rel="noopener noreferrer" target="_blank">THIRD-PARTY-LICENSES.txt</a></p>
     </footer>

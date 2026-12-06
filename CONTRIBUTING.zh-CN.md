@@ -44,7 +44,11 @@
 ## 4. 提交 Issue
 
 - **普通缺陷与功能建议**：请通过公开的 GitHub Issue 提交。报告缺陷时，请尽量提供受影响的版本号、运行入口（`prts-mcp`、`prts-mcp-ts*` 或 Docker）、传输模式（`stdio` 或 Streamable HTTP）、复现步骤、预期与实际结果，以及脱敏后的 `stderr` 日志；提出功能建议时，请说明具体使用场景及是否涉及公共 MCP 工具 Schema 变更。
-- **已加密诊断块（`issue-seal`）**：普通缺陷排查中若确需仅向维护者提供无法完全公开的非凭据文本（例如私有代理或镜像地址、本机路径、客户端配置片段），请通过 [PRTS-MCP 加密页](https://3akhp.github.io/prts-mcp/seal/)（随 `main` 发布后启用）、`issue-seal encrypt --manifest .github/issue-seal.json`（生成 `private-context:v1` 折叠块，明文上限 24 KiB、密文块上限 48 KiB），或 `age >= 1.3.0`（`age -a -R .github/private-context.pub`，产出裸 `age` 密文，由维护者离线以 `issue-seal open-raw` 解封）在本地加密后粘贴。切勿放入 Token、密码、高风险个人信息或安全漏洞，也切勿直接向公开编辑器拖入截图。公开正文仍须保留清晰的脱敏复现信息，便于无私钥外部贡献者与自动化分诊参与；若公开信息不足，可在 Issue 下留言请维护者补充脱敏摘要。若加密页提示密钥已过期或撤销，请停止加密并等待维护者发布新公钥。
+- **已加密诊断块（`issue-seal`）**：普通缺陷排查中若确需仅向维护者提供无法完全公开的非凭据文本（例如私有代理或镜像地址、本机路径、客户端配置片段），可通过以下任一公开方式在本地加密后粘贴（明文上限 24 KiB，密文块上限 48 KiB）：
+  - 网页加密器：[PRTS-MCP 加密页](https://3akhp.github.io/prts-mcp/seal/)（随 `main` 发布后启用，输出 `private-context:v1` 折叠块；本地离线使用时请通过本机静态 HTTP 服务打开）。
+  - 原生 `age >= 1.3.0`：`age -a -R .github/private-context.pub`（产出裸 `age` 密文，由维护者离线解封）。
+
+  切勿放入 Token、密码、高风险个人信息或安全漏洞，也切勿直接向公开编辑器拖入截图。公开正文仍须保留清晰的脱敏复现信息，便于无私钥外部贡献者与自动化分诊参与；若公开信息不足，可在 Issue 下留言请维护者补充脱敏后的最小复现或摘要。若加密页提示密钥已过期或撤销，请停止加密并等待维护者发布新公钥。
 - **安全漏洞**：**请勿通过公开 Issue 披露**，请按 [`SECURITY.md`](SECURITY.md#中文) 中的私密渠道联系维护者。
 - **自动化辅助分诊**：仓库配置的 KHPilot GitHub App 可能会在 Issue 下生成 AI 辅助分诊回复。Bot 回复仅作为排查参考，不代表维护者已接受需求或承诺排期；最终分类、优先级与关闭均由人类维护者决定。
 

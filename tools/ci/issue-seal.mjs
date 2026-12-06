@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { runInNewContext } from 'node:vm';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -11,8 +11,11 @@ const MANIFEST = '.github/issue-seal.json';
 const PUBLIC_KEY = '.github/private-context.pub';
 const SEAL_DIR = '.github/pages/seal';
 const SEAL_FILES = ['index.html', 'seal.js', 'vendor-crypto.js', 'THIRD-PARTY-LICENSES.txt'];
-// The split bundle starts with esbuild's embedded config object.
-const REVOKED_CONFIG = /^\s*\(\(\)\s*=>\s*\{\s*(?:var|let|const)\s+[\w$]+\s*=\s*\{(?:\s*\w+\s*:\s*(?:\d+|"(?:[^"\\]|\\.)*")\s*,)*\s*active_key\s*:\s*null\s*\}/;
+// The split bundle starts with esbuild's config literal, with one level of nesting for active_key.
+const CONFIG_TOKEN = /(?:"(?:[^"\\]|\\.)*"|[^{}"])/.source;
+const EMBEDDED_CONFIG = new RegExp(
+  String.raw`^\s*\(\(\)\s*=>\s*\{\s*(?:var|let|const)\s+[\w$]+\s*=\s*(\{(?:${CONFIG_TOKEN}|\{${CONFIG_TOKEN}*\})*\})\s*;`,
+);
 
 function timestamp(value) {
   if (typeof value !== 'string') return null;
@@ -39,6 +42,7 @@ function checkManifest(manifest, repo, repoId) {
   }
 
   const keyIds = new Set();
+  const recipients = new Set();
   let activeCount = 0;
   for (const [index, key] of manifest.keys.entries()) {
     const label = `keys[${index}]`;
@@ -55,6 +59,8 @@ function checkManifest(manifest, repo, repoId) {
     } else if (fingerprint_sha256 !== createHash('sha256').update(recipient).digest('hex')) {
       problems.push(`${label} fingerprint_sha256 does not match the recipient`);
     }
+    if (recipients.has(recipient)) problems.push(`${label} must have a unique recipient`);
+    recipients.add(recipient);
     const created = timestamp(created_at);
     if (!created) problems.push(`${label} created_at must be an RFC3339 timestamp`);
     if (expires_at !== undefined) {
@@ -69,9 +75,16 @@ function checkManifest(manifest, repo, repoId) {
   return problems;
 }
 
+function canonicalJson(value) {
+  return JSON.stringify(value, (_key, entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+    return Object.fromEntries(Object.keys(entry).sort().map((key) => [key, entry[key]]));
+  });
+}
+
 export function checkManifestHistory(prev, next) {
   const problems = [];
-  if (JSON.stringify(prev) !== JSON.stringify(next) && !(next.manifest_version > prev.manifest_version)) {
+  if (canonicalJson(prev) !== canonicalJson(next) && !(next.manifest_version > prev.manifest_version)) {
     problems.push('manifest_version must increase when the manifest changes');
   }
   const nextKeys = new Map(next.keys.map((key) => [key.key_id, key]));
@@ -133,12 +146,40 @@ function checkHtml(html, problems) {
     const value = name === 'script-src' ? "'self'" : "'none'";
     if (directives.get(name) !== value) problems.push(`index.html needs CSP ${name} ${value} before the first script`);
   }
+  if (directives.has('script-src-elem') && directives.get('script-src-elem') !== "'self'") {
+    problems.push("index.html needs CSP script-src-elem 'self' when set");
+  }
   if (plaintext?.get('spellcheck')?.toLowerCase() !== 'false') {
     problems.push('index.html #plaintext textarea must set spellcheck="false"');
   }
-  const vendor = scripts.indexOf('./vendor-crypto.js');
-  if (vendor < 0 || scripts.indexOf('./seal.js') <= vendor) {
-    problems.push('index.html must load vendor-crypto.js before seal.js');
+  if (!isDeepStrictEqual(scripts, ['./vendor-crypto.js', './seal.js'])) {
+    problems.push('index.html must load exactly ./vendor-crypto.js followed by ./seal.js');
+  }
+}
+
+function checkEmbeddedConfig(seal, manifest, active, problems) {
+  const literal = EMBEDDED_CONFIG.exec(seal)?.[1];
+  let embedded;
+  try {
+    // Quote bare property names while preserving string values.
+    embedded = JSON.parse(literal?.replace(/"(?:[^"\\]|\\.)*"|([a-zA-Z_$][\w$]*)(?=\s*:)/g,
+      (token, name) => name ? JSON.stringify(name) : token));
+  } catch {
+    problems.push('seal.js must start with the embedded config object');
+    return;
+  }
+  for (const field of ['schema_version', 'manifest_version', 'repo_id', 'repo']) {
+    if (embedded[field] !== manifest[field]) problems.push(`seal.js ${field} must match the manifest`);
+  }
+  if (!active) {
+    if (embedded.active_key !== null) problems.push('seal.js must embed active_key:null when no key is active');
+    return;
+  }
+  const { key_id, algorithm, recipient, fingerprint_sha256, status, expires_at } = active;
+  if (!isDeepStrictEqual(embedded.active_key, {
+    key_id, algorithm, recipient, fingerprint_sha256, status, expires_at: expires_at ?? '',
+  })) {
+    problems.push('seal.js active_key must match the manifest');
   }
 }
 
@@ -146,8 +187,9 @@ function checkPublishedKey(root, manifest, problems) {
   const pub = readFileSync(join(root, PUBLIC_KEY));
   const seal = readFileSync(join(root, SEAL_DIR, 'seal.js'), 'utf8');
   const active = manifest.keys.find((key) => key.status === 'active');
+  checkEmbeddedConfig(seal, manifest, active, problems);
   for (const key of manifest.keys) {
-    if (key.recipient !== active?.recipient && seal.includes(key.recipient)) {
+    if (key.status !== 'active' && seal.includes(key.recipient)) {
       problems.push(`seal.js contains the non-active recipient for ${key.key_id}`);
     }
   }
@@ -156,20 +198,11 @@ function checkPublishedKey(root, manifest, problems) {
     if (lines.length === 0 || lines.some((line) => !line.startsWith('#') || line.includes('age1pq1'))) {
       problems.push(`${PUBLIC_KEY} must be comment-only with no recipient when no key is active`);
     }
-    if (!REVOKED_CONFIG.test(seal)) {
-      problems.push('seal.js must embed active_key:null when no key is active');
-    }
     return;
   }
 
   if (!pub.equals(Buffer.from(`${active.recipient}\n`))) {
     problems.push(`${PUBLIC_KEY} must match the active recipient followed by one LF`);
-  }
-  for (const [field, value] of Object.entries({
-    repo_id: manifest.repo_id, repo: manifest.repo, key_id: active.key_id,
-    recipient: active.recipient, fingerprint_sha256: active.fingerprint_sha256,
-  })) {
-    if (!seal.includes(JSON.stringify(value))) problems.push(`seal.js is missing active metadata for ${field}`);
   }
   try {
     const ctx = { crypto: globalThis.crypto, TextEncoder, TextDecoder };

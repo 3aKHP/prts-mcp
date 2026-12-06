@@ -104,6 +104,15 @@ test('a second active key is rejected', (t) => {
   expectProblem(fixture(t, manifest), /at most one active key/);
 });
 
+test('a different key_id cannot reuse a retired or revoked recipient', (t) => {
+  for (const status of ['retired', 'revoked']) {
+    const manifest = { ...REVOKED, keys: [
+      { ...ACTIVE, status }, { ...ACTIVE, key_id: 'replacement' },
+    ] };
+    expectProblem(fixture(t, manifest), /keys\[1\] must have a unique recipient/);
+  }
+});
+
 test('the public key must match byte-for-byte and the seal directory must be clean', (t) => {
   for (const contents of [ACTIVE.recipient, `${ACTIVE.recipient}\r\n`, `${RETIRED.recipient}\n`]) {
     expectProblem(fixture(t, DOC, { [PUBLIC_KEY]: contents }), /private-context\.pub.*one LF/);
@@ -111,9 +120,19 @@ test('the public key must match byte-for-byte and the seal directory must be cle
   expectProblem(fixture(t, DOC, { [`${SEAL_DIR}/stray.txt`]: 'extra' }), /stray\.txt.*unexpected/);
 });
 
-test('the browser bundle must include active metadata and omit non-active recipients', (t) => {
-  const script = bundle(DOC).replace(ACTIVE.fingerprint_sha256, 'stale-fingerprint');
-  expectProblem(fixture(t, DOC, { [SCRIPT]: script }), /seal\.js.*missing.*fingerprint_sha256/);
+test('the embedded config must match the manifest', (t) => {
+  const staleFingerprint = bundle(DOC).replace(ACTIVE.fingerprint_sha256, 'stale-fingerprint') +
+    `/* "${ACTIVE.fingerprint_sha256}" */`;
+  expectProblem(fixture(t, DOC, { [SCRIPT]: staleFingerprint }), /seal\.js active_key must match/);
+  const expiring = { ...DOC, keys: [{ ...ACTIVE, expires_at: '2027-01-01T00:00:00Z' }] };
+  expectProblem(fixture(t, expiring, { [SCRIPT]: bundle(DOC) }), /seal\.js active_key must match/);
+  for (const manifest of [DOC, REVOKED]) {
+    const staleVersion = bundle({ ...manifest, manifest_version: 99 });
+    expectProblem(fixture(t, manifest, { [SCRIPT]: staleVersion }), /seal\.js manifest_version must match/);
+  }
+});
+
+test('the browser bundle must omit non-active recipients', (t) => {
   for (const status of ['retired', 'revoked']) {
     const manifest = { ...DOC, keys: [ACTIVE, { ...RETIRED, status }] };
     const leaking = `${bundle(manifest)}\nconst stale = "${RETIRED.recipient}";\n`;
@@ -152,15 +171,25 @@ test('the actual HTML tags must enforce CSP, disable spellcheck, and load script
   }
   const plaintext = html.replace('id="plaintext" spellcheck="false"', 'id="plaintext" data-spellcheck="false"');
   expectProblem(fixture(t, DOC, { [HTML]: plaintext }), /#plaintext textarea must set spellcheck/);
+  const blockedScripts = html.replace("script-src 'self';", "script-src 'self'; script-src-elem 'none';");
+  expectProblem(fixture(t, DOC, { [HTML]: blockedScripts }), /CSP script-src-elem 'self'/);
   const reversed = html.replace(/(<script src="\.\/vendor-crypto\.js"><\/script>)(\s*)(<script src="\.\/seal\.js"><\/script>)/, '$3$2$1');
-  expectProblem(fixture(t, DOC, { [HTML]: reversed }), /must load vendor-crypto\.js before seal\.js/);
   const asyncVendor = html.replace('src="./vendor-crypto.js"', 'src="./vendor-crypto.js" async');
-  expectProblem(fixture(t, DOC, { [HTML]: asyncVendor }), /must load vendor-crypto\.js before seal\.js/);
+  const duplicateScript = html.replace('<script src="./seal.js"></script>', '$&\n$&');
+  for (const invalid of [reversed, asyncVendor, duplicateScript]) {
+    expectProblem(fixture(t, DOC, { [HTML]: invalid }), /must load exactly .*vendor-crypto\.js followed by .*seal\.js/);
+  }
 });
 
 test('changed manifests must increment their version', () => {
   assert.deepEqual(checkManifestHistory(DOC, structuredClone(DOC)), []);
   assert.match(checkManifestHistory(DOC, { ...ROTATED, manifest_version: 1 }).join('\n'), /manifest_version must increase/);
+});
+
+test('reordering manifest and key properties preserves the manifest version', () => {
+  const reverseFields = (object) => Object.fromEntries(Object.entries(object).reverse());
+  const reordered = reverseFields({ ...DOC, keys: DOC.keys.map(reverseFields) });
+  assert.deepEqual(checkManifestHistory(DOC, reordered), []);
 });
 
 test('historical keys cannot be deleted, rebound, or resurrected', () => {
