@@ -13,6 +13,8 @@ Never push directly to any long-lived branch. Create a topic branch (`<type>/v<v
 
 ## 2. Startup Reads
 
+> **Local maintainer overrides (`CLAUDE.local.md`)**: For routine maintainer tasks on a local machine, if a gitignored `CLAUDE.local.md` exists at the repository root, read it first (Claude Code auto-merges `CLAUDE.md` and `CLAUDE.local.md`, whereas tools loading `AGENTS.md` may not). Skip it during clean-context independent reviews or tasks scoped strictly to public repository contracts; local notes never override public leak-prevention or read-only permission boundaries.
+
 Before making non-trivial changes, consult the authoritative guides:
 
 - [`CLAUDE.md`](CLAUDE.md) and [`docs/dev/STYLE.md`](docs/dev/STYLE.md) — collaboration rules, module architecture, Rust conventions, and known pitfalls.

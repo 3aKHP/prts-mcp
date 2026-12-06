@@ -39,7 +39,7 @@ Root `AGENTS.md` and `CLAUDE.md` define shared collaboration workflows for AI ag
 
 - Never commit personal absolute paths, usernames, tokens, private proxy/mirror URLs, or machine-specific shell shims.
 - Before committing, check `git diff HEAD -- AGENTS.md CLAUDE.md` and only stage changes to those files when intentionally updating repository-wide collaboration rules. Avoid hiding local edits with `git update-index --skip-worktree` or `--assume-unchanged`, which can silently block upstream updates.
-- Keep `.env`, `.mcp.json`, `docker-compose.override.yml`, local notes under `dev/`, build artifacts, logs, and downloaded game datasets out of Git commits.
+- Keep `CLAUDE.local.md`, `.env`, `.mcp.json`, `docker-compose.override.yml`, local notes under `dev/`, build artifacts, logs, and downloaded game datasets out of Git commits.
 
 ## 4. Reporting Issues
 
