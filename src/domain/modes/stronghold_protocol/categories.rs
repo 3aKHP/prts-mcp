@@ -29,21 +29,6 @@ impl Bond {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
-pub(super) struct Band {
-    #[serde(skip_deserializing)]
-    band_id: String,
-    sort_id: Option<i64>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    mode_type_list: StringList,
-    band_desc: Option<String>,
-    total_hp: Option<i64>,
-    effect_id: Option<String>,
-    victor_count: Option<i64>,
-    band_reward_modulus: Option<f64>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all(deserialize = "camelCase"))]
 pub(super) struct Trap {
     #[serde(skip_deserializing)]
     chess_id: String,
@@ -72,23 +57,9 @@ pub(super) struct Effect {
     effect_type: Option<String>,
     effect_counter_type: Option<String>,
     continued_round: Option<i64>,
-    effect_name: Option<String>,
+    pub(super) effect_name: Option<String>,
     effect_desc: Option<String>,
     enemy_price: Option<i64>,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all(deserialize = "camelCase"))]
-pub(super) struct Boss {
-    #[serde(skip_deserializing)]
-    boss_id: String,
-    sort_id: Option<i64>,
-    weight: Option<i64>,
-    blood_point: Option<i64>,
-    blood_point_normal: Option<i64>,
-    blood_point_hard: Option<i64>,
-    blood_point_abyss: Option<i64>,
-    is_hiding_boss: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -99,13 +70,17 @@ pub(super) struct Mode {
     #[serde(skip_serializing)]
     pub(super) name: Option<String>,
     code: Option<String>,
-    sort_id: Option<i64>,
+    pub(super) sort_id: Option<i64>,
     desc: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     effect_desc_list: StringList,
     preposed_mode: Option<String>,
     unlock_text: Option<String>,
     mode_type: Option<String>,
+    difficulty: Option<i64>,
+    difficulty_desc: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    inactive_bond_id_list: StringList,
     mode_difficulty: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     active_bond_id_list: StringList,
@@ -114,31 +89,6 @@ pub(super) struct Mode {
 pub(super) fn mount(mount: &mut SeasonMount<'_>, season: Season) -> Result<(), String> {
     let effects = season.effect_info_data_dict;
     let bonds = season.bond_info_dict;
-
-    mount.mount_text(
-        ("bands", "策略", "Strategies"),
-        season.band_data_list_dict,
-        |id, row| {
-            row.band_id = id.into();
-            row.band_desc = clean_optional(row.band_desc.take());
-            let name = row
-                .effect_id
-                .as_ref()
-                .and_then(|id| effects.get(id))
-                .and_then(|effect| clean_optional(effect.effect_name.clone()))
-                .unwrap_or_else(|| id.into());
-            let mut body = row.band_desc.clone().unwrap_or_default();
-            append_field(&mut body, "初始生命值", row.total_hp);
-            append_field(
-                &mut body,
-                "适用模式",
-                nonempty(Some(&row.mode_type_list.0.join("、"))),
-            );
-            append_field(&mut body, "胜利次数", row.victor_count);
-            append_field(&mut body, "奖励倍率", row.band_reward_modulus);
-            (name, body)
-        },
-    )?;
 
     mount.mount_text(
         ("traps", "装备", "Equipment"),
@@ -200,22 +150,6 @@ pub(super) fn mount(mount: &mut SeasonMount<'_>, season: Season) -> Result<(), S
     )?;
 
     mount.mount_text(
-        ("bosses", "首领", "Bosses"),
-        season.boss_info_dict,
-        |id, row| {
-            row.boss_id = id.into();
-            let mut body = String::new();
-            append_field(&mut body, "权重", row.weight);
-            append_field(&mut body, "生命值", row.blood_point);
-            append_field(&mut body, "普通生命值", row.blood_point_normal);
-            append_field(&mut body, "困难生命值", row.blood_point_hard);
-            append_field(&mut body, "深渊生命值", row.blood_point_abyss);
-            append_field(&mut body, "隐藏首领", row.is_hiding_boss.map(yes_no));
-            (id.into(), body)
-        },
-    )?;
-
-    mount.mount_text(
         ("modes", "子模式", "Modes"),
         season.mode_data_dict,
         |id, row| {
@@ -232,6 +166,19 @@ pub(super) fn mount(mount: &mut SeasonMount<'_>, season: Season) -> Result<(), S
             append_field(&mut body, "编号", row.code.as_deref());
             append_field(&mut body, "模式类型", row.mode_type.as_deref());
             append_field(&mut body, "难度", row.mode_difficulty.as_deref());
+            append_field(&mut body, "难度等级", row.difficulty);
+            row.difficulty_desc = clean_optional(row.difficulty_desc.take());
+            append_field(&mut body, "难度说明", row.difficulty_desc.as_deref());
+            append_field(
+                &mut body,
+                "启用盟约",
+                nonempty(Some(&row.active_bond_id_list.0.join("、"))),
+            );
+            append_field(
+                &mut body,
+                "禁用盟约",
+                nonempty(Some(&row.inactive_bond_id_list.0.join("、"))),
+            );
             append_field(&mut body, "前置模式", row.preposed_mode.as_deref());
             append_field(&mut body, "解锁条件", row.unlock_text.as_deref());
             append_field(

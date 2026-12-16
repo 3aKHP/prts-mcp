@@ -1,6 +1,7 @@
 //! Stronghold Protocol formal-season projection.
 
 mod categories;
+mod metadata;
 mod operators;
 mod stages;
 
@@ -39,6 +40,7 @@ impl ModeProvider for StrongholdProtocol {
         let Some(activity) = table.activity else {
             return Ok(None);
         };
+        let metadata = table.auto_chess_data.unwrap_or_default();
         let mut seasons = activity.into_seasons();
         seasons.remove("act1vautochess");
         if seasons.is_empty() {
@@ -55,11 +57,15 @@ impl ModeProvider for StrongholdProtocol {
                 .unwrap_or(MOUNT_NAME);
             let season_name = format!("{name} ({season_id})");
             let mut mount = SeasonMount {
-                dir: tree.root.add_dir(&season_id, &season_name, None)?,
+                dir: tree.root.add_dir(
+                    &season_id,
+                    &season_name,
+                    metadata.subtitle(&season_id, season.version_id.as_deref()),
+                )?,
                 name: &season_name,
                 records: &mut tree.records,
             };
-            season.mount(&mut mount, view, &mut operator_names)?;
+            season.mount(&mut mount, view, &mut operator_names, &metadata)?;
         }
         tree.records.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(Some(Arc::new(tree)))
@@ -72,6 +78,7 @@ struct ActivityTable {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     basic_info: BTreeMap<String, ActivityInfo>,
     activity: Option<ActivityBlocks>,
+    auto_chess_data: Option<metadata::Metadata>,
 }
 
 #[derive(Deserialize)]
@@ -92,10 +99,11 @@ impl ActivityBlocks {
         let mut merged = self.seasons.unwrap_or_default();
         if let Some(versioned) = self.versioned_seasons {
             for (season_id, versions) in versioned {
-                if let Some((_, season)) = versions
+                if let Some((version, mut season)) = versions
                     .into_iter()
                     .max_by(|(a, _), (b, _)| compare_version_keys(a, b))
                 {
+                    season.version_id = Some(version);
                     merged.insert(season_id, season);
                 }
             }
@@ -122,12 +130,14 @@ fn parse_version_key(key: &str) -> Vec<u32> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Season {
+    #[serde(skip)]
+    version_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     stage_datas_dict: BTreeMap<String, stages::StageData>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     bond_info_dict: BTreeMap<String, categories::Bond>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    band_data_list_dict: BTreeMap<String, categories::Band>,
+    band_data_list_dict: BTreeMap<String, metadata::Band>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     char_shop_chess_datas: BTreeMap<String, operators::ShopChess>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -139,7 +149,7 @@ struct Season {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     effect_info_data_dict: BTreeMap<String, categories::Effect>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    boss_info_dict: BTreeMap<String, categories::Boss>,
+    boss_info_dict: BTreeMap<String, metadata::Boss>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     mode_data_dict: BTreeMap<String, categories::Mode>,
 }
@@ -150,6 +160,7 @@ impl Season {
         mount: &mut SeasonMount<'_>,
         view: &DataView,
         operator_names: &mut BTreeMap<String, Option<String>>,
+        metadata: &metadata::Metadata,
     ) -> Result<(), String> {
         stages::mount(
             mount,
@@ -157,6 +168,7 @@ impl Season {
             &self.mode_data_dict,
         )?;
         operators::mount(mount, &mut self, view, operator_names)?;
+        metadata.mount(mount, &mut self, view)?;
         categories::mount(mount, self)
     }
 }
@@ -269,6 +281,17 @@ impl CategoryMount<'_> {
         text: String,
         entry: impl ModeEntry + 'static,
     ) -> Result<(), String> {
+        self.add_with_terms(id, name, text, "", entry)
+    }
+
+    fn add_with_terms(
+        &mut self,
+        id: &str,
+        name: String,
+        text: String,
+        terms: &str,
+        entry: impl ModeEntry + 'static,
+    ) -> Result<(), String> {
         let Self {
             season,
             label,
@@ -280,14 +303,19 @@ impl CategoryMount<'_> {
         } else {
             format!("{name} {id}")
         };
+        let mut search_text = format!(
+            "{MOUNT_NAME} {season} {label} {entry_terms} {text} {season} {MOUNT_NAME} {english}"
+        );
+        if !terms.is_empty() {
+            search_text.push(' ');
+            search_text.push_str(terms);
+        }
         self.records.push(ModeSearchRecord {
             path: self.dir.child_path(id),
             name: name.clone(),
             topic: season.into(),
             category: self.id,
-            search_text: format!(
-                "{MOUNT_NAME} {season} {label} {entry_terms} {text} {season} {MOUNT_NAME} {english}"
-            ),
+            search_text,
             text,
         });
         self.dir.add_entry(id, name, season.into(), Box::new(entry))
