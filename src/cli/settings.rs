@@ -152,7 +152,7 @@ impl Context {
                     let v = if k == "PRTS_CONTROL_ENDPOINT" {
                         v.to_string_lossy().into_owned()
                     } else {
-                        v.into_string().ok()?
+                        crate::config::environment_string(&k, v)?
                     };
                     Some((k, v))
                 })

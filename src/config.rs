@@ -308,10 +308,20 @@ fn excel_path_of(root: &Path) -> PathBuf {
     root.join("zh_CN").join("gamedata").join("excel")
 }
 
+/// An undecodable token must still override file settings. The replacement
+/// character cannot pass GitHubToken's ASCII validation.
+pub(crate) fn environment_string(key: &str, value: std::ffi::OsString) -> Option<String> {
+    if key == "GITHUB_TOKEN" || (cfg!(windows) && key.eq_ignore_ascii_case("GITHUB_TOKEN")) {
+        Some(value.to_string_lossy().into_owned())
+    } else {
+        value.into_string().ok()
+    }
+}
+
 impl RuntimeConfig {
     pub fn from_env() -> Self {
         let mut config = Self::try_from_lookup_with_home(
-            |name| std::env::var(name).ok(),
+            |name| environment_string(name, std::env::var_os(name)?),
             std::env::home_dir().as_deref(),
         )
         .unwrap_or_else(|error| {

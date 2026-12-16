@@ -46,6 +46,43 @@ fn malformed_github_token_fails_before_network_and_is_redacted() {
         assert!(!message.contains("secret-needle"));
     }
 }
+#[cfg(unix)]
+#[test]
+fn non_unicode_token_cannot_fall_back_to_a_file_or_anonymous_access() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let f = Fixture::new();
+    let path = f.0.join("settings.toml");
+    fs::write(
+        &path,
+        "schema_version=1\n[runtime]\nGITHUB_TOKEN='synthetic-fallback'\n",
+    )
+    .unwrap();
+    let mut cli = f.command();
+    cli.arg("--config").arg(&path).args(["config", "validate"]);
+    let mut server = Command::new(env!("CARGO_BIN_EXE_prts-mcp"));
+    server
+        .env_clear()
+        .env("HOME", &f.0)
+        .env("PRTS_TRANSPORT", "stdio")
+        .env("GAMEDATA_PATH", &f.0)
+        .env("STORYJSON_PATH", f.0.join("story.zip"))
+        .env("IMAGES_ENABLED", "false");
+    for mut command in [cli, server] {
+        let output = command
+            .env(
+                "GITHUB_TOKEN",
+                OsString::from_vec(b"synthetic-env\xff".to_vec()),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let message = [output.stdout, output.stderr].concat();
+        let message = String::from_utf8_lossy(&message);
+        assert!(message.contains("GITHUB_TOKEN"));
+        assert!(!message.contains("synthetic-"));
+    }
+}
+
 #[test]
 fn help_ignores_bad_configuration_and_never_initializes_data() {
     let f = Fixture::new();

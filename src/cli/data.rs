@@ -1,4 +1,5 @@
 //! Management adapters for shared synchronization and bounded network diagnostics.
+use super::error::Failure;
 use crate::{config::RuntimeConfig, sync::transport::ReqwestTransport};
 use serde_json::Value;
 
@@ -6,8 +7,14 @@ pub async fn sync(
     cfg: &RuntimeConfig,
     target: &str,
     wait_seconds: u64,
-) -> Result<(Value, i32), String> {
+) -> Result<(Value, i32), Failure> {
     crate::sync::once::validate(cfg, target)?;
+    let transport = ReqwestTransport::with_network(
+        cfg.github_mirrors.clone(),
+        cfg.github_token.clone(),
+        &cfg.network,
+    )
+    .map_err(Failure::operation)?;
     let control = crate::sync::control::Control::new(std::time::Duration::from_secs(wait_seconds));
     let signal_control = control.clone();
     // Register handlers before creating files or waiting on a lock.
@@ -15,27 +22,22 @@ pub async fn sync(
     let signals = {
         let mut interrupt =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .map_err(|e| e.to_string())?;
+                .map_err(Failure::operation)?;
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .map_err(|e| e.to_string())?;
+                .map_err(Failure::operation)?;
         tokio::spawn(async move {
             tokio::select! {_ = interrupt.recv()=>signal_control.cancel(130),_ = terminate.recv()=>signal_control.cancel(143)}
         })
     };
     #[cfg(windows)]
     let signals = {
-        let mut interrupt = tokio::signal::windows::ctrl_c().map_err(|e| e.to_string())?;
+        let mut interrupt = tokio::signal::windows::ctrl_c().map_err(Failure::operation)?;
         tokio::spawn(async move {
             interrupt.recv().await;
             signal_control.cancel(130);
         })
     };
-    let transport = ReqwestTransport::with_network(
-        cfg.github_mirrors.clone(),
-        cfg.github_token.clone(),
-        &cfg.network,
-    )?;
     // Do not drop the sync future on a signal: active blocking publishers retain
     // their locks until completion; cancelled network calls unwind normal cleanup.
     let result = crate::sync::once::run(cfg, target, &transport, control.clone()).await;
@@ -44,7 +46,7 @@ pub async fn sync(
     let report = result?;
     let code = control.exit_code().unwrap_or_else(|| report.exit_code());
     Ok((
-        serde_json::to_value(report).map_err(|e| e.to_string())?,
+        serde_json::to_value(report).map_err(Failure::operation)?,
         code,
     ))
 }
