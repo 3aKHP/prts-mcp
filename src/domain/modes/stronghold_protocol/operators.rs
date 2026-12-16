@@ -19,15 +19,29 @@ use super::{
 #[serde(rename_all(deserialize = "camelCase"))]
 pub(super) struct ShopChess {
     char_id: Option<String>,
+    tmpl_id: Option<String>,
+    default_skill_index: Option<i64>,
+    default_uni_equip_id: Option<String>,
     golden_chess_id: Option<String>,
     chess_level: Option<i64>,
     chess_type: Option<String>,
     is_hidden: Option<bool>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "camelCase"))]
+struct Status {
+    evolve_phase: Option<String>,
+    char_level: Option<i64>,
+    skill_level: Option<i64>,
+    equip_level: Option<i64>,
+}
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]
 pub(super) struct CharChess {
+    status: Option<Status>,
+    desc: Option<String>,
+    equip_slot_num: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     bond_ids: StringList,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -54,12 +68,49 @@ struct Operator {
     shop: ShopChess,
     #[serde(flatten)]
     chess: CharChess,
+    elite: Option<Elite>,
     bond_names: Vec<String>,
     garrison_descriptions: Vec<String>,
     #[serde(skip)]
     operator_name: Option<String>,
 }
 
+#[derive(Serialize)]
+struct Elite {
+    chess_id: String,
+    #[serde(flatten)]
+    chess: CharChess,
+    bond_names: Vec<String>,
+    garrison_descriptions: Vec<String>,
+}
+
+fn describe(chess: &CharChess, season: &Season) -> (Vec<String>, Vec<String>) {
+    let names = chess
+        .bond_ids
+        .0
+        .iter()
+        .map(|id| {
+            season
+                .bond_info_dict
+                .get(id)
+                .and_then(Bond::name)
+                .unwrap_or_else(|| id.clone())
+        })
+        .collect();
+    let descriptions = chess
+        .garrison_ids
+        .0
+        .iter()
+        .filter_map(|id| {
+            season
+                .garrison_data_dict
+                .get(id)?
+                .description()
+                .map(str::to_owned)
+        })
+        .collect();
+    (names, descriptions)
+}
 struct GarrisonEntry {
     id: String,
     data: Garrison,
@@ -78,59 +129,92 @@ pub(super) fn mount(
         garrison.event_type_desc = clean_optional(garrison.event_type_desc.take());
     }
 
-    let mut garrison_operators = garrison_operators(season);
-    if !season.char_shop_chess_datas.is_empty() {
-        let mut dir = mount.category("operators", "调配干员", "Operators")?;
-        for (id, shop) in std::mem::take(&mut season.char_shop_chess_datas) {
-            let char_id = nonempty(shop.char_id.as_deref());
-            let operator_name = char_id.and_then(|id| {
-                operator_names
-                    .entry(id.to_owned())
-                    .or_insert_with(|| character_name(view, id))
-                    .clone()
-            });
-            let name = operator_name
-                .as_deref()
-                .or(char_id)
-                .unwrap_or(&id)
-                .to_owned();
-
-            let chess = season.char_chess_data_dict.remove(&id).unwrap_or_default();
-            let bond_names = chess
-                .bond_ids
-                .0
-                .iter()
-                .map(|id| {
-                    season
-                        .bond_info_dict
-                        .get(id)
-                        .and_then(Bond::name)
-                        .unwrap_or_else(|| id.clone())
-                })
-                .collect();
-            let garrison_descriptions = chess
-                .garrison_ids
-                .0
-                .iter()
-                .filter_map(|id| {
-                    season
-                        .garrison_data_dict
-                        .get(id)?
-                        .description()
-                        .map(str::to_owned)
-                })
-                .collect();
-
-            let entry = Operator {
-                chess_id: id.clone(),
-                shop,
-                chess,
+    for row in season.char_chess_data_dict.values_mut() {
+        row.desc = clean_optional(row.desc.take()).filter(|v| v != "error");
+    }
+    let mut owners = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut entries = Vec::new();
+    for (id, shop) in std::mem::take(&mut season.char_shop_chess_datas) {
+        let char_id = nonempty(shop.char_id.as_deref());
+        let operator_name = char_id.and_then(|id| {
+            operator_names
+                .entry(id.to_owned())
+                .or_insert_with(|| character_name(view, id))
+                .clone()
+        });
+        let name = operator_name
+            .as_deref()
+            .or(char_id)
+            .unwrap_or(&id)
+            .to_owned();
+        let chess = season
+            .char_chess_data_dict
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        let elite_id = nonempty(shop.golden_chess_id.as_deref())
+            .or_else(|| nonempty(chess.upgrade_chess_id.as_deref()));
+        let elite = elite_id.and_then(|eid| {
+            let row = season.char_chess_data_dict.get(eid)?;
+            let (bond_names, garrison_descriptions) = describe(row, season);
+            Some(Elite {
+                chess_id: eid.to_owned(),
+                chess: row.clone(),
                 bond_names,
                 garrison_descriptions,
-                operator_name,
-            };
-            let text = search_summary(&entry.body());
-            dir.add(&id, name, text, entry)?;
+            })
+        });
+        let (bond_names, garrison_descriptions) = describe(&chess, season);
+        let op = ("operators", id.as_str());
+        for row in std::iter::once(&chess).chain(elite.as_ref().map(|e| &e.chess)) {
+            for gid in &row.garrison_ids.0 {
+                if season.garrison_data_dict.contains_key(gid) {
+                    let g = ("garrisons", gid.as_str());
+                    mount.relations.add(op, "garrison", g, "驻防特质");
+                    mount.relations.add(g, "chess", op, &name);
+                    if let Some(cid) = char_id {
+                        owners.entry(gid.clone()).or_default().insert(cid.into());
+                    }
+                }
+            }
+            for bid in &row.bond_ids.0 {
+                if let Some(bond) = season.bond_info_dict.get_mut(bid) {
+                    mount.relations.add(
+                        op,
+                        "bond",
+                        ("bonds", bid),
+                        &bond.name().unwrap_or_else(|| bid.clone()),
+                    );
+                    bond.members.insert(id.clone(), name.clone());
+                }
+            }
+        }
+        for key in std::iter::once(&id).chain(elite.as_ref().map(|e| &e.chess_id)) {
+            for bond in season
+                .bond_info_dict
+                .values_mut()
+                .filter(|b| b.chess_id_list.0.contains(key))
+            {
+                bond.members.insert(id.clone(), name.clone());
+            }
+        }
+        let entry = Operator {
+            chess_id: id.clone(),
+            shop,
+            elite,
+            chess,
+            bond_names,
+            garrison_descriptions,
+            operator_name,
+        };
+        entries.push((id, name, entry));
+    }
+    if !entries.is_empty() {
+        let mut dir = mount.category("operators", "调配干员", "Operators")?;
+        for (id, name, entry) in entries {
+            let body = search_summary(&entry.body());
+            let snippet = body.chars().take(150).collect::<String>();
+            dir.add_with_terms(&id, name, snippet, Some(&body), entry)?;
         }
     }
 
@@ -142,40 +226,33 @@ pub(super) fn mount(
                 .as_ref()
                 .map_or_else(|| id.clone(), |desc| format!("{desc} ({id})"));
             let entry = GarrisonEntry {
-                char_ids: garrison_operators.remove(&id).unwrap_or_default(),
+                char_ids: owners.remove(&id).unwrap_or_default(),
                 id: id.clone(),
                 data,
             };
-            let text = search_summary(&entry.body());
+            let names = entry
+                .char_ids
+                .iter()
+                .filter_map(|id| operator_names.get(id)?.as_deref())
+                .collect::<Vec<_>>()
+                .join("、");
+            let text = search_summary(&format!("{} {names}", entry.body()));
             dir.add(&id, name, text, entry)?;
         }
     }
     Ok(())
 }
 
-fn garrison_operators(season: &Season) -> BTreeMap<String, BTreeSet<String>> {
-    let mut operators = BTreeMap::<String, BTreeSet<String>>::new();
-    for (id, shop) in &season.char_shop_chess_datas {
-        let Some(char_id) = nonempty(shop.char_id.as_deref()) else {
-            continue;
-        };
-        // Elite chess rows carry traits but usually have no shop row of their own.
-        let base = season.char_chess_data_dict.get(id);
-        let elite_id =
-            nonempty(shop.golden_chess_id.as_deref()).or_else(|| base?.upgrade_chess_id.as_deref());
-        let elite = elite_id.and_then(|id| season.char_chess_data_dict.get(id));
-        for garrison_id in base
-            .into_iter()
-            .chain(elite)
-            .flat_map(|row| &row.garrison_ids.0)
-        {
-            operators
-                .entry(garrison_id.clone())
-                .or_default()
-                .insert(char_id.into());
+impl CharChess {
+    fn append(&self, body: &mut String) {
+        if let Some(s) = &self.status {
+            append_field(body, "精英阶段", s.evolve_phase.as_deref());
+            append_field(body, "干员等级", s.char_level);
+            append_field(body, "技能等级", s.skill_level);
+            append_field(body, "模组等级", s.equip_level);
         }
+        append_field(body, "装备槽", self.equip_slot_num);
     }
-    operators
 }
 
 impl Operator {
@@ -186,6 +263,9 @@ impl Operator {
             .map_or_else(String::new, |level| format!("等阶 {level}"));
         append_field(&mut body, "干员 ID", nonempty(self.shop.char_id.as_deref()));
         append_field(&mut body, "干员类型", self.shop.chess_type.as_deref());
+        append_field(&mut body, "模板 ID", self.shop.tmpl_id.as_deref());
+        append_field(&mut body, "默认技能索引", self.shop.default_skill_index);
+        self.chess.append(&mut body);
         append_field(
             &mut body,
             "盟约",
@@ -208,6 +288,24 @@ impl Operator {
         );
         append_field(&mut body, "升级数量", self.chess.upgrade_num);
         append_field(&mut body, "隐藏", self.shop.is_hidden.map(yes_no));
+        if self.garrison_descriptions.is_empty() {
+            append_field(&mut body, "说明", self.chess.desc.as_deref());
+        }
+        if let Some(e) = &self.elite {
+            body.push_str("\n\n## 精锐状态");
+            append_field(&mut body, "棋子 ID", Some(&e.chess_id));
+            e.chess.append(&mut body);
+            append_field(
+                &mut body,
+                "精锐盟约",
+                nonempty(Some(&e.bond_names.join("、"))),
+            );
+            append_field(
+                &mut body,
+                "精锐驻防特质",
+                nonempty(Some(&e.garrison_descriptions.join("、"))).or(e.chess.desc.as_deref()),
+            );
+        }
         body
     }
 }
@@ -286,7 +384,8 @@ fn character_name(view: &DataView, id: &str) -> Option<String> {
 fn operator_link(view: &DataView, id: &str, name: Option<&str>) -> ModeLink {
     let target = name
         .filter(|name| {
-            id.starts_with("char_") && matches!(resolve_char_id(view, name), Ok(Some(_)))
+            id.starts_with("char_")
+                && resolve_char_id(view, name).ok().flatten().as_deref() == Some(id)
         })
         .map(|name| ModeLinkTarget {
             tool: "get_operator_basic_info",

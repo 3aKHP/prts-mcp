@@ -1,6 +1,7 @@
 //! Season metadata, rules, and equipment.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use super::{
     clean_optional, clean_text, deserialize_null_default, nonempty, Season, SeasonMount, StringList,
@@ -11,6 +12,17 @@ use super::{
 pub(super) struct Bond {
     #[serde(skip_deserializing)]
     bond_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) chess_id_list: StringList,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    active_param_list: StringList,
+    active_condition_template: Option<String>,
+    #[serde(skip_deserializing)]
+    pub(super) members: BTreeMap<String, String>,
+    #[serde(skip_deserializing)]
+    phase_counts: Vec<i64>,
+    #[serde(skip_deserializing)]
+    effect_parameters: BTreeMap<String, f64>,
     #[serde(skip_serializing)]
     name: Option<String>,
     desc: Option<String>,
@@ -42,6 +54,9 @@ pub(super) struct Trap {
     effect_id: Option<String>,
     give_bond_id: Option<String>,
     can_give_bond: Option<bool>,
+    can_fuse: Option<bool>,
+    fuse_with: Option<String>,
+    fuse_result: Option<String>,
     item_type: Option<String>,
     #[serde(skip_deserializing)]
     effect_desc: Option<String>,
@@ -86,9 +101,109 @@ pub(super) struct Mode {
     active_bond_id_list: StringList,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Parameters {
+    bond_phase_count_list: Option<serde_json::Value>,
+    desc_param_infos: Option<serde_json::Value>,
+}
+
+// Some exporters encode empty arrays as objects. Keep only numeric parameters
+// explicitly referenced by the description and unambiguous in the buff rows.
+impl Parameters {
+    fn apply(&self, bond: &mut Bond, buffs: Option<&serde_json::Value>) {
+        use serde_json::Value;
+        bond.phase_counts = self
+            .bond_phase_count_list
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .collect();
+        let Some(rows) = buffs.and_then(Value::as_array) else {
+            return;
+        };
+        for param in self
+            .desc_param_infos
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            for field in ["descParamBase", "descParamPerStack"] {
+                let Some(key) = param[field].as_str().filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                let mut found = rows
+                    .iter()
+                    .filter_map(|v| v["blackboard"].as_array())
+                    .flatten()
+                    .filter(|v| v["key"] == key);
+                let Some(first) = found.next() else { continue };
+                if found.next().is_some() || !first["valueStr"].is_null() {
+                    continue;
+                }
+                if let Some(n) = first["value"].as_f64() {
+                    bond.effect_parameters.insert(key.into(), n);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn prepare(season: &mut Season, links: &mut super::relations::Relations) {
+    for (id, row) in &mut season.bond_info_dict {
+        if let Some(effect) = row.effect_id.clone().as_ref() {
+            if let Some(params) = season.effect_desc_param_data_dict.get(effect) {
+                params.apply(row, season.effect_buff_info_data_dict.get(effect));
+            }
+            if season.effect_info_data_dict.contains_key(effect) {
+                links.add(("bonds", id), "effect", ("effects", effect), "盟约效果");
+            }
+        }
+    }
+    for (id, row) in &season.trap_chess_data_dict {
+        let src = ("traps", id.as_str());
+        for (relation, label, target) in [
+            ("upgrade", "进阶装备", &row.upgrade_chess_id),
+            ("fuse_with", "合成材料", &row.fuse_with),
+            ("fuse_result", "合成产物", &row.fuse_result),
+        ] {
+            if let Some(t) = target
+                .as_ref()
+                .filter(|t| season.trap_chess_data_dict.contains_key(*t))
+            {
+                links.add(src, relation, ("traps", t), label);
+            }
+        }
+        if let Some(t) = row
+            .give_bond_id
+            .as_ref()
+            .filter(|t| season.bond_info_dict.contains_key(*t))
+        {
+            links.add(src, "bond", ("bonds", t), "关联的盟约");
+        }
+        if let Some(t) = row
+            .effect_id
+            .as_ref()
+            .filter(|t| season.effect_info_data_dict.contains_key(*t))
+        {
+            links.add(src, "effect", ("effects", t), "装备效果");
+        }
+    }
+}
+
 pub(super) fn mount(mount: &mut SeasonMount<'_>, season: Season) -> Result<(), String> {
     let effects = season.effect_info_data_dict;
     let bonds = season.bond_info_dict;
+    for (bid, bond) in &bonds {
+        for (id, name) in &bond.members {
+            mount
+                .relations
+                .add(("bonds", bid), "member", ("operators", id), name);
+        }
+    }
 
     mount.mount_text(
         ("traps", "装备", "Equipment"),
@@ -117,7 +232,11 @@ pub(super) fn mount(mount: &mut SeasonMount<'_>, season: Season) -> Result<(), S
             append_field(&mut body, "购买价格", row.purchase_price);
             append_field(&mut body, "进阶装备", row.upgrade_chess_id.as_deref());
             append_field(&mut body, "进阶数量", row.upgrade_num);
-            append_field(&mut body, "装备时长", row.trap_duration);
+            append_field(&mut body, "装备时长", row.trap_duration.filter(|n| *n >= 0));
+            append_field(&mut body, "可赋予盟约", row.can_give_bond.map(yes_no));
+            append_field(&mut body, "可合成", row.can_fuse.map(yes_no));
+            append_field(&mut body, "合成材料", row.fuse_with.as_deref());
+            append_field(&mut body, "合成产物", row.fuse_result.as_deref());
             (name, body)
         },
     )?;
@@ -127,6 +246,20 @@ pub(super) fn mount(mount: &mut SeasonMount<'_>, season: Season) -> Result<(), S
         row.desc = clean_optional(row.desc.take());
         let mut body = row.desc.clone().unwrap_or_default();
         append_field(&mut body, "激活人数", row.active_count);
+        append_field(
+            &mut body,
+            "阶段阈值",
+            nonempty(Some(
+                &row.phase_counts
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、"),
+            )),
+        );
+        for (key, n) in &row.effect_parameters {
+            append_field(&mut body, key, Some(n));
+        }
         append_field(&mut body, "激活条件", row.active_condition.as_deref());
         append_field(&mut body, "激活类型", row.active_type.as_deref());
         append_field(&mut body, "权重", row.weight);

@@ -3,6 +3,7 @@
 mod categories;
 mod metadata;
 mod operators;
+mod relations;
 mod stages;
 
 use std::collections::BTreeMap;
@@ -57,6 +58,7 @@ impl ModeProvider for StrongholdProtocol {
                 .unwrap_or(MOUNT_NAME);
             let season_name = format!("{name} ({season_id})");
             let mut mount = SeasonMount {
+                relations: relations::Relations::default(),
                 dir: tree.root.add_dir(
                     &season_id,
                     &season_name,
@@ -133,6 +135,10 @@ struct Season {
     #[serde(skip)]
     version_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    effect_desc_param_data_dict: BTreeMap<String, categories::Parameters>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    effect_buff_info_data_dict: BTreeMap<String, serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     stage_datas_dict: BTreeMap<String, stages::StageData>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     bond_info_dict: BTreeMap<String, categories::Bond>,
@@ -162,6 +168,7 @@ impl Season {
         operator_names: &mut BTreeMap<String, Option<String>>,
         metadata: &metadata::Metadata,
     ) -> Result<(), String> {
+        categories::prepare(&mut self, &mut mount.relations);
         stages::mount(
             mount,
             std::mem::take(&mut self.stage_datas_dict),
@@ -174,7 +181,7 @@ impl Season {
 }
 
 // The upstream exporter also encodes empty arrays as empty objects.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(from = "SourceList")]
 struct StringList(Vec<String>);
 
@@ -223,6 +230,7 @@ impl<T: Serialize + Send + Sync> ModeEntry for TextEntry<T> {
 }
 
 struct SeasonMount<'a> {
+    relations: relations::Relations,
     dir: &'a mut ModeDirectory<Entry>,
     name: &'a str,
     records: &'a mut Vec<ModeSearchRecord>,
@@ -236,6 +244,7 @@ impl SeasonMount<'_> {
         english: &'static str,
     ) -> Result<CategoryMount<'_>, String> {
         Ok(CategoryMount {
+            relations: self.relations.take(id),
             dir: self.dir.add_dir(id, label, Some(english.into()))?,
             id,
             label,
@@ -265,6 +274,7 @@ impl SeasonMount<'_> {
 }
 
 struct CategoryMount<'a> {
+    relations: relations::CategoryRelations,
     dir: &'a mut ModeDirectory<Entry>,
     id: &'static str,
     label: &'static str,
@@ -281,7 +291,7 @@ impl CategoryMount<'_> {
         text: String,
         entry: impl ModeEntry + 'static,
     ) -> Result<(), String> {
-        self.add_with_terms(id, name, text, "", entry)
+        self.add_with_terms(id, name, text, None, entry)
     }
 
     fn add_with_terms(
@@ -289,7 +299,7 @@ impl CategoryMount<'_> {
         id: &str,
         name: String,
         text: String,
-        terms: &str,
+        terms: Option<&str>,
         entry: impl ModeEntry + 'static,
     ) -> Result<(), String> {
         let Self {
@@ -303,13 +313,10 @@ impl CategoryMount<'_> {
         } else {
             format!("{name} {id}")
         };
-        let mut search_text = format!(
-            "{MOUNT_NAME} {season} {label} {entry_terms} {text} {season} {MOUNT_NAME} {english}"
+        let indexed = terms.unwrap_or(&text);
+        let search_text = format!(
+            "{MOUNT_NAME} {season} {label} {entry_terms} {indexed} {season} {MOUNT_NAME} {english}"
         );
-        if !terms.is_empty() {
-            search_text.push(' ');
-            search_text.push_str(terms);
-        }
         self.records.push(ModeSearchRecord {
             path: self.dir.child_path(id),
             name: name.clone(),
@@ -318,7 +325,9 @@ impl CategoryMount<'_> {
             search_text,
             text,
         });
-        self.dir.add_entry(id, name, season.into(), Box::new(entry))
+        let entry: Entry = Box::new(entry);
+        let entry = relations::attach(entry, self.relations.remove(id).unwrap_or_default());
+        self.dir.add_entry(id, name, season.into(), entry)
     }
 }
 
