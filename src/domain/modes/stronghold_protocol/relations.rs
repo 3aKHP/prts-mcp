@@ -10,6 +10,7 @@ pub(super) struct Edge {
     category: &'static str,
     id: String,
     label: String,
+    resolved: bool,
 }
 pub(super) type CategoryRelations = BTreeMap<String, Vec<Edge>>;
 #[derive(Default)]
@@ -24,7 +25,11 @@ impl Relations {
         relation: &'static str,
         target: (&'static str, &str),
         label: &str,
+        resolved: bool,
     ) {
+        if target.1.trim().is_empty() {
+            return;
+        }
         let edges = self
             .0
             .entry(source.0)
@@ -36,6 +41,7 @@ impl Relations {
             category: target.0,
             id: target.1.into(),
             label: label.into(),
+            resolved,
         };
         if !edges.contains(&edge) {
             edges.push(edge);
@@ -64,7 +70,7 @@ impl ModeEntry for Linked {
                 e.relation,
                 &e.id,
                 Some(&e.label),
-                Some(ModeLinkTarget {
+                e.resolved.then(|| ModeLinkTarget {
                     tool: "get_mode_entry",
                     args: json!({"path":path}),
                 }),

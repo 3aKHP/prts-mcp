@@ -2368,7 +2368,8 @@ async fn stronghold_links_stay_in_season_and_resolve_elite_members() {
     let a = &mut table["activity"]["AUTOCHESS_SEASON"]["act1autochess"];
     a["charChessDataDict"]["shop_b"]["status"] = json!({"skillLevel":7,"charLevel":50});
     a["charShopChessDatas"]["shop_a"]["tmplId"] = json!("alt");
-    a["bondInfoDict"]["yanShip"]["chessIdList"] = json!(["shop_a", "shop_b"]);
+    a["bondInfoDict"]["yanShip"]["chessIdList"] = json!(["shop_b"]);
+    a["charChessDataDict"]["shop_a"]["bondIds"] = json!([]);
     a["effectDescParamDataDict"] = json!({"bondeffect_yan":{"bondPhaseCountList":[3,6],"descParamInfos":[{"descParamBase":"atk","descParamPerStack":"ambiguous"}]}});
     a["effectBuffInfoDataDict"] = json!({"bondeffect_yan":[{"blackboard":[{"key":"atk","value":0.25},{"key":"ambiguous","value":1},{"key":"ambiguous","value":2}]}]});
     a["trapChessDataDict"]["equip_a"]["canFuse"] = json!(true);
@@ -2388,6 +2389,12 @@ async fn stronghold_links_stay_in_season_and_resolve_elite_members() {
         assert_eq!(structured(&op)["elite"]["status"]["skill_level"], 7);
         assert_eq!(structured(&op)["tmpl_id"], "alt");
         assert!(content(&op).contains("精锐驻防效果"));
+        assert!(structured(&op)["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["target"]["args"]["path"]
+                == "/stronghold_protocol/act1autochess/bonds/yanShip"));
         let bond = stronghold_entry(&app, season, "bonds/yanShip").await;
         assert_eq!(structured(&bond)["phase_counts"], json!([3, 6]));
         assert!(content(&bond).contains("见行者"));
@@ -2395,6 +2402,13 @@ async fn stronghold_links_stay_in_season_and_resolve_elite_members() {
         let trap = stronghold_entry(&app, season, "traps/equip_a").await;
         assert!(!content(&trap).contains("时长：-1"));
         assert_eq!(structured(&trap)["fuse_result"], "missing");
+        assert!(structured(&trap)["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["relation"] == "fuse_result"
+                && l["target_id"] == "missing"
+                && l.get("target").is_none()));
         for (entry, relation) in [(&op, "garrison"), (&bond, "member"), (&trap, "fuse_with")] {
             let links = structured(entry)["links"].as_array().unwrap();
             assert!(links.iter().any(|l| l["relation"] == relation));

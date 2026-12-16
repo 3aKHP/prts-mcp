@@ -168,34 +168,41 @@ pub(super) fn mount(
         let op = ("operators", id.as_str());
         for row in std::iter::once(&chess).chain(elite.as_ref().map(|e| &e.chess)) {
             for gid in &row.garrison_ids.0 {
-                if season.garrison_data_dict.contains_key(gid) {
-                    let g = ("garrisons", gid.as_str());
-                    mount.relations.add(op, "garrison", g, "驻防特质");
-                    mount.relations.add(g, "chess", op, &name);
+                let g = ("garrisons", gid.as_str());
+                let exists = season.garrison_data_dict.contains_key(gid);
+                mount.relations.add(op, "garrison", g, "驻防特质", exists);
+                if exists {
+                    mount.relations.add(g, "chess", op, &name, true);
                     if let Some(cid) = char_id {
                         owners.entry(gid.clone()).or_default().insert(cid.into());
                     }
                 }
             }
             for bid in &row.bond_ids.0 {
-                if let Some(bond) = season.bond_info_dict.get_mut(bid) {
-                    mount.relations.add(
-                        op,
-                        "bond",
-                        ("bonds", bid),
-                        &bond.name().unwrap_or_else(|| bid.clone()),
-                    );
+                let bond = season.bond_info_dict.get_mut(bid);
+                if let Some(bond) = bond {
                     bond.members.insert(id.clone(), name.clone());
+                } else {
+                    mount.relations.add(op, "bond", ("bonds", bid), bid, false);
                 }
             }
         }
-        for key in std::iter::once(&id).chain(elite.as_ref().map(|e| &e.chess_id)) {
-            for bond in season
-                .bond_info_dict
-                .values_mut()
-                .filter(|b| b.chess_id_list.0.contains(key))
+        for (bid, bond) in &mut season.bond_info_dict {
+            if bond.chess_id_list.0.contains(&id)
+                || elite
+                    .as_ref()
+                    .is_some_and(|e| bond.chess_id_list.0.contains(&e.chess_id))
             {
                 bond.members.insert(id.clone(), name.clone());
+            }
+            if bond.members.contains_key(&id) {
+                mount.relations.add(
+                    op,
+                    "bond",
+                    ("bonds", bid),
+                    &bond.name().unwrap_or_else(|| bid.clone()),
+                    true,
+                );
             }
         }
         let entry = Operator {

@@ -158,9 +158,13 @@ pub(super) fn prepare(season: &mut Season, links: &mut super::relations::Relatio
             if let Some(params) = season.effect_desc_param_data_dict.get(effect) {
                 params.apply(row, season.effect_buff_info_data_dict.get(effect));
             }
-            if season.effect_info_data_dict.contains_key(effect) {
-                links.add(("bonds", id), "effect", ("effects", effect), "盟约效果");
-            }
+            links.add(
+                ("bonds", id),
+                "effect",
+                ("effects", effect),
+                "盟约效果",
+                season.effect_info_data_dict.contains_key(effect),
+            );
         }
     }
     for (id, row) in &season.trap_chess_data_dict {
@@ -170,26 +174,33 @@ pub(super) fn prepare(season: &mut Season, links: &mut super::relations::Relatio
             ("fuse_with", "合成材料", &row.fuse_with),
             ("fuse_result", "合成产物", &row.fuse_result),
         ] {
-            if let Some(t) = target
-                .as_ref()
-                .filter(|t| season.trap_chess_data_dict.contains_key(*t))
-            {
-                links.add(src, relation, ("traps", t), label);
+            if let Some(t) = target {
+                links.add(
+                    src,
+                    relation,
+                    ("traps", t),
+                    label,
+                    season.trap_chess_data_dict.contains_key(t),
+                );
             }
         }
-        if let Some(t) = row
-            .give_bond_id
-            .as_ref()
-            .filter(|t| season.bond_info_dict.contains_key(*t))
-        {
-            links.add(src, "bond", ("bonds", t), "关联的盟约");
+        if let Some(t) = &row.give_bond_id {
+            links.add(
+                src,
+                "bond",
+                ("bonds", t),
+                "关联的盟约",
+                season.bond_info_dict.contains_key(t),
+            );
         }
-        if let Some(t) = row
-            .effect_id
-            .as_ref()
-            .filter(|t| season.effect_info_data_dict.contains_key(*t))
-        {
-            links.add(src, "effect", ("effects", t), "装备效果");
+        if let Some(t) = &row.effect_id {
+            links.add(
+                src,
+                "effect",
+                ("effects", t),
+                "装备效果",
+                season.effect_info_data_dict.contains_key(t),
+            );
         }
     }
 }
@@ -201,7 +212,7 @@ pub(super) fn mount(mount: &mut SeasonMount<'_>, season: Season) -> Result<(), S
         for (id, name) in &bond.members {
             mount
                 .relations
-                .add(("bonds", bid), "member", ("operators", id), name);
+                .add(("bonds", bid), "member", ("operators", id), name, true);
         }
     }
 
