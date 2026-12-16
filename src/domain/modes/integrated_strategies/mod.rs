@@ -78,7 +78,7 @@ impl ModeProvider for IntegratedStrategies {
                     std::mem::take(&mut details.archive_comp.copper),
                 )?;
             }
-            details.mount_shared(&mut mount)?;
+            details.mount_shared(&mut mount, view)?;
         }
         tree.records.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(Some(Arc::new(tree)))
@@ -124,7 +124,7 @@ struct TopicDetails {
 }
 
 impl TopicDetails {
-    fn mount_shared(self, topic: &mut TopicMount<'_>) -> Result<(), String> {
+    fn mount_shared(self, topic: &mut TopicMount<'_>, view: &DataView) -> Result<(), String> {
         items::mount(
             topic,
             self.items,
@@ -133,7 +133,7 @@ impl TopicDetails {
             self.band_ref,
         )?;
         ending::mount(topic, self.endings, self.archive_comp.endbook)?;
-        monthly_squad::mount(topic, self.month_squad, self.archive_comp.chat)?;
+        monthly_squad::mount(topic, self.month_squad, self.archive_comp.chat, view)?;
         scene::mount(topic, self.choice_scenes, self.choices)?;
         difficulty::mount(topic, self.difficulties)
     }

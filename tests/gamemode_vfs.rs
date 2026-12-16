@@ -2427,3 +2427,40 @@ async fn stronghold_links_stay_in_season_and_resolve_elite_members() {
         }
     }
 }
+
+#[tokio::test]
+async fn notes_and_members_find_their_parent_even_without_story_data() {
+    let mut source = roguelike();
+    source["details"]["rogue_3"]["monthSquad"] = json!({"m":{
+ "id":"m","teamName":"年长与新生","teamSubName":"故人","teamChars":[{"teamCharId":"char_a"},{"teamCharId":"char_missing"}]}});
+    let fixture = Fixture::new(
+        &[
+            (ROGUE_TABLE, &source.to_string()),
+            (CHARACTER_TABLE, r#"{"char_a":{"name":"帕拉斯"}}"#),
+        ],
+        &[],
+    );
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        for (pattern, path) in [
+            ("十字路口", MIZUKI_ENDING),
+            ("note_2", MIZUKI_ENDING),
+            ("帕拉斯", "/integrated_strategies/rogue_3/monthly_squad/m"),
+            ("故人", "/integrated_strategies/rogue_3/monthly_squad/m"),
+            (
+                "char_missing",
+                "/integrated_strategies/rogue_3/monthly_squad/m",
+            ),
+        ] {
+            let prefix = path.rsplit_once('/').unwrap().0;
+            let result = call(
+                &app,
+                "search",
+                json!({"scope":"modes","pattern":pattern,"path_prefix":prefix}),
+            )
+            .await;
+            assert_eq!(paths(&structured(&result)["results"]), [path], "{pattern}");
+            assert!(content(&result).contains(pattern));
+        }
+    }
+}

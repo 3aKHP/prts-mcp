@@ -10,6 +10,7 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ### Added
 
+- Browse Integrated Strategies and Stronghold Protocol with `list_modes` and `get_mode_entry`. Use `search(scope="modes")` with an optional `path_prefix` to find entries, including endings by note title and monthly squads by member.
 - Stronghold Protocol entries now compare base and elite operators and link to season-specific traits, bond members, equipment recipes and effects.
 - Stronghold Protocol now shows per-mode boss HP, verified handbook links, strategy owners and restrictions, and versioned season metadata.
 - Add post-quantum encrypted diagnostic context support (`issue-seal` / `private-context:v1`) for public GitHub Issues, including the repository key manifest (`.github/issue-seal.json`), canonical `age` public key (`.github/private-context.pub`), offline GitHub Pages encryptor (`.github/pages/seal/`), CI consistency checks, and `ADR-0025`.
