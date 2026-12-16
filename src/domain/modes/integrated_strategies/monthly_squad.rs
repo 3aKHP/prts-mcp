@@ -1,6 +1,7 @@
 //! Monthly squads and direct links to operators and archived conversations.
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,6 +31,8 @@ pub(super) struct MonthlySquad {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TeamChar {
+    #[serde(skip)]
+    name: Option<String>,
     team_char_id: String,
 }
 
@@ -64,15 +67,39 @@ pub(super) fn mount(
     topic: &mut TopicMount<'_>,
     squads: BTreeMap<String, MonthlySquad>,
     archive: ChatArchive,
+    view: &DataView,
 ) -> Result<(), String> {
     if squads.is_empty() {
         return Ok(());
     }
     let mut dir = topic.category("monthly_squad", "月度小队", Some("Monthly Squad"))?;
-    for squad in squads.into_values() {
+    for mut squad in squads.into_values() {
         let id = squad.id.clone();
         let name = squad.team_name.clone();
-        let description = squad.team_des.clone();
+        let mut description = squad.team_des.clone().unwrap_or_default();
+        if let Some(subtitle) = squad
+            .team_sub_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let _ = write!(description, " · {subtitle}");
+        }
+        for member in &mut squad.team_chars {
+            let id = &member.team_char_id;
+            member.name = character_for(view, Some(id)).ok().and_then(|chars| {
+                chars
+                    .get(id)?
+                    .get("name")?
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            });
+            if let Some(label) = &member.name {
+                let _ = write!(description, " · {label} ({id})");
+            } else {
+                let _ = write!(description, " · {id}");
+            }
+        }
         let chats = squad
             .chat_id
             .as_ref()
@@ -82,7 +109,7 @@ pub(super) fn mount(
         dir.add_entry(
             &id,
             &name,
-            description.as_deref(),
+            Some(description.trim_start_matches(" · ")),
             RoguelikeEntry::MonthlySquad(MonthlySquadEntry { squad, chats }),
         )?;
     }
@@ -104,7 +131,7 @@ impl MonthlySquadEntry {
         append_text(&mut body, "描述", squad.team_des.as_deref());
         append_text(&mut body, "区域", squad.zone_id.as_deref());
 
-        let mut links = operator_links(view, &operators);
+        let mut links = operator_links(view, &squad.team_chars);
         if !self.chats.is_empty() {
             let store = view.story_store();
             append_heading(&mut body, "小队通讯");
@@ -149,17 +176,17 @@ impl MonthlySquadEntry {
     }
 }
 
-fn operator_links(view: &DataView, operators: &[&str]) -> Vec<ModeLink> {
+fn operator_links(view: &DataView, operators: &[TeamChar]) -> Vec<ModeLink> {
     operators
         .iter()
-        .map(|&id| {
-            let character = character_for(view, Some(id)).ok();
-            let name = character
-                .as_ref()
-                .and_then(|character| character.get(id)?.get("name")?.as_str())
-                .filter(|name| !name.trim().is_empty());
+        .map(|member| {
+            let id = member.team_char_id.as_str();
+            let name = member.name.as_deref();
             let target = name
-                .filter(|name| matches!(resolve_char_id(view, name), Ok(Some(_))))
+                .filter(|name| {
+                    id.starts_with("char_")
+                        && resolve_char_id(view, name).ok().flatten().as_deref() == Some(id)
+                })
                 .map(|name| ModeLinkTarget {
                     tool: "get_operator_basic_info",
                     args: json!({"name": name}),

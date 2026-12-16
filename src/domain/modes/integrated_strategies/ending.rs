@@ -75,12 +75,18 @@ pub(super) fn mount(
     for ending in endings.into_values() {
         let id = ending.id.clone();
         let name = ending.name.clone();
-        let desc = ending.desc.clone();
+        let endbook = endbooks.remove(&id);
+        let mut desc = ending.desc.clone().unwrap_or_default();
+        if let Some(book) = &endbook {
+            for note in &book.endbook_items {
+                let _ = write!(desc, " · 手记 {} ({})", note.name, note.id);
+            }
+        }
         dir.add_entry(
             &id,
             &name,
-            desc.as_deref(),
-            RoguelikeEntry::Ending(ending, endbooks.remove(&id)),
+            Some(desc.trim_start_matches(" · ")),
+            RoguelikeEntry::Ending(ending, endbook),
         )?;
     }
     Ok(())
