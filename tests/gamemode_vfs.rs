@@ -2300,3 +2300,58 @@ async fn theme_module_search_indexes_aliases_categories_and_cleaned_text() {
         }
     }
 }
+
+#[tokio::test]
+async fn versioned_season_joins_metadata_and_checks_enemy_identity() {
+    let table = json!({
+    "autoChessData":{
+    "versionInfoDict":{"V3_1":{"versionId":"V3_1","activityId":"act3","seasonName":"规程","startTime":12}},
+    "bandDataDict":{"b":{"bandName":"阿米娅","unlockDesc":"通关"}},
+    "bossInfoDict":{"a":{"enemyId":"combat","handbookEnemyId":"e1"},"b":{"handbookEnemyId":"e2"},"unused":{"enemyId":"x"}}},
+    "activity":{"AUTOCHESS":{"act3":{"V3_1":{
+    "bossInfoDict":{"a":{"bloodDataDict":{"m":123,"unknown":0}},"b":{}},
+    "modeDataDict":{"m":{"name":"极速","difficulty":2,"inactiveBondIdList":["x"]}},
+    "bandDataListDict":{"b":{"inactiveModeIdList":["m"],"effectId":"s","masterVictorCount":6}},
+    "effectInfoDataDict":{"s":{"effectName":"众志合一"}}
+    }}}}});
+    let fixture = Fixture::new(
+        &[
+            (ACTIVITY_TABLE, &table.to_string()),
+            (
+                "enemy_handbook_table.json",
+                r#"{"enemyData":{"e1":{"enemyId":"e1","name":"同名"},"e2":{"enemyId":"e2","name":"同名"}}}"#,
+            ),
+        ],
+        &[],
+    );
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let boss = stronghold_entry(&app, "act3", "bosses/a").await;
+        let row = structured(&boss);
+        assert_eq!(row["name"], "同名");
+        assert_eq!(row["enemy_id"], "combat");
+        assert_eq!(row["blood_data_dict"], json!({"m":123,"unknown":0}));
+        assert!(content(&boss).contains("极速"));
+        assert_eq!(row["links"][0]["target_id"], "e1");
+        assert!(row["links"][0]["target"].is_null());
+        let second = stronghold_entry(&app, "act3", "bosses/b").await;
+        assert_eq!(
+            structured(&second)["links"][0]["target"]["tool"],
+            "get_enemy_info"
+        );
+        let mode = stronghold_entry(&app, "act3", "modes/m").await;
+        assert_eq!(structured(&mode)["difficulty"], 2);
+        let band = stronghold_entry(&app, "act3", "bands/b").await;
+        assert_eq!(structured(&band)["band_name"], "阿米娅");
+        assert!(content(&band).contains("极速"));
+        for pattern in ["阿米娅", "众志合一"] {
+            let result=call(&app,"search",json!({"scope":"modes","pattern":pattern,"path_prefix":"/stronghold_protocol/act3/bands"})).await;
+            assert_eq!(structured(&result)["total"], 1);
+        }
+        let listing = call(&app, "list_modes", json!({"path":"/stronghold_protocol"})).await;
+        assert!(structured(&listing)["items"][0]["subtitle"]
+            .as_str()
+            .unwrap()
+            .contains("V3_1"));
+    }
+}
