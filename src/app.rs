@@ -373,16 +373,16 @@ impl App {
 
     /// Background sync tasks (startup cycle + retries + periodic loop).
     /// Spawned on the ambient runtime; cancelled when the process exits.
-    fn sync_coordinator(&self) -> Arc<Coordinator> {
+    fn sync_coordinator(&self) -> std::io::Result<Arc<Coordinator>> {
         let transport = Arc::new(
             ReqwestTransport::with_network(
                 self.config.github_mirrors.clone(),
                 self.config.github_token.clone(),
                 &self.config.network,
             )
-            .expect("validated network configuration"),
+            .map_err(std::io::Error::other)?,
         );
-        Coordinator::new(Arc::clone(&self.config), transport)
+        Ok(Coordinator::new(Arc::clone(&self.config), transport))
     }
 
     pub fn run_http(self) -> std::io::Result<()> {
@@ -403,7 +403,7 @@ impl App {
         let signal = Arc::new(std::sync::atomic::AtomicI32::new(0));
         let reason = signal.clone();
         let result = runtime.block_on(async move {
-            let jobs = self.sync_coordinator();
+            let jobs = self.sync_coordinator()?;
             let _control = self.start_control("http", jobs.clone()).await?;
             let ready = _control
                 .as_ref()
@@ -503,7 +503,13 @@ impl App {
         let signal = Arc::new(std::sync::atomic::AtomicI32::new(0));
         let reason = signal.clone();
         let result = runtime.block_on(async move {
-            let jobs = self.sync_coordinator();
+            let jobs = match self.sync_coordinator() {
+                Ok(jobs) => jobs,
+                Err(error) => {
+                    crate::log_err(&error.to_string());
+                    return 1;
+                }
+            };
             let _control = match self.start_control("stdio", jobs.clone()).await {
                 Ok(task) => task,
                 Err(error) => {

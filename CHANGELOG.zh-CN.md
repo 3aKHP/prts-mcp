@@ -13,6 +13,10 @@
 - 为公开 GitHub Issue 新增后量子加密诊断块支持（`issue-seal` / `private-context:v1`），提供仓库公钥清单（`.github/issue-seal.json`）、标准 `age` 公钥（`.github/private-context.pub`）、离线 GitHub Pages 加密页（`.github/pages/seal/`）、CI 一致性校验与 `ADR-0025`。
 - 补齐结构化 GitHub Issue 模板（`.github/ISSUE_TEMPLATE/`，涵盖缺陷报告、功能提案、备忘与安全报告引导）及 Pull Request 模板（`.github/pull_request_template.md` 与 `.github/PULL_REQUEST_TEMPLATE/release.md`）。
 
+### 安全
+
+- 查询 GitHub Release 列表时，仅向 `api.github.com` 发送的每页首个请求携带 `GITHUB_TOKEN`。重定向、镜像、清单及资产下载请求不再携带该令牌。加载配置时拒绝包含空白、不可打印字符或非 ASCII 字符的令牌。
+
 ## [3.2.5] - 2026-12-03
 
 **3.2.x 收官纪念版（利刃所指）**：本版本为 3.2 系列稳定化收官与跨渠道验收里程碑（版本号致敬明日方舟社区第五届仙术杯「利刃所指 · 325」经典名场面），完整覆盖 GitHub 原生归档、npm、PyPI、crates.io 与 GHCR 五条发行渠道。

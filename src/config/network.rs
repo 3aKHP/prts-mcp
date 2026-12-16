@@ -182,13 +182,16 @@ mod tests {
             let request = String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase();
             assert!(request.starts_with("get http://fixture.invalid/data "));
             assert!(request.contains(&expected));
+            assert!(!request.contains("fixture-token"));
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                 .await
                 .unwrap();
         });
         let cfg = settings(&[("HTTP_PROXY", &proxy)]);
-        let client = ReqwestTransport::with_network(vec![], None, &cfg).unwrap();
+        let client =
+            ReqwestTransport::with_network(vec![], Some("fixture-token".parse().unwrap()), &cfg)
+                .unwrap();
         client
             .fetch_json("http://fixture.invalid/data", 3000)
             .await

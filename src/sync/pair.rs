@@ -499,9 +499,6 @@ mod tests {
         fn mirrors(&self) -> Vec<String> {
             vec![]
         }
-        fn github_headers(&self) -> Vec<(String, String)> {
-            vec![]
-        }
     }
 
     fn activate_generation(specs: (&ReleaseArchiveSpec, &ReleaseArchiveSpec), generation: &str) {
@@ -865,9 +862,6 @@ mod tests {
                 ))
             }
             fn mirrors(&self) -> Vec<String> {
-                vec![]
-            }
-            fn github_headers(&self) -> Vec<(String, String)> {
                 vec![]
             }
         }

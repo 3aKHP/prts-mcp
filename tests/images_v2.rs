@@ -105,9 +105,6 @@ impl Transport for World {
     fn mirrors(&self) -> Vec<String> {
         vec![]
     }
-    fn github_headers(&self) -> Vec<(String, String)> {
-        vec![]
-    }
 }
 struct Temp(PathBuf);
 impl Temp {

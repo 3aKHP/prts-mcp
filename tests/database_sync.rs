@@ -104,9 +104,6 @@ impl Transport for Fake {
     fn mirrors(&self) -> Vec<String> {
         vec![]
     }
-    fn github_headers(&self) -> Vec<(String, String)> {
-        vec![]
-    }
 }
 struct Temp(PathBuf);
 impl Drop for Temp {

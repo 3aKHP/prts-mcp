@@ -110,12 +110,6 @@ impl Configuration {
         if restart && !changes.iter().any(|v| v["action"] == "restart") {
             changes.push(json!({"key":"derived_configuration","action":"restart"}));
         }
-        // Reject malformed auth and mirror URLs without reporting secret text.
-        if candidate.config.github_token.as_ref().is_some_and(|token| {
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).is_err()
-        }) {
-            return Err("GITHUB_TOKEN 不能用作 HTTP 请求头".into());
-        }
         for mirror in &candidate.config.github_mirrors {
             let url =
                 reqwest::Url::parse(mirror).map_err(|_| "GITHUB_MIRRORS 必须为有效 HTTP(S) URL")?;
@@ -214,10 +208,13 @@ mod tests {
         assert!(!diff.to_string().contains("secret"));
         assert_eq!(configuration.evaluate(Some(1)).unwrap()["revision"], 2);
         assert_eq!(
-            jobs.snapshot().config.github_token.as_deref(),
-            Some("new-secret")
+            jobs.snapshot().config.github_token,
+            Some("new-secret".parse().unwrap())
         );
-        assert_eq!(active.config.github_token.as_deref(), Some("old-secret"));
+        assert_eq!(
+            active.config.github_token,
+            Some("old-secret".parse().unwrap())
+        );
         assert!(!Arc::ptr_eq(&active.transport, &jobs.snapshot().transport));
         assert!(configuration.evaluate(Some(1)).is_err());
         fixture.write("GITHUB_TOKEN='third-secret'\nPORT=1234\n");
@@ -227,13 +224,26 @@ mod tests {
         );
         assert!(configuration.evaluate(Some(2)).is_err());
         assert_eq!(
-            jobs.snapshot().config.github_token.as_deref(),
-            Some("new-secret")
+            jobs.snapshot().config.github_token,
+            Some("new-secret".parse().unwrap())
         );
         assert_eq!(configuration.show()["revision"], 2);
         fixture.write("GITHUB_TOKEN='third-secret'\nGITHUB_MIRRORS='not a url'\n");
         assert!(configuration.evaluate(Some(2)).is_err());
         assert_eq!(jobs.snapshot().revision, 2);
+        fixture.write("GITHUB_TOKEN='invalid secret'\n");
+        let err = configuration.evaluate(Some(2)).unwrap_err();
+        assert!(err.contains("GITHUB_TOKEN") && !err.contains("secret"));
+        assert_eq!(jobs.snapshot().revision, 2);
+        let before_removal = jobs.snapshot();
+        fixture.write("GITHUB_TOKEN=''\n");
+        configuration.evaluate(Some(2)).unwrap();
+        assert!(jobs.snapshot().config.github_token.is_none());
+        assert!(before_removal.config.github_token.is_some());
+        assert!(!Arc::ptr_eq(
+            &before_removal.transport,
+            &jobs.snapshot().transport
+        ));
     }
     #[tokio::test]
     async fn environment_arguments_and_derived_startup_policy_are_preserved() {
@@ -247,8 +257,8 @@ mod tests {
         assert_eq!(configuration.evaluate(None).unwrap()["changes"], json!([]));
         configuration.evaluate(Some(1)).unwrap();
         assert_eq!(
-            jobs.snapshot().config.github_token.as_deref(),
-            Some("env-secret")
+            jobs.snapshot().config.github_token,
+            Some("env-secret".parse().unwrap())
         );
         assert_eq!(jobs.snapshot().config.auto_sync_interval_ms, 120000);
         // Same displayed backend, different fallback and sync policy.
