@@ -281,6 +281,17 @@ impl CategoryMount<'_> {
         text: String,
         entry: impl ModeEntry + 'static,
     ) -> Result<(), String> {
+        self.add_with_terms(id, name, text, "", entry)
+    }
+
+    fn add_with_terms(
+        &mut self,
+        id: &str,
+        name: String,
+        text: String,
+        terms: &str,
+        entry: impl ModeEntry + 'static,
+    ) -> Result<(), String> {
         let Self {
             season,
             label,
@@ -292,14 +303,19 @@ impl CategoryMount<'_> {
         } else {
             format!("{name} {id}")
         };
+        let mut search_text = format!(
+            "{MOUNT_NAME} {season} {label} {entry_terms} {text} {season} {MOUNT_NAME} {english}"
+        );
+        if !terms.is_empty() {
+            search_text.push(' ');
+            search_text.push_str(terms);
+        }
         self.records.push(ModeSearchRecord {
             path: self.dir.child_path(id),
             name: name.clone(),
             topic: season.into(),
             category: self.id,
-            search_text: format!(
-                "{MOUNT_NAME} {season} {label} {entry_terms} {text} {season} {MOUNT_NAME} {english}"
-            ),
+            search_text,
             text,
         });
         self.dir.add_entry(id, name, season.into(), Box::new(entry))

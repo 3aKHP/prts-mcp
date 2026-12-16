@@ -2305,7 +2305,7 @@ async fn theme_module_search_indexes_aliases_categories_and_cleaned_text() {
 async fn versioned_season_joins_metadata_and_checks_enemy_identity() {
     let table = json!({
     "autoChessData":{
-    "versionInfoDict":{"V3_1":{"versionId":"V3_1","activityId":"act3","seasonName":"规程","startTime":12}},
+    "versionInfoDict":{"V3_1":{"versionId":"V3_1","activityId":"act3","seasonName":"规程","startTime":12,"endTime":34}},
     "bandDataDict":{"b":{"bandName":"阿米娅","unlockDesc":"通关"}},
     "bossInfoDict":{"a":{"enemyId":"combat","handbookEnemyId":"e1"},"b":{"handbookEnemyId":"e2"},"unused":{"enemyId":"x"}}},
     "activity":{"AUTOCHESS":{"act3":{"V3_1":{
@@ -2332,6 +2332,12 @@ async fn versioned_season_joins_metadata_and_checks_enemy_identity() {
         assert_eq!(row["enemy_id"], "combat");
         assert_eq!(row["blood_data_dict"], json!({"m":123,"unknown":0}));
         assert!(content(&boss).contains("极速"));
+        let hits=call(&app,"search",json!({"scope":"modes","path_prefix":"/stronghold_protocol/act3/bosses","pattern":"极速.*123"})).await;
+        assert_eq!(structured(&hits)["total"], 1);
+        assert!(!structured(&hits)["results"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("123"));
         assert_eq!(row["links"][0]["target_id"], "e1");
         assert!(row["links"][0]["target"].is_null());
         let second = stronghold_entry(&app, "act3", "bosses/b").await;
@@ -2352,6 +2358,6 @@ async fn versioned_season_joins_metadata_and_checks_enemy_identity() {
         assert!(structured(&listing)["items"][0]["subtitle"]
             .as_str()
             .unwrap()
-            .contains("V3_1"));
+            .contains("V3_1 · 规程 · Unix 12–34"));
     }
 }

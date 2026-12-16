@@ -193,7 +193,8 @@ impl Metadata {
                 nonempty(info.get("name")?.as_str()).map(str::to_owned)
             });
             append_field(&mut body, "战斗敌人", row.enemy_id.as_deref());
-            let text = search_summary(&body);
+            // Index all HP rows without copying the full table into each search result.
+            let summary_end = body.len();
             let mut hp: Vec<_> = row.blood_data_dict.iter().collect();
             hp.sort_by_key(|(key, _)| {
                 season
@@ -205,10 +206,11 @@ impl Metadata {
             for (key, value) in hp {
                 append_field(&mut body, &mode_label(season, key), Some(value));
             }
-            dir.add(
+            dir.add_with_terms(
                 &id,
                 name.clone().unwrap_or_else(|| id.clone()),
-                text,
+                search_summary(&body[..summary_end]),
+                &search_summary(&body[summary_end..]),
                 BossEntry { row, body, name },
             )?;
         }
