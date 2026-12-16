@@ -210,7 +210,7 @@ impl Metadata {
                 &id,
                 name.clone().unwrap_or_else(|| id.clone()),
                 search_summary(&body[..summary_end]),
-                &search_summary(&body[summary_end..]),
+                Some(&search_summary(&body)),
                 BossEntry { row, body, name },
             )?;
         }

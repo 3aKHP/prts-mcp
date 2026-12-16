@@ -1413,10 +1413,10 @@ async fn stronghold_verifies_operator_and_garrison_links_and_search_round_trips(
         assert_eq!(operator["golden_chess_id"], "shop_b");
         assert!(content(&result).contains("等阶 2"));
         assert_eq!(
-            operator["links"],
-            json!([{
+            operator["links"][0],
+            json!({
                 "tier":"direct","relation":"operator","label":"见行者","target_id":"char_test","target":target
-            }])
+            })
         );
         let base = call(&app, "get_operator_basic_info", target["args"].clone()).await;
         assert_eq!(structured(&base)["name"], "见行者");
@@ -1434,7 +1434,7 @@ async fn stronghold_verifies_operator_and_garrison_links_and_search_round_trips(
         assert_eq!(data["links"][2]["label"], "测试召唤物");
         assert!(data["links"][2].get("target").is_none());
         let elite = stronghold_entry(&app, season, "garrisons/garrison_b").await;
-        assert_eq!(structured(&elite)["links"], operator["links"]);
+        assert_eq!(structured(&elite)["links"][0], operator["links"][0]);
 
         for (id, name, target_id) in [
             ("shop_missing", "char_missing", Some("char_missing")),
@@ -1456,7 +1456,7 @@ async fn stronghold_verifies_operator_and_garrison_links_and_search_round_trips(
 
         let cached_datasets = app.snapshot().datasets.len();
         for (pattern, total) in [
-            ("见行者", 4),
+            ("见行者", 8),
             ("炎.*干员", 12),
             (
                 "卫戍协议.*act1autochess.*策略.*重点监护.*攻击力提升.*Strategies",
@@ -2359,5 +2359,71 @@ async fn versioned_season_joins_metadata_and_checks_enemy_identity() {
             .as_str()
             .unwrap()
             .contains("V3_1 · 规程 · Unix 12–34"));
+    }
+}
+
+#[tokio::test]
+async fn stronghold_links_stay_in_season_and_resolve_elite_members() {
+    let mut table = stronghold_categories();
+    let a = &mut table["activity"]["AUTOCHESS_SEASON"]["act1autochess"];
+    a["charChessDataDict"]["shop_b"]["status"] = json!({"skillLevel":7,"charLevel":50});
+    a["charShopChessDatas"]["shop_a"]["tmplId"] = json!("alt");
+    a["bondInfoDict"]["yanShip"]["chessIdList"] = json!(["shop_b"]);
+    a["charChessDataDict"]["shop_a"]["bondIds"] = json!([]);
+    a["effectDescParamDataDict"] = json!({"bondeffect_yan":{"bondPhaseCountList":[3,6],"descParamInfos":[{"descParamBase":"atk","descParamPerStack":"ambiguous"}]}});
+    a["effectBuffInfoDataDict"] = json!({"bondeffect_yan":[{"blackboard":[{"key":"atk","value":0.25},{"key":"ambiguous","value":1},{"key":"ambiguous","value":2}]}]});
+    a["trapChessDataDict"]["equip_a"]["canFuse"] = json!(true);
+    a["trapChessDataDict"]["equip_a"]["fuseWith"] = json!("equip_b");
+    a["trapChessDataDict"]["equip_a"]["fuseResult"] = json!("missing");
+    let fixture = Fixture::new(
+        &[
+            (ACTIVITY_TABLE, &table.to_string()),
+            (CHARACTER_TABLE, r#"{"char_test":{"name":"见行者"}}"#),
+        ],
+        &[],
+    );
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let season = "act1autochess";
+        let op = stronghold_entry(&app, season, "operators/shop_a").await;
+        assert_eq!(structured(&op)["elite"]["status"]["skill_level"], 7);
+        assert_eq!(structured(&op)["tmpl_id"], "alt");
+        assert!(content(&op).contains("精锐驻防效果"));
+        assert!(structured(&op)["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["target"]["args"]["path"]
+                == "/stronghold_protocol/act1autochess/bonds/yanShip"));
+        let bond = stronghold_entry(&app, season, "bonds/yanShip").await;
+        assert_eq!(structured(&bond)["phase_counts"], json!([3, 6]));
+        assert!(content(&bond).contains("见行者"));
+        assert_eq!(structured(&bond)["effect_parameters"], json!({"atk":0.25}));
+        let trap = stronghold_entry(&app, season, "traps/equip_a").await;
+        assert!(!content(&trap).contains("时长：-1"));
+        assert_eq!(structured(&trap)["fuse_result"], "missing");
+        assert!(structured(&trap)["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["relation"] == "fuse_result"
+                && l["target_id"] == "missing"
+                && l.get("target").is_none()));
+        for (entry, relation) in [(&op, "garrison"), (&bond, "member"), (&trap, "fuse_with")] {
+            let links = structured(entry)["links"].as_array().unwrap();
+            assert!(links.iter().any(|l| l["relation"] == relation));
+            for l in links
+                .iter()
+                .filter(|l| l["target"]["tool"] == "get_mode_entry")
+            {
+                let args = &l["target"]["args"];
+                assert!(args["path"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("/stronghold_protocol/act1autochess/"));
+                let result = call(&app, "get_mode_entry", args.clone()).await;
+                assert_eq!(structured(&result)["path"], args["path"]);
+            }
+        }
     }
 }
