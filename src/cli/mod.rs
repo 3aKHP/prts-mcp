@@ -357,7 +357,9 @@ fn execute(cli: &Cli) -> Result<(Option<Value>, i32), error::Failure> {
             let mut report = inspect::local_doctor(&loaded.config);
             if *network {
                 let runtime = tokio::runtime::Runtime::new().map_err(error::Failure::operation)?;
-                let checks = runtime.block_on(data::network(&loaded.config));
+                let checks = runtime
+                    .block_on(data::network(&loaded.config))
+                    .map_err(error::Failure::operation)?;
                 report["checks"]
                     .as_array_mut()
                     .expect("doctor checks")

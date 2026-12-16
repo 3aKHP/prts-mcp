@@ -35,8 +35,7 @@ pub async fn sync(
         cfg.github_mirrors.clone(),
         cfg.github_token.clone(),
         &cfg.network,
-    )
-    .expect("validated network configuration");
+    )?;
     // Do not drop the sync future on a signal: active blocking publishers retain
     // their locks until completion; cancelled network calls unwind normal cleanup.
     let result = crate::sync::once::run(cfg, target, &transport, control.clone()).await;
@@ -49,14 +48,13 @@ pub async fn sync(
         code,
     ))
 }
-pub async fn network(cfg: &RuntimeConfig) -> Vec<Value> {
+pub async fn network(cfg: &RuntimeConfig) -> Result<Vec<Value>, String> {
     use crate::wiki::client::{ReqwestWikiTransport, WikiTransport};
     let t = ReqwestTransport::with_network(
         cfg.github_mirrors.clone(),
         cfg.github_token.clone(),
         &cfg.network,
-    )
-    .expect("validated network configuration");
+    )?;
     let wiki = ReqwestWikiTransport::with_network(&cfg.network);
     let limit = std::time::Duration::from_secs(5);
     let params = [
@@ -67,18 +65,13 @@ pub async fn network(cfg: &RuntimeConfig) -> Vec<Value> {
     let (source, wiki) = tokio::join!(
         tokio::time::timeout(
             limit,
-            crate::sync::discovery::list_releases(
-                &t,
-                cfg.data_source.owner(),
-                cfg.data_source.repo(),
-                5000
-            )
+            crate::sync::discovery::list_releases(&t, &cfg.data_source, 5000)
         ),
         tokio::time::timeout(limit, wiki.get(&params))
     );
     let source = matches!(source, Ok(Some(_)));
     let wiki = matches!(wiki, Ok(Ok(_)));
-    [("source_network", source), ("wiki_network", wiki)]
+    Ok([("source_network", source), ("wiki_network", wiki)]
         .into_iter()
         .map(|(name, ok)| {
             super::inspect::check(
@@ -92,5 +85,5 @@ pub async fn network(cfg: &RuntimeConfig) -> Vec<Value> {
                 None,
             )
         })
-        .collect()
+        .collect())
 }

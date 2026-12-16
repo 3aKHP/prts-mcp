@@ -23,6 +23,30 @@ impl Drop for Fixture {
     }
 }
 #[test]
+fn malformed_github_token_fails_before_network_and_is_redacted() {
+    let f = Fixture::new();
+    for args in [
+        ["config", "validate"],
+        ["doctor", "--network"],
+        ["data", "sync"],
+    ] {
+        let output = f
+            .command()
+            .env("GITHUB_TOKEN", "secret-needle\r\nBroken")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(message.contains("GITHUB_TOKEN"));
+        assert!(!message.contains("secret-needle"));
+    }
+}
+#[test]
 fn help_ignores_bad_configuration_and_never_initializes_data() {
     let f = Fixture::new();
     let o = f

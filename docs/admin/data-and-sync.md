@@ -101,7 +101,7 @@ PRTS-MCP 运行依赖两类外部数据源：
 
 | 配置项 | 作用与配置建议 |
 | --- | --- |
-| `GITHUB_TOKEN` | 填入 GitHub Personal Access Token（无需特殊仓库写权限，普通只读公开访问即可），可将 GitHub API 限额从匿名 IP 的 60 次/小时提升至 5000 次/小时。Token 不会输出到日志。 |
+| `GITHUB_TOKEN` | 填入 GitHub Personal Access Token（公开数据源只需公开仓库只读权限），可将 GitHub API 常规限额从匿名 IP 的 60 次/小时提升至个人账号的 5000 次/小时。查询 Release 列表时，每页只在首次请求 `https://api.github.com` 时携带令牌。重定向、镜像、清单及资产下载均不携带该令牌。 |
 | `GITHUB_MIRRORS` | 逗号分隔的 GitHub Release 下载回退镜像前缀（例如 `https://ghproxy.net,https://mirror.example.com`）。**注意**：服务端会先尝试直连 GitHub 原地址，直连失败后才按顺序拼接 `<mirror>/<original_url>` 重试；无论是否走镜像，都会严格执行 manifest 与 SHA-256 校验。 |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | 标准的出站代理与免代理主机列表（同时支持小写环境变量），对 GitHub 同步与 PRTS Wiki 请求均生效。 |
 | `NODE_EXTRA_CA_CERTS` | 若 PRTS Wiki 请求经过企业内网 TLS 拦截网关或使用自签名根证书，可将该变量指向自定义 CA 的 PEM 证书文件路径；仅对 Wiki HTTP 客户端生效。 |

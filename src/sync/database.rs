@@ -45,7 +45,7 @@ pub async fn sync_with_source(
     let lock = Arc::new(lock);
     super::source_guard::ensure_async(root, source).await?;
     io::clean_staging(root);
-    let releases = discovery::list_releases(transport, source.owner(), source.repo(), 30_000)
+    let releases = discovery::list_releases(transport, source, 30_000)
         .await
         .ok_or("SQLite release discovery failed")?;
     let release = discovery::latest_data_release(&releases)

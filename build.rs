@@ -1,4 +1,10 @@
 fn main() {
+    // The Cargo source package excludes tests/ and its loopback TLS fixtures.
+    println!("cargo:rustc-check-cfg=cfg(repo_tests)");
+    if std::path::Path::new("tests").is_dir() {
+        println!("cargo:rustc-cfg=repo_tests");
+    }
+
     println!("cargo:rerun-if-changed=vendor/quickjs-regexp");
     println!("cargo:rerun-if-changed=native/regexp.c");
     cc::Build::new()

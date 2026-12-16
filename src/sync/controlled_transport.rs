@@ -11,6 +11,16 @@ pub(super) struct Controlled<'a> {
 }
 #[async_trait::async_trait]
 impl Transport for Controlled<'_> {
+    async fn fetch_releases(
+        &self,
+        source: &crate::config::DataSource,
+        page: Option<u32>,
+        timeout: u64,
+    ) -> Result<Value, TransportError> {
+        self.control
+            .transfer(self.inner.fetch_releases(source, page, timeout))
+            .await
+    }
     async fn fetch_json(&self, url: &str, timeout: u64) -> Result<Value, TransportError> {
         self.control
             .transfer(self.inner.fetch_json(url, timeout))
@@ -60,8 +70,5 @@ impl Transport for Controlled<'_> {
     }
     fn mirrors(&self) -> Vec<String> {
         self.inner.mirrors()
-    }
-    fn github_headers(&self) -> Vec<(String, String)> {
-        self.inner.github_headers()
     }
 }

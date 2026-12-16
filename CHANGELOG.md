@@ -13,6 +13,10 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 - Add post-quantum encrypted diagnostic context support (`issue-seal` / `private-context:v1`) for public GitHub Issues, including the repository key manifest (`.github/issue-seal.json`), canonical `age` public key (`.github/private-context.pub`), offline GitHub Pages encryptor (`.github/pages/seal/`), CI consistency checks, and `ADR-0025`.
 - Add structured GitHub Issue templates (`.github/ISSUE_TEMPLATE/` for bug reports, feature proposals, memos, and security contact routing) and Pull Request templates (`.github/pull_request_template.md` and `.github/PULL_REQUEST_TEMPLATE/release.md`).
 
+### Security
+
+- Limit `GITHUB_TOKEN` to the first request for each GitHub Release list page. Redirects, mirrors, manifests and asset downloads no longer receive the token. A nonempty token must contain only printable ASCII characters with no whitespace.
+
 ## [3.2.5] - 2026-12-03
 
 **3.2.x Milestone Release (*Blade Signifier*)**: Stabilization and cross-channel verification milestone closing out the `3.2.x` line across all five distribution channels (GitHub native archives, npm, PyPI, crates.io, and GHCR), with a playful nod to the Arknights community's "325 on *Blade Signifier*" tournament meme.

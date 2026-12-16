@@ -193,10 +193,6 @@ impl Transport for PeerTransport {
     fn mirrors(&self) -> Vec<String> {
         vec![]
     }
-
-    fn github_headers(&self) -> Vec<(String, String)> {
-        vec![]
-    }
 }
 
 const INTEROP_VID: &str = "26-10-10-11-22-33_aaaa01";
@@ -606,9 +602,6 @@ mod images_interop {
         }
         fn mirrors(&self) -> Vec<String> {
             vec![self.mirror.clone()]
-        }
-        fn github_headers(&self) -> Vec<(String, String)> {
-            Vec::new()
         }
     }
 

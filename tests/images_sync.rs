@@ -273,10 +273,6 @@ impl Transport for FakeTransport {
     fn mirrors(&self) -> Vec<String> {
         Vec::new()
     }
-
-    fn github_headers(&self) -> Vec<(String, String)> {
-        Vec::new()
-    }
 }
 
 fn temp_images_dir(name: &str) -> PathBuf {
@@ -731,9 +727,6 @@ impl Transport for CustomSourceTransport {
             .await
     }
     fn mirrors(&self) -> Vec<String> {
-        vec![]
-    }
-    fn github_headers(&self) -> Vec<(String, String)> {
         vec![]
     }
 }
