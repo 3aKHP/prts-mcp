@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+## [3.3.0-rc.1] - 2026-12-17
+
+3.3.0 首个候选版。卫戍协议现支持新版分版本的 `AUTOCHESS` 赛季数据，仍兼容旧版 `AUTOCHESS_SEASON`。当前稳定版为 3.2.5。
+
 ### 新增
 
 - 新增 `list_modes`、`get_mode_entry`，可浏览集成战略和卫戍协议资料。`search(scope="modes")` 支持按 `path_prefix` 限定范围，可按手记标题查找结局、按干员查找月度小队。

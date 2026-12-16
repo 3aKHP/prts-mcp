@@ -8,6 +8,10 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+## [3.3.0-rc.1] - 2026-12-17
+
+Release candidate for 3.3.0. Stronghold Protocol now reads versioned `AUTOCHESS` seasons alongside legacy `AUTOCHESS_SEASON` data. The stable release remains 3.2.5.
+
 ### Added
 
 - Browse Integrated Strategies and Stronghold Protocol with `list_modes` and `get_mode_entry`. Use `search(scope="modes")` with an optional `path_prefix` to find entries, including endings by note title and monthly squads by member.
