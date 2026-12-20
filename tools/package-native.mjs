@@ -113,7 +113,7 @@ writeFileSync(
       description:
         "Private Linux validation package for PRTS-MCP Rust (never published)",
       private: true,
-      license: "MIT",
+      license: "SEE LICENSE IN LICENSE",
       type: "commonjs",
       bin: Object.fromEntries(LAUNCHERS.map((name) => [name, `bin/${name}.js`])),
       engines: { node: ">=22" },

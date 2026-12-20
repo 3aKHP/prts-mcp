@@ -47,7 +47,7 @@
   ],
   "notes": [
     "No GPL/AGPL-only dependency enters the build; the single LGPL mention is an OR alternative of r-efi (not selected).",
-    "Package artifacts ship the outer repo LICENSE (MIT) + NOTICE (third-party content incl. PRTS Wiki CC BY-NC-SA data terms) — see tools/package-native.mjs.",
+    "Package artifacts ship the outer repo LICENSE (MITNC-1.0 / LicenseRef-MITNC-1.0) + NOTICE (third-party content incl. PRTS Wiki CC BY-NC-SA data terms) — see tools/package-native.mjs.",
     "The registry dependency inventory is generated from the locked Cargo metadata; vendored components are recorded separately.",
     "The SQLite dataset adds rusqlite/libsqlite3-sys with bundled SQLite; SQLite itself is public domain. New registry dependencies retain permissive licenses."
   ],

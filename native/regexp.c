@@ -1,4 +1,4 @@
-/* MIT. Standalone ECMAScript regexp bridge; no JavaScript VM is linked. */
+/* LicenseRef-MITNC-1.0. Standalone ECMAScript regexp bridge; no JavaScript VM is linked. */
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>

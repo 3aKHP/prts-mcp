@@ -8,7 +8,7 @@ version = "@VERSION@"
 description = "Arknights fan-creation MCP server with native Rust runtime"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE", "NOTICE", "licenses/**/*"]
 authors = [{name = "3aKHP"}]
 keywords = ["mcp", "arknights", "prts", "mcp-server"]
