@@ -33,7 +33,7 @@ function make(name, fields, fill, expectedFiles = []) {
   const dir = join(packages, name.replace('@','').replace('/','-'));
   mkdirSync(dir);
   json(join(dir, 'package.json'), { ...base, name, ...fields });
-  for (const file of ['LICENSE','NOTICE']) cpSync(join(root, file), join(dir, file));
+  for (const file of ['LICENSE','NOTICE']) if (fields.files.includes(file)) cpSync(join(root, file), join(dir, file));
   fill(dir);
   const packed = JSON.parse(run(npm, ['pack','--json','--ignore-scripts','--pack-destination',tarballs], { cwd: dir }))[0];
   assert.equal(packed.name, name);
