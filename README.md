@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/prts-mcp?label=PyPI)](https://pypi.org/project/prts-mcp/)
 [![npm stable](https://img.shields.io/npm/v/prts-mcp?label=npm%20stable)](https://www.npmjs.com/package/prts-mcp)
 [![npm prts-mcp-ts](https://img.shields.io/npm/v/prts-mcp-ts?label=npm%20prts-mcp-ts)](https://www.npmjs.com/package/prts-mcp-ts)
-[![License: MIT](https://img.shields.io/github/license/3aKHP/prts-mcp)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 **Language / 语言：** [English](#english) | [中文](#中文)
 
@@ -385,6 +385,6 @@ Tool names, parameters, output channels, and data semantics match the frozen TS/
 
 ## License / 许可说明
 
-Project source code is licensed under MIT; vendored native code retains its upstream license notices. Game data and PRTS Wiki content remain under their respective terms — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [native component notices](vendor/quickjs-regexp/NOTICES.txt).
+Project source code and documentation are licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`, SPDX: `LicenseRef-MITNC-1.0`)**, a source-available license derived from MIT that excludes Anthropic, PBC and its affiliates/pipelines. Under Section 2(c), independent users remain free to connect, run, or develop with PRTS-MCP using their own chosen tools or MCP clients (including Claude Desktop and Claude Code) for their own non-Anthropic purposes. Vendored native code retains its upstream license notices, and game data and PRTS Wiki content remain under their respective terms — see [LICENSE](LICENSE), [NOTICE](NOTICE), and [native component notices](vendor/quickjs-regexp/NOTICES.txt).
 
-项目源代码采用 MIT 许可证授权；随仓打包的原生组件保留各自的上游许可声明。明日方舟游戏数据与 PRTS Wiki 内容仍适用各自版权与授权条款，详见 [LICENSE](LICENSE)、[NOTICE](NOTICE) 与[原生组件许可说明](vendor/quickjs-regexp/NOTICES.txt)。
+项目源代码与文档采用 **MIT + NO CLAUDE 许可证（`MITNC-1.0`，SPDX：`LicenseRef-MITNC-1.0`）** 授权，属于基于 MIT 衍生、排除 Anthropic, PBC 及其关联方与训练/抓取管线的源码可用协议。根据第 2(c) 条，独立第三方用户仍可出于自身非 Anthropic 目的，自由通过自选工具或 MCP 客户端（包括 Claude Desktop 与 Claude Code）接入、使用或参与开发本项目。随仓打包的原生组件保留各自的上游许可声明；明日方舟游戏数据与 PRTS Wiki 内容仍适用各自版权与授权条款，详见 [LICENSE](LICENSE)、[NOTICE](NOTICE) 与[原生组件许可说明](vendor/quickjs-regexp/NOTICES.txt)。

@@ -51,7 +51,7 @@ function make(name, fields, fill, expectedFiles = []) {
     sha256: sha(join(tarballs, packed.filename)), unpackedSize: packed.unpackedSize, files: packed.files.length });
 }
 const platformName = `@3akhp/prts-mcp-${id}`;
-make(platformName, { description: `PRTS-MCP native Rust payload (${id})`, license: 'MIT',
+make(platformName, { description: `PRTS-MCP native Rust payload (${id})`, license: 'SEE LICENSE IN LICENSE',
   os: [target.os], cpu: [target.arch], ...(target.os === 'linux' ? { libc: 'glibc' } : {}),
   files: ['bin/','BUILD.json','ABI.json','SHA256SUMS','licenses/','THIRD-PARTY.json','LICENSE','NOTICE'] }, dir => {
   for (const entry of readdirSync(nativeDir)) {
@@ -69,7 +69,7 @@ make('@3akhp/prts-mcp-data', { description: 'Validated read-only Arknights data 
   cpSync(data, join(dir, 'data'), { recursive: true });
 }, [...dataFiles.map(p => `data/${p}`), 'data/SHA256SUMS', 'NOTICE']);
 make('@3akhp/prts-mcp-runtime', { description: 'Shared native launch bridge for PRTS-MCP npm entries',
-  license: 'MIT', main: 'runtime.cjs', files: ['runtime.cjs','platforms.json','LICENSE','NOTICE'],
+  license: 'SEE LICENSE IN LICENSE', main: 'runtime.cjs', files: ['runtime.cjs','platforms.json','LICENSE','NOTICE'],
   dependencies: { '@3akhp/prts-mcp-data': version },
   optionalDependencies: Object.fromEntries(Object.keys(targets).map(p => [`@3akhp/prts-mcp-${p}`, version])) }, dir => {
   cpSync(join(root,'packaging/npm/runtime.cjs'),join(dir,'runtime.cjs'));
@@ -77,7 +77,7 @@ make('@3akhp/prts-mcp-runtime', { description: 'Shared native launch bridge for 
 });
 for (const [name, commands] of [['prts-mcp',['prts-mcp','prtsctl']],['prts-mcp-ts',['prts-mcp-ts','prts-mcp-ts-bun','prts-mcp-ts-stdio']]]) {
   make(name, { description: name === 'prts-mcp' ? 'PRTS-MCP native Rust MCP server' : 'PRTS-MCP legacy command compatibility with the native Rust server',
-    license: 'MIT', files: ['bin/','README.md','LICENSE','NOTICE'],
+    license: 'SEE LICENSE IN LICENSE', files: ['bin/','README.md','LICENSE','NOTICE'],
     bin: Object.fromEntries(commands.map(bin => [bin,`bin/${bin}.cjs`])),
     dependencies: { '@3akhp/prts-mcp-runtime': version } }, dir => {
     mkdirSync(join(dir,'bin'));

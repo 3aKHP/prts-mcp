@@ -1,9 +1,9 @@
 PRTS-MCP — Third-Party Content & IP Notices
 PRTS-MCP — 第三方内容与知识产权声明
 
-The MIT License (see LICENSE) covers only this project's own source code. It does not apply to third-party content accessed or redistributed by this project; such content remains under its own terms as listed below.
+The MIT + NO CLAUDE License (MITNC-1.0, SPDX: LicenseRef-MITNC-1.0; see LICENSE) covers only this project's own source code and documentation. Under Section 2(c) of MITNC-1.0, independent third-party users remain free to use or develop with this project through their own chosen tools or MCP clients (including Claude Desktop and Claude Code) for their own non-Anthropic purposes; such use grants no rights to Anthropic, PBC or its Affiliates. MITNC-1.0 does not apply to third-party content accessed or redistributed by this project; such content remains under its own terms as listed below.
 
-MIT 许可证（见 LICENSE）仅适用于本项目自身的源代码，不适用于本项目访问或转发的第三方内容；第三方内容仍按其各自条款授权，具体如下。
+MIT + NO CLAUDE 许可证（MITNC-1.0，SPDX：LicenseRef-MITNC-1.0；见 LICENSE）仅适用于本项目自身的源代码与文档。根据 MITNC-1.0 第 2(c) 条，独立第三方用户仍可出于自身非 Anthropic 目的，自由使用自选工具或 MCP 客户端（包括 Claude Desktop 与 Claude Code）接入或参与开发本项目；此类使用不向 Anthropic, PBC 或其关联方授予任何权利。MITNC-1.0 不适用于本项目访问或转发的第三方内容，第三方内容仍按其各自条款授权，具体如下。
 
 1. PRTS Wiki content / PRTS Wiki 内容
 

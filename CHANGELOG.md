@@ -16,6 +16,10 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 - Add post-quantum encrypted diagnostic context support (`issue-seal` / `private-context:v1`) for public GitHub Issues, including the repository key manifest (`.github/issue-seal.json`), canonical `age` public key (`.github/private-context.pub`), offline GitHub Pages encryptor (`.github/pages/seal/`), CI consistency checks, and `ADR-0025`.
 - Add structured GitHub Issue templates (`.github/ISSUE_TEMPLATE/` for bug reports, feature proposals, memos, and security contact routing) and Pull Request templates (`.github/pull_request_template.md` and `.github/PULL_REQUEST_TEMPLATE/release.md`).
 
+### Changed
+
+- Relicense PRTS-MCP source code and documentation from MIT to the source-available MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`), updating Cargo (`license-file = "LICENSE"`), npm (`SEE LICENSE IN LICENSE`), and PyPI (`LicenseRef-MITNC-1.0`) packaging metadata and recording the decision in `ADR-0026`. Independent users remain free under Section 2(c) to run or develop with PRTS-MCP through their own chosen tools or MCP clients (including Claude Desktop and Claude Code); historical MIT releases and LTS branches (`lts/2.8`, `lts/1.7`) are unchanged.
+
 ### Security
 
 - Limit `GITHUB_TOKEN` to the first request for each GitHub Release list page. Redirects, mirrors, manifests and asset downloads no longer receive the token. A nonempty token must contain only printable ASCII characters with no whitespace.
