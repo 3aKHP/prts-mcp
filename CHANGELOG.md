@@ -8,21 +8,26 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-23
+
+**Gamemode VFS Architecture, Sync Hardening & MITNC-1.0**: Adds a Linux VFS-style gamemode mount tree covering Integrated Strategies and Stronghold Protocol (expanding the tool surface from 24 to **26 tools**, or 25 with `IMAGES_ENABLED=false`, with zero SQLite schema changes), scopes `GITHUB_TOKEN` strictly to direct Release list requests, adds `issue-seal` encrypted diagnostic context support, and relicenses project-owned source code and documentation to `MITNC-1.0`.
+
 ### Added
 
-- Browse Integrated Strategies and Stronghold Protocol with `list_modes` and `get_mode_entry`. Use `search(scope="modes")` with an optional `path_prefix` to find entries, including endings by note title and monthly squads by member.
-- Stronghold Protocol entries now compare base and elite operators and link to season-specific traits, bond members, equipment recipes and effects.
-- Stronghold Protocol now shows per-mode boss HP, verified handbook links, strategy owners and restrictions, and versioned season metadata.
-- Add post-quantum encrypted diagnostic context support (`issue-seal` / `private-context:v1`) for public GitHub Issues, including the repository key manifest (`.github/issue-seal.json`), canonical `age` public key (`.github/private-context.pub`), offline GitHub Pages encryptor (`.github/pages/seal/`), CI consistency checks, and `ADR-0025`.
-- Add structured GitHub Issue templates (`.github/ISSUE_TEMPLATE/` for bug reports, feature proposals, memos, and security contact routing) and Pull Request templates (`.github/pull_request_template.md` and `.github/PULL_REQUEST_TEMPLATE/release.md`).
+- Browse Integrated Strategies and Stronghold Protocol with `list_modes` and `get_mode_entry`. Use `search(scope="modes")` with an optional `path_prefix` to find entries, including endings by note title and monthly squads by member (#372, #382).
+- Stronghold Protocol entries now compare base and elite operators and link to season-specific traits, bond members, equipment recipes and effects (#381).
+- Stronghold Protocol now supports both versioned `AUTOCHESS` (selecting the latest version per season) and legacy `AUTOCHESS_SEASON` layouts, and shows per-mode boss HP, verified handbook links, strategy owners and restrictions, and versioned season metadata (#373, #380).
+- Add post-quantum encrypted diagnostic context support (`issue-seal` / `private-context:v1`) for public GitHub Issues, including the repository key manifest (`.github/issue-seal.json`), canonical `age` public key (`.github/private-context.pub`), offline GitHub Pages encryptor (`.github/pages/seal/`), CI consistency checks, and `ADR-0025` (#374).
+- Add structured GitHub Issue templates (`.github/ISSUE_TEMPLATE/` for bug reports, feature proposals, memos, and security contact routing) and Pull Request templates (`.github/pull_request_template.md` and `.github/PULL_REQUEST_TEMPLATE/release.md`) (#375).
 
 ### Changed
 
-- Relicense PRTS-MCP source code and documentation from MIT to the source-available MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`), updating Cargo (`license-file = "LICENSE"`), npm (`SEE LICENSE IN LICENSE`), and PyPI (`LicenseRef-MITNC-1.0`) packaging metadata and recording the decision in `ADR-0026`. Independent users remain free under Section 2(c) to run or develop with PRTS-MCP through their own chosen tools or MCP clients (including Claude Desktop and Claude Code); historical MIT releases and LTS branches (`lts/2.8`, `lts/1.7`) are unchanged.
+- Relicense PRTS-MCP source code and documentation from MIT to the source-available MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`), updating Cargo (`license-file = "LICENSE"`), npm (`SEE LICENSE IN LICENSE`), and PyPI (`LicenseRef-MITNC-1.0`) packaging metadata and recording the decision in `ADR-0026` (#384). Independent users remain free under Section 2(c) to run or develop with PRTS-MCP through their own chosen tools or MCP clients (including Claude Desktop and Claude Code); historical MIT releases and LTS branches (`lts/2.8`, `lts/1.7`) are unchanged.
+- Update four yanked crates in `Cargo.lock` (`pin-project-lite` `0.2.17` → `0.2.19`, `serde` / `serde_core` / `serde_derive` `1.0.229` → `1.0.230`) and synchronize `contracts/dependency-licenses.json` (#386); update `filelock` from `4.2.6` to `4.3.0` in the `tools/pypi/uv.lock` packaging environment (#378).
 
 ### Security
 
-- Limit `GITHUB_TOKEN` to the first request for each GitHub Release list page. Redirects, mirrors, manifests and asset downloads no longer receive the token. A nonempty token must contain only printable ASCII characters with no whitespace.
+- Limit `GITHUB_TOKEN` to the first request for each GitHub Release list page. Redirects, mirrors, manifests and asset downloads no longer receive the token. A nonempty token must contain only printable ASCII characters with no whitespace (#379).
 
 ## [3.2.5] - 2026-12-03
 

@@ -6,8 +6,8 @@
 
 | Line / Branch | Current State |
 | --- | --- |
-| Public stable (`main`) | [`3.2.5`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.2.5) (native Rust), published on npm (`latest`), PyPI, crates.io, GitHub Releases, and GHCR (`:latest`, `:3`). |
-| Active development (`develop`) | `3.3.0-dev.0` (native Rust Cargo project at the repository root). |
+| Public stable (`main`) | [`3.3.0`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.0) (native Rust), published on npm (`latest`), PyPI, crates.io, GitHub Releases, and GHCR (`:latest`, `:3`). |
+| Active development (`develop`) | `3.3.1-dev.0` (native Rust Cargo project at the repository root). |
 | `lts/2.8` | Python and TypeScript 2.8.x maintenance branch (latest patch `2.8.2`, `2.8.1` feature baseline, 24 tools). |
 | `lts/1.7` | Python and TypeScript 1.7.x maintenance branch (latest patch `1.7.3`, `1.7.0` feature baseline, 32 tools). |
 | LTS End of Life | Both `lts/2.8` and `lts/1.7` are supported through **2027-07-02**. |
@@ -15,13 +15,17 @@
 ## 3.x Architecture and Repository Layout
 
 - **Runtime**: Native Rust server at the repository root with a statically linked C regular-expression engine (`vendor/quickjs-regexp/`), requiring no JavaScript or Python business runtime.
-- **Capabilities**: 26 MCP tools (`25` when `IMAGES_ENABLED=false`, `24`/`23` on `3.2.x` stable), supporting both legacy session-based and modern stateless (`2026-07-28`) MCP protocol eras over Streamable HTTP and stdio, with generation-aware background sync for game tables, levels, stories, and artwork.
+- **Capabilities**: 26 MCP tools (`25` when `IMAGES_ENABLED=false`), supporting both legacy session-based and modern stateless (`2026-07-28`) MCP protocol eras over Streamable HTTP and stdio, with generation-aware background sync for game tables, levels, stories, and artwork.
 - **Entry Point Defaults**:
   - `prts-mcp` (native binary, Cargo install, and npm main package) defaults to Streamable HTTP (`:3000/mcp`); set `PRTS_TRANSPORT=stdio` for stdio mode.
   - `prts-mcp-ts`, `prts-mcp-ts-bun` (HTTP), and `prts-mcp-ts-stdio` (stdio) preserve fixed 2.x transport modes on top of the Rust binary.
   - `prts-mcp-ghcr` (Docker image entrypoint, also used by the 3.2.2+ PyPI wheel bridge) preserves default `stdio`; set `PRTS_TRANSPORT=http` for HTTP mode.
   - `prtsctl` (added on the 3.2.2 line) provides management subcommands (`config`, `doctor`, `data`, `service`, `runtime`, `serve`, `completion`) without starting the server when invoked with no arguments.
 - **Repository Structure**: The root directory holds `Cargo.toml`, `src/`, `native/`, `vendor/`, `tests/`, `contracts/`, `tools/`, `packaging/`, and `Dockerfile`. Legacy Python and TypeScript implementations are maintained on `lts/2.8` and `lts/1.7` (see [LTS Policy](docs/dev/LTS.md)). Code and third-party content licensing are documented in [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## 3.3.0 — Gamemode VFS Architecture, Sync Hardening & MITNC-1.0
+
+Introduces the Linux VFS-style gamemode mount tree (`list_modes`, `get_mode_entry`, and `search(scope="modes", path_prefix=...)`) bringing the tool surface to **26 tools** (`25` when `IMAGES_ENABLED=false`) across Integrated Strategies (`rogue_1`–`rogue_6` core categories, theme modules, note-title ending lookup, and member monthly-squad lookup) and Stronghold Protocol (versioned `AUTOCHESS` and legacy `AUTOCHESS_SEASON` seasons, per-mode boss HP, strategy owners/restrictions, base vs. elite operator comparison, garrison traits, bonds, and equipment recipes) with zero SQLite schema changes (`user_version=1`). Also restricts `GITHUB_TOKEN` strictly to direct GitHub Release list requests, adds post-quantum encrypted diagnostic context support (`issue-seal` / `private-context:v1`), refreshes locked Rust/PyPI packaging dependencies, and relicenses project-owned source code and documentation to `MITNC-1.0` (`LicenseRef-MITNC-1.0`, [ADR-0026](docs/dev/adr/ADR-0026-mitnc-source-license.md)).
 
 ## 3.2.5 — Stabilization, Five-Channel Verification & Milestone Release
 

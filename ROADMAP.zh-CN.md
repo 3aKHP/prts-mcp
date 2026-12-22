@@ -2,11 +2,11 @@
 
 [English](ROADMAP.md)
 
-当前公开稳定版为 `3.2.5`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.3.0-dev.0`）。
+当前公开稳定版为 `3.3.0`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.3.1-dev.0`）。
 
-## 3.3 — 子玩法虚拟文件系统架构（`develop` 集成中）
+## 3.3.0 — 子玩法 VFS 架构、同步凭据隔离与 MITNC-1.0
 
-引入类 Linux 虚拟文件系统（VFS）挂载树与 `ModeProvider` 插件层，新增 `list_modes` / `get_mode_entry` 两个通用工具并扩展 `search(scope="modes", path_prefix=...)`，将工具总数封顶在 **26 个**（`IMAGES_ENABLED=false` 时为 **25 个**），避免工具面随子玩法线性膨胀。一期覆盖**集成战略**（`rogue_1`–`rogue_6` 通用资料及按 `moduleTypes` 显式门控的各主题独有机制模块）与**卫戍协议**（当前数据包中的正式赛季，支持新版 `AUTOCHESS` 与旧版 `AUTOCHESS_SEASON`），阶段一零 SQLite Schema 侵入（保持 `user_version=1`），并与 `read_story`、`get_operator_basic_info`、`get_enemy_info`、`get_stage_info` 建立经快照核验的跨工具跳转。详见 [ADR-0024](docs/dev/adr/ADR-0024-gamemode-vfs-architecture.md)。
+已交付类 Linux 虚拟文件系统（VFS）挂载树与 `ModeProvider` 插件层，新增 `list_modes` / `get_mode_entry` 两个通用工具并扩展 `search(scope="modes", path_prefix=...)`，将工具总数稳定在 **26 个**（`IMAGES_ENABLED=false` 时为 **25 个**），避免工具面随子玩法线性膨胀。一期覆盖**集成战略**（`rogue_1`–`rogue_6` 通用资料、按 `moduleTypes` 显式门控的各主题独有模块，以及按手记标题与干员成员检索）与**卫戍协议**（当前数据包中的正式赛季，支持新版 `AUTOCHESS` 与旧版 `AUTOCHESS_SEASON`、分模式首领生命值、基础与精锐干员对照、驻防特质、盟约与装备合成），零 SQLite Schema 侵入（保持 `user_version=1`），并与 `read_story`、`get_operator_basic_info`、`get_enemy_info`、`get_stage_info` 建立经快照核验的跨工具跳转（[ADR-0024](docs/dev/adr/ADR-0024-gamemode-vfs-architecture.md)）。同期收紧 `GITHUB_TOKEN` 作用域、新增 `issue-seal` 后量子加密诊断块支持（[ADR-0025](docs/dev/adr/ADR-0025-issue-seal-encrypted-diagnostics.md)），并将自有源码与文档许可切换为 `MITNC-1.0`（[ADR-0026](docs/dev/adr/ADR-0026-mitnc-source-license.md)）。卫戍协议同赛季多版本浏览与上游历史赛季归档将作为 `3.3.x` 后续方向继续推进。
 
 ## 3.2.5 — 稳定化、五渠道验收与里程碑收官
 
