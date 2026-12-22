@@ -33,10 +33,10 @@ PRTS-MCP 将“**质量门禁**”与“**操作授权**”拆分为两条完全
 
 | 变更分级 | `SHIP` | `LAND`（隐含 `SHIP`） | `DEPLOY`（独立正交） |
 | --- | --- | --- | --- |
-| **Quick PR** | 从目标集成分支（3.x 为 `develop`，LTS 为对应维护分支）建短分支 → 实现与本地验证 → `commit`、`push`、开 PR | CI 全绿后 `--merge` 合入目标分支 → 清理短分支、拉齐基线 | Pre-Deploy CR（含未审代码高风险快检）→ 试运行或上线并核验 |
-| **Standard PR** | 从目标集成分支（3.x 为 `develop`，LTS 为对应维护分支）建短分支 → 实现、验证与本地 Tier 1 独立 CR → `commit`、`push`、开 PR | 本地 Tier 1 CR 清零（全部 `Blocking` 修复，`Should-fix` 修复或记录延后理由；实质修复须增量复核）且 CI 全绿 → `--merge` 合入目标分支 → 清理短分支 | Pre-Deploy CR → 试运行或上线并核验 |
-| **Huge PR** | 本地专题计划 → 拆分多个 Standard PR 实现 → 整体五透镜深度审查 → 开 PR | 五透镜审查与各拆分 PR 门禁全部清零且 CI 全绿 → 顺序 `--merge` 合入 `develop` → 清理短分支 | Pre-Deploy CR → 试运行或上线并核验 |
-| **Hot-Fix** | 从 `main` 建 `fix/vX.Y.Z-*` → 最小修复、验证与非平凡变更的 Tier 1 CR → 开 PR 至 `main` | 门禁（`Full CI gate` + 非平凡变更 Tier 1 CR）全绿 → 合并至 `main` → 核对 `main` post-merge CI → 打 patch tag → 核验发布渠道 → 同步/移植至维护线与 `develop` | Pre-Deploy CR → 生产紧急升级并核验健康、版本与日志 |
+| **Quick PR** | 从目标集成分支（3.x 为 `develop`，LTS 为对应维护分支）建短分支 → 实现与本地验证 → `commit`、`push`、开 PR | CI 全绿且无未闭环的已核实实质 finding（免强制独立 CR，不等待 Bot）→ `--merge` 合入目标分支 → 清理短分支、拉齐基线 | Pre-Deploy CR（含未审代码高风险快检）→ 试运行或上线并核验 |
+| **Standard PR** | 从目标集成分支（3.x 为 `develop`，LTS 为对应维护分支）建短分支 → 实现、验证与本地 Tier 1 独立 CR → `commit`、`push`、开 PR | 本地 Tier 1 CR 按 [`WORKFLOW.md`](WORKFLOW.md#变更分级表) 闭环（全部 `Blocking` 修复，全部 `Should-fix` 修复或书面记录延后理由与后续跟踪方式；实质修复须增量复核）且 CI 全绿 → `--merge` 合入目标分支 → 清理短分支 | Pre-Deploy CR → 试运行或上线并核验 |
+| **Huge PR** | 本地专题计划 → 拆分多个 Standard PR 实现 → 整体五透镜深度审查 → 开 PR | 五透镜审查与各拆分 PR 门禁全部闭环且 CI 全绿 → 顺序 `--merge` 合入 `develop` → 清理短分支 | Pre-Deploy CR → 试运行或上线并核验 |
+| **Hot-Fix** | 从 `main` 建 `fix/vX.Y.Z-*` → 最小修复、同步推进新补丁版本（`Cargo.toml`、`Cargo.lock`、`versions.json`、锚点文档与双语 `CHANGELOG`）、验证与非平凡变更的 Tier 1 CR → 开 PR 至 `main` | 门禁（`Full CI gate` + 非平凡变更 Tier 1 CR）全绿 → 合并至 `main` → 核对精确合并提交 SHA 上的 `main` post-merge CI、版本号与本节依赖审计条件 → 在该合并提交上打 `vX.Y.Z` patch tag → 核验发布渠道 → 同步/移植至维护线与 `develop` | Pre-Deploy CR → 生产紧急升级并核验健康、版本与日志 |
 | **3.x 预发布** | 从已审 `develop` 快照拉出 `release/v3.x.y-*` 冻结预发布版本，并基于同一快照建立临时审查基线分支 → 独立发布 CR → 开面向该临时基线的只审查 PR（加 `ci:full` 标签，避开 `main`/`develop` 版本锚点校验冲突） | 独立发布 CR 与 `Full CI gate` 全绿 → 在远端发布分支提交上打 `v3.x.y-*` tag → 核验 `next` / Prerelease 五渠道 → 关闭只审查 PR 并清理临时基线与发布分支（不合入 `main`/`develop`） | Pre-Deploy CR → 生产灰度或 RC 试运行并核验（保留回滚副本） |
 | **Release** | 从 `develop` 拉出 `release/vX.Y.Z` → 冻结版本、`versions.json`、锚点文档与双语 `CHANGELOG` → 独立发布专项 CR → 开 `release/vX.Y.Z → main` PR | 独立发布 CR 与 `Full CI gate` 全绿 → 合并至 `main` → 核对 `main` post-merge CI → 打正式 `vX.Y.Z` tag → 核验五条公开渠道就位 → 追加 Reopen（`-dev.0`）提交并经 PR 回灌 `develop`、清理分支 | Pre-Deploy CR → 生产正式版升级并核验健康、工具面、同步状态与回滚清理 |
 
@@ -131,8 +131,8 @@ PRTS-MCP 的依赖安全与合规校验覆盖 Rust 依赖锁文件（`Cargo.lock
 | 类型 | 判定条件 | 处理路径 |
 | --- | --- | --- |
 | **扫描服务／网络异常** | 公告源、crates.io／PyPI 索引或工具返回网络／服务端错误，无有效审计结论 | 仅此类允许重试；严禁将空报告或跳过结果视作审计通过 |
-| **本 PR 引入的依赖问题** | PR 差异改动了 `Cargo.toml`、`Cargo.lock`、`tools/pypi/pyproject.toml`、`tools/pypi/uv.lock` 或相关依赖清单 | 归属本 PR 自身责任，在当前 PR 内直接修复并同步 `contracts/dependency-licenses.json` |
-| **审计库漂移（Audit Drift）** | PR 未改动任何依赖或锁文件、同一锁文件此前通过校验、命中的 GHSA／CVE 或 crate 撤回晚于锁文件更新时间 | 外部状态单调演进，重跑 CI 不会恢复；按下方独立 Fix Forward 或有界豁免流程处理 |
+| **本 PR 引入的依赖问题** | PR 差异实际新增或变更了受影响依赖的声明或解析锁定状态（仅因发版修改本仓自身版本号而同步刷新 `Cargo.toml`／`Cargo.lock`、未改动第三方依赖集合或版本的不属此类） | 归属本 PR 自身责任，在当前 PR 内直接修复并同步 `contracts/dependency-licenses.json` |
+| **审计库漂移（Audit Drift）** | PR 未引入或改变受影响依赖的锁定状态（含仅变更本仓版本号的发布／预发布 PR）、同一依赖锁定集合此前通过校验、命中的 GHSA／CVE 或 crate 撤回晚于锁文件依赖解析时间 | 外部状态单调演进，重跑 CI 不会恢复；按下方独立 Fix Forward 或有界豁免流程处理，并将独立修复或已批豁免合入候选基线后重跑全新 CI |
 
 ### 2. 标准处置：独立 PR Fix Forward
 

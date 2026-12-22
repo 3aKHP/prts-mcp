@@ -121,7 +121,7 @@ PRTS-MCP 的 3.x 开发线是位于仓库根目录的原生 Rust 工程，业务
 3. 若修复同样适用于 3.x Rust，另行基于 `develop` 创建 Rust 修复 PR。
 
 ### 路径 C：生产紧急修复 Hot-Fix（目标：`main`）
-仅用于修复 `main` 上已发布稳定版的阻断性生产回归或需立即发布的安全漏洞：从 `main` 创建 `fix/vX.Y.Z-<topic>` → 最小修复与回归测试 → 更新中英文 `CHANGELOG` → 本地验证（非平凡变更另须通过本地 Tier 1 独立 CR）→ PR 经 `Full CI gate` 合并至 `main` → 核对 `main` post-merge CI 后打补丁 tag → 同步/移植至维护线与 `develop`（版本号衔接遵循 [`VERSIONING.md`](docs/dev/VERSIONING.md)）。
+仅用于修复 `main` 上已发布稳定版的阻断性生产回归或需立即发布的安全漏洞：从 `main` 创建 `fix/vX.Y.Z-<topic>` → 最小修复、回归测试，并在同一 PR 中同步推进补丁版本号（`Cargo.toml`、`Cargo.lock`、`versions.json`、锚点文档与中英文 `CHANGELOG`）→ 本地验证（非平凡变更另须通过本地 Tier 1 独立 CR）→ PR 经 `Full CI gate` 合并至 `main` → 核对精确合并提交 SHA 上的 `main` post-merge CI、版本号与 [`SLD.md`](docs/dev/SLD.md#6-ci-依赖审计飘红处置audit-drift) 依赖审计条件后打补丁 tag → 同步/移植至维护线与 `develop`（版本号衔接遵循 [`VERSIONING.md`](docs/dev/VERSIONING.md)）。
 
 ### 路径 D：正式版发布（`release/vX.Y.Z` → `main` + 回灌 `develop`）
 1. 从 `develop` 创建 `release/vX.Y.Z` 分支，将 `Cargo.toml` 与 `Cargo.lock` 去掉 `-dev.0` 设为正式版本号，同步更新 `versions.json` 及登记的锚点文档（`README.md`、`STATUS.*`、`ROADMAP.*` 等），并将中英文 `CHANGELOG` 的 `Unreleased` 改为带日期的正式版本段。

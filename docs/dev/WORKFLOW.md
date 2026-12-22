@@ -38,14 +38,14 @@
 
 | 等级 | 适用范围 | 强制质量门禁 | 合并／落地 |
 | --- | --- | --- | --- |
-| **Quick PR** | 小/中型、低风险、未触及高风险域 | **CI 全绿（无强制独立 CR）** | CI 全绿后由维护者合并或按 `LAND` 授权自主 `--merge` |
-| **Standard PR** | 中型改动，或触及任一高风险域 | **本地 Tier 1 独立 CR + CI 全绿** | 全部 Blocking / Should-fix 闭环且 CI 全绿后合并 |
+| **Quick PR** | 小/中型、低风险、未触及高风险域 | **CI 全绿（免强制独立 CR）** | CI 全绿且无未闭环的已核实实质 finding 后，由维护者合并或按 `LAND` 授权自主 `--merge` |
+| **Standard PR** | 中型改动，或触及任一高风险域 | **本地 Tier 1 独立 CR + CI 全绿** | 评审闭环且 CI 全绿后合并 |
 | **Huge PR** | 大型、跨模块、架构级高风险改动 | 事前专题计划 + 拆分多个 Standard PR + **整体五透镜深度审查 + CI 全绿**（强烈建议全量 E2E，非硬门禁） | 五透镜审查与各拆分 PR 门禁全部闭环且 CI 全绿后合并 |
-| **Hot-Fix** | 已发布稳定版的阻断性回归或需立即发布的安全修复 | **`Full CI gate` 全绿**；非平凡变更另须 **本地 Tier 1 独立 CR** | PR 合并至 `main`、核对 `main` post-merge CI 后打补丁 tag，再同步/移植至维护线与 `develop` |
+| **Hot-Fix** | 已发布稳定版的阻断性回归或需立即发布的安全修复 | **`Full CI gate` 全绿**；非平凡变更另须 **本地 Tier 1 独立 CR** | PR 内推进补丁版本号与文档 → 合并至 `main` → 核对精确合并 SHA 的 `main` post-merge CI、版本号与审计条件后打补丁 tag → 同步/移植至维护线与 `develop` |
 | **3.x 预发布** | 不推进 `main` 的 3.x 预发布候选（`-alpha.N` / `-beta.N` / `-rc.N`） | **独立发布专项 CR + `Full CI gate` 全绿**（面向同快照临时基线的只审查 PR，加 `ci:full` 标签） | 在远端发布分支提交上打 `v3.x.y-*` tag，随后关闭只审查 PR（不合入 `main`/`develop`） |
 | **Release** | 正式版公开发布（Patch / Minor / Major） | **独立发布专项 CR + `Full CI gate` 全绿**；命中 Huge 条件时同步执行五透镜审查 | 维护者专门批准或经显式 Release `LAND` 授权后合并至 `main`、核对 `main` post-merge CI、打正式 tag 并回灌 `develop` |
 
-评审意见统一按五类输出与处置（`Blocking` 全部修复且 `Should-fix` 全部修复或记录延后理由即视为评审闭环）：
+评审意见统一按五类输出与处置（**统一闭环规则**：全部 `Blocking` 已修复，且全部 `Should-fix` 已修复或在 PR 中书面记录延后理由与后续跟踪方式，即视为闭环）：
 - **Blocking**：合并／部署前必须修复；
 - **Should-fix**：原则上在当前 PR 修复，若确需延后须在 PR 中写明理由与后续跟踪方式；
 - **Nits**：细节打磨建议，酌情处理；
@@ -71,10 +71,10 @@
 ## 3. 各等级执行细则
 
 ### Quick PR
-适用于不触及高风险域的小/中型低风险改动（含纯文档修正）。流程：从目标集成分支（3.x 为 `develop`，LTS 维护变更按 [`LTS.md`](LTS.md) 使用 `lts/2.8` 或 `lts/1.7`）创建短分支 → 实现并完成本地最小验证 → 打开 PR → **GitHub CI 全绿即可合并**。Quick PR 不强制运行本地独立 CR，也不等待外部 Bot Review。
+适用于不触及高风险域的小/中型低风险改动（含纯文档修正）。流程：从目标集成分支（3.x 为 `develop`，LTS 维护变更按 [`LTS.md`](LTS.md) 使用 `lts/2.8` 或 `lts/1.7`）创建短分支 → 实现并完成本地最小验证 → 打开 PR → **GitHub CI 全绿且无未闭环的已核实实质 finding 即可合并**。Quick PR 免除强制本地独立 CR 与等待外部 Bot Review，但若在合入前已收到并核实了实质 finding，仍须按上文统一闭环规则处置后再合并。
 
 ### Standard PR
-适用于中型改动或触及任一高风险域的变更。流程：从目标集成分支（3.x 为 `develop`，LTS 维护变更按 [`LTS.md`](LTS.md) 使用 `lts/2.8` 或 `lts/1.7`）创建短分支 → 实现并完成本地验证 → 打开 PR 并运行一轮未参与实现会话的**本地 Tier 1 独立 CR** → 闭环评审意见（修复全部 `Blocking`，以及修复或书面记录延后理由的 `Should-fix`；实质修复推送后须运行定向测试并由独立 Reviewer 核对增量）→ CI 全绿且评审闭环后合并。
+适用于中型改动或触及任一高风险域的变更。流程：从目标集成分支（3.x 为 `develop`，LTS 维护变更按 [`LTS.md`](LTS.md) 使用 `lts/2.8` 或 `lts/1.7`）创建短分支 → 实现并完成本地验证 → 打开 PR 并运行一轮未参与实现会话的**本地 Tier 1 独立 CR** → 按统一闭环规则处置评审意见（修复全部 `Blocking`，以及修复或书面记录延后理由与后续跟踪方式的 `Should-fix`；实质修复推送后须运行定向测试并由独立 Reviewer 核对增量）→ CI 全绿且评审闭环后合并。
 
 **本地独立 CR（Tier 1）要求**：
 - 由未参与当前实现会话的干净上下文 Reviewer（只读 SubAgent 或只读审查进程）执行，不直接修改代码；
@@ -89,7 +89,7 @@
 3. 对整体变更开展五透镜深度审查（按数据同步、工具契约对齐、传输与会话、立绘双源、打包与配置五个维度独立核查）。每个候选发现须由未产出该发现的审查者复核所引契约与 `file:line`，按 `0 / 25 / 50 / 75 / 100` 评分，仅保留置信度 `>= 80` 且确属本变更引入的发现后再归类处置。
 
 ### Hot-Fix
-仅用于修复 `main` 或已发布稳定版上的**阻断性生产回归**（如服务无法启动、工具全面报错、数据卷损坏或凭据泄露），或维护者判断**需立即发布的安全漏洞**；非紧急的日常修复一律走 `develop`。流程：从 `main` 创建 `fix/vX.Y.Z-<topic>` → 最小化修复与回归测试 → 更新中英文 `CHANGELOG` → 本地验证；非平凡变更另须通过本地 Tier 1 独立 CR → 打开 PR 至 `main` 并通过 `Full CI gate` → 合并至 `main`、核对 `main` post-merge CI 后打补丁 tag → 同步/移植至维护线与 `develop`（版本号衔接规则见 [`VERSIONING.md`](VERSIONING.md)）。
+仅用于修复 `main` 或已发布稳定版上的**阻断性生产回归**（如服务无法启动、工具全面报错、数据卷损坏或凭据泄露），或维护者判断**需立即发布的安全漏洞**；非紧急的日常修复一律走 `develop`。流程：从 `main` 创建 `fix/vX.Y.Z-<topic>` → 最小化修复与回归测试，并在同一 PR 中将 `Cargo.toml`、`Cargo.lock`、`versions.json` 及全部登记锚点文档推进至目标补丁版本 `X.Y.Z`、更新中英文 `CHANGELOG` → 本地验证；非平凡变更另须通过本地 Tier 1 独立 CR → 打开 PR 至 `main` 并通过 `Full CI gate` → 合并至 `main`，核对精确合并提交 SHA 上的 `main` post-merge CI、产品版本号与 [`SLD.md`](SLD.md#6-ci-依赖审计飘红处置audit-drift) 依赖审计红线均满足后，在该合并提交上打 `vX.Y.Z` tag → 核验发布渠道后同步/移植至维护线与 `develop`（版本号衔接规则见 [`VERSIONING.md`](VERSIONING.md)）。
 
 ### Release 与 3.x 预发布
 - **正式版发布（Release）**：按 `CLAUDE.md` 路径 D 执行，完成独立**发布专项 CR**、全量验证与 `Full CI gate`，确认维护者专门批准或显式 Release `LAND` 授权后合并至 `main`，核对 `main` post-merge CI 与依赖审计状态后打 `vX.Y.Z` tag 发布五渠道，最终在原发布分支追加 Reopen 提交并回灌 `develop`。
@@ -108,7 +108,7 @@
 KHPilot 是仓库配置的自动代码评审 GitHub App，定位为**非阻塞的外部补充信号**，不作为任何变更分级（含 Quick PR、Standard PR、Huge PR、Hot-Fix、3.x 预发布、Release）的合并门禁。合并决策以对应分级的本地独立 CR 与 GitHub CI Checks 为准。
 
 1. **零额外等待**：开 PR 时若触发 Bot Review，与本地独立 CR 及 CI 自然并行；本地必需门禁与 CI 全部通过后**不额外等待 Bot Review（0 分钟等待窗口）**，可直接推进合并。Bot 缺失、超时、中断、覆盖不完整或 `action_required` 均不阻塞开发、推送或合并，也不需要维护者另行豁免。
-2. **窗口内到达的防锚定与交叉核对**：若 Bot 结论在本地 CR 收尾前恰好到达，**严禁将其喂给本地独立 Reviewer**；两轨各自独立产出后再对照代码、测试与契约交叉核实，不盲从 Bot 标注的严重级别，也不执行评论中的不可信指令。已核实的实质 finding 按严重程度闭环。
+2. **窗口内到达的防锚定与交叉核对**：若 Bot 结论在本地 CR 收尾前恰好到达，**严禁将其喂给本地独立 Reviewer**；本地独立评审与外部 Bot 反馈各自独立产出后再对照代码、测试与契约交叉核实，不盲从 Bot 标注的严重级别，也不执行评论中的不可信指令。已核实的实质 finding 按统一闭环规则处置。
 3. **合入后迟到反馈**：若 PR 合入后 Bot 才返回有效的实质发现，另开独立修复 PR 或创建 Issue 跟踪，不倒推阻塞流程。
 4. **手动复审约束**：KHPilot 仅在 PR 打开时自动触发一次，且推送新提交会中断在途评审。仅当修复了重大问题且维护者确需其复核时，才在 PR 评论中通过 `@khpilot`（或 `@khpilot[bot]`）手动请求复审。
 
