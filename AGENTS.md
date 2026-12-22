@@ -54,7 +54,7 @@ For quantitative code or benchmark comparisons, use [`docs/dev/COMPARATIVE-EVALU
 
 ## 5. Code Review
 
-Review requirements scale by PR grade (see [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md) and [`CLAUDE.md`](CLAUDE.md)): Quick PRs require green CI only (no mandatory independent CR); Standard PRs and higher require a clean-context, read-only local independent review plus green CI; production `DEPLOY` requires a clean-context Pre-Deploy CR ([`docs/dev/SLD.md`](docs/dev/SLD.md)).
+Review requirements scale by PR grade (see [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md) and [`CLAUDE.md`](CLAUDE.md)): Quick PRs waive mandatory independent CR and Bot waiting (requiring green CI and closure of any confirmed substantive findings); Standard PRs and higher require a clean-context, read-only local independent review plus green CI; production `DEPLOY` requires a clean-context Pre-Deploy CR ([`docs/dev/SLD.md`](docs/dev/SLD.md)).
 
 KHPilot Bot Review is a non-blocking external signal (0-minute wait, never a merge prerequisite). Missing, interrupted, incomplete, or `action_required` Bot results do not delay work or require a waiver. Do not feed Bot findings into the local independent reviewer (anti-anchoring); verify any received substantive findings against code, tests, and contracts and resolve confirmed issues regardless of source.
 

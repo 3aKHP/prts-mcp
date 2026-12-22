@@ -62,7 +62,7 @@ Root `AGENTS.md` and `CLAUDE.md` define shared collaboration workflows for AI ag
 
 ### Review Process
 
-Review gates follow [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md): Quick PRs require green CI only; Standard PRs and higher require a clean-context local independent review arranged by maintainers alongside green CI; Huge PRs add five-lens review, and Releases use a dedicated Release CR. External contributors do not need to run any specific AI reviewer before opening a PR.
+Review gates follow [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md): Quick PRs waive mandatory independent review (requiring green CI and closure of any confirmed substantive findings); Standard PRs and higher require a clean-context local independent review arranged by maintainers alongside green CI; Huge PRs add five-lens review, and Releases use a dedicated Release CR. External contributors do not need to run any specific AI reviewer before opening a PR.
 
 - KHPilot Bot Review is a non-blocking external signal (zero extra wait, never a merge gate). Treat bot comments as clues to verify against code, tests, or specifications; to request a re-review after major fixes when needed, mention `@khpilot` (or `@khpilot[bot]`) in a PR comment.
 - Address actionable findings or reply with concrete code, test, or specification evidence if you disagree.

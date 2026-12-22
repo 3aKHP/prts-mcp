@@ -62,7 +62,7 @@
 
 ### 审阅机制
 
-审阅门禁遵循 [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md)：Quick PR 仅需 GitHub CI 全绿；Standard PR 及以上须通过维护者安排的本地干净上下文独立审阅与 CI 全绿；Huge PR 额外执行五透镜审查，Release 执行独立发布专项 CR。外部贡献者在提交 PR 前无需自行运行特定的 AI 审阅工具。
+审阅门禁遵循 [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md)：Quick PR 免除强制本地独立审阅（待 GitHub CI 全绿且无未闭环的已核实实质 finding 即可合并）；Standard PR 及以上须通过维护者安排的本地干净上下文独立审阅与 CI 全绿；Huge PR 额外执行五透镜审查，Release 执行独立发布专项 CR。外部贡献者在提交 PR 前无需自行运行特定的 AI 审阅工具。
 
 - KHPilot 自动化评审为非阻塞外部补充信号（0 分钟额外等待，不构成合并门禁）。请将其意见视为待核实的审查线索；仅在修复重大问题且确有必要复核时，在 PR 评论中提及 `@khpilot`（或 `@khpilot[bot]`）。
 - 请逐条回应审阅中的实质问题；若对某条意见有异议，请附上代码、测试或文档依据说明理由。

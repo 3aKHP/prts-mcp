@@ -90,7 +90,7 @@ PRTS-MCP 的 3.x 开发线是位于仓库根目录的原生 Rust 工程，业务
 
 ## 5. 独立 Code Review（CR）与外部 Bot 信号契约
 
-代码评审按 [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md) 分级执行：Quick PR 仅需 GitHub CI 全绿（无强制独立 CR）；Standard PR 及以上级别须通过**本地干净上下文独立 CR** 与对应级别 CI；执行生产 `DEPLOY` 前须通过**部署前 CR（Pre-Deploy CR，见 [`docs/dev/SLD.md`](docs/dev/SLD.md#3-部署前-crpre-deploy-cr)）**。
+代码评审按 [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md) 分级执行：Quick PR 免除强制本地独立 CR 与等待外部 Bot，待 GitHub CI 全绿且无未闭环的已核实实质 finding 即可合并；Standard PR 及以上级别须通过**本地干净上下文独立 CR** 与对应级别 CI；执行生产 `DEPLOY` 前须通过**部署前 CR（Pre-Deploy CR，见 [`docs/dev/SLD.md`](docs/dev/SLD.md#3-部署前-crpre-deploy-cr)）**。
 
 **KHPilot Bot Review 为非阻塞外部补充信号（0 分钟额外等待）**：它不是任何级别 PR 的合并门禁；缺失、超时、中断、覆盖不完整或单独的 `action_required` 状态均不阻塞开发、推送或合并，也不需要维护者另行豁免。本地必需门禁与 CI 全绿后即可推进合并，不为等待 Bot 延后进度。
 
