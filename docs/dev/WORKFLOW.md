@@ -41,10 +41,11 @@
 | **Quick PR** | 小/中型、低风险、未触及高风险域 | **CI 全绿（无强制独立 CR）** | CI 全绿后由维护者合并或按 `LAND` 授权自主 `--merge` |
 | **Standard PR** | 中型改动，或触及任一高风险域 | **本地 Tier 1 独立 CR + CI 全绿** | 全部 Blocking / Should-fix 闭环且 CI 全绿后合并 |
 | **Huge PR** | 大型、跨模块、架构级高风险改动 | 事前专题计划 + 拆分多个 Standard PR + **整体五透镜深度审查 + CI 全绿**（强烈建议全量 E2E，非硬门禁） | 五透镜审查与各拆分 PR 门禁全部闭环且 CI 全绿后合并 |
-| **Hot-Fix** | 已发布稳定版的阻断性回归或需立即发布的安全修复 | 非平凡变更至少 **本地 Tier 1 独立 CR + Full CI 全绿** | PR 合并至 `main` 并打补丁 tag 后，按需同步/移植至维护线与 `develop` |
-| **Release / 3.x 预发布** | 公开发布（含 Patch / Minor / 3.x 预发布候选） | **独立发布专项 CR + `Full CI gate` 全绿**；命中 Huge 条件时同步执行五透镜审查 | 维护者专门批准或经显式 Release `LAND` 授权后合并发布 |
+| **Hot-Fix** | 已发布稳定版的阻断性回归或需立即发布的安全修复 | **`Full CI gate` 全绿**；非平凡变更另须 **本地 Tier 1 独立 CR** | PR 合并至 `main`、核对 `main` post-merge CI 后打补丁 tag，再同步/移植至维护线与 `develop` |
+| **3.x 预发布** | 不推进 `main` 的 3.x 预发布候选（`-alpha.N` / `-beta.N` / `-rc.N`） | **独立发布专项 CR + `Full CI gate` 全绿**（面向同快照临时基线的只审查 PR，加 `ci:full` 标签） | 在远端发布分支提交上打 `v3.x.y-*` tag，随后关闭只审查 PR（不合入 `main`/`develop`） |
+| **Release** | 正式版公开发布（Patch / Minor / Major） | **独立发布专项 CR + `Full CI gate` 全绿**；命中 Huge 条件时同步执行五透镜审查 | 维护者专门批准或经显式 Release `LAND` 授权后合并至 `main`、核对 `main` post-merge CI、打正式 tag 并回灌 `develop` |
 
-评审意见统一按五类输出与处置：
+评审意见统一按五类输出与处置（`Blocking` 全部修复且 `Should-fix` 全部修复或记录延后理由即视为评审闭环）：
 - **Blocking**：合并／部署前必须修复；
 - **Should-fix**：原则上在当前 PR 修复，若确需延后须在 PR 中写明理由与后续跟踪方式；
 - **Nits**：细节打磨建议，酌情处理；
@@ -53,7 +54,7 @@
 
 ### 高风险域清单
 
-触及以下任一领域的改动，**最低按 Standard PR（双轨 CR）执行**：
+触及以下任一领域的改动，**最低按 Standard PR（本地 Tier 1 独立 CR）执行**：
 
 1. `sync/` 层（Release 发现、下载传输、镜像回退、manifest/ZIP 校验、代际激活与跨进程锁）；
 2. MCP 工具契约面（工具名、参数 Schema、输出格式与 TS/v2.8.1 对齐基线）；
@@ -70,10 +71,10 @@
 ## 3. 各等级执行细则
 
 ### Quick PR
-适用于不触及高风险域的小/中型低风险改动（含纯文档修正）。流程：从 `develop` 创建短分支 → 实现并完成本地最小验证 → 打开 PR → **GitHub CI 全绿即可合并**。Quick PR 不强制运行本地独立 CR，也不等待外部 Bot Review。
+适用于不触及高风险域的小/中型低风险改动（含纯文档修正）。流程：从目标集成分支（3.x 为 `develop`，LTS 维护变更按 [`LTS.md`](LTS.md) 使用 `lts/2.8` 或 `lts/1.7`）创建短分支 → 实现并完成本地最小验证 → 打开 PR → **GitHub CI 全绿即可合并**。Quick PR 不强制运行本地独立 CR，也不等待外部 Bot Review。
 
 ### Standard PR
-适用于中型改动或触及任一高风险域的变更。流程：从 `develop` 创建短分支 → 实现并完成本地验证 → 打开 PR 并运行一轮未参与实现会话的**本地 Tier 1 独立 CR** → 修复全部 `Blocking` 与 `Should-fix` 项（实质修复推送后须运行定向测试并由独立 Reviewer 核对增量）→ CI 全绿且评审清零后合并。
+适用于中型改动或触及任一高风险域的变更。流程：从目标集成分支（3.x 为 `develop`，LTS 维护变更按 [`LTS.md`](LTS.md) 使用 `lts/2.8` 或 `lts/1.7`）创建短分支 → 实现并完成本地验证 → 打开 PR 并运行一轮未参与实现会话的**本地 Tier 1 独立 CR** → 闭环评审意见（修复全部 `Blocking`，以及修复或书面记录延后理由的 `Should-fix`；实质修复推送后须运行定向测试并由独立 Reviewer 核对增量）→ CI 全绿且评审闭环后合并。
 
 **本地独立 CR（Tier 1）要求**：
 - 由未参与当前实现会话的干净上下文 Reviewer（只读 SubAgent 或只读审查进程）执行，不直接修改代码；
@@ -88,11 +89,11 @@
 3. 对整体变更开展五透镜深度审查（按数据同步、工具契约对齐、传输与会话、立绘双源、打包与配置五个维度独立核查）。每个候选发现须由未产出该发现的审查者复核所引契约与 `file:line`，按 `0 / 25 / 50 / 75 / 100` 评分，仅保留置信度 `>= 80` 且确属本变更引入的发现后再归类处置。
 
 ### Hot-Fix
-仅用于修复 `main` 或已发布稳定版上的**阻断性生产回归**（如服务无法启动、工具全面报错、数据卷损坏或凭据泄露），或维护者判断**需立即发布的安全漏洞**；非紧急的日常修复一律走 `develop`。流程：从 `main` 创建 `fix/vX.Y.Z-<topic>` → 最小化修复与回归测试 → 更新中英文 `CHANGELOG` → 本地验证与本地 Tier 1 独立 CR → 打开 PR 至 `main` 并通过 `Full CI gate` → 合并打补丁 tag → 同步/移植至维护线与 `develop`（版本号衔接规则见 [`VERSIONING.md`](VERSIONING.md)）。
+仅用于修复 `main` 或已发布稳定版上的**阻断性生产回归**（如服务无法启动、工具全面报错、数据卷损坏或凭据泄露），或维护者判断**需立即发布的安全漏洞**；非紧急的日常修复一律走 `develop`。流程：从 `main` 创建 `fix/vX.Y.Z-<topic>` → 最小化修复与回归测试 → 更新中英文 `CHANGELOG` → 本地验证；非平凡变更另须通过本地 Tier 1 独立 CR → 打开 PR 至 `main` 并通过 `Full CI gate` → 合并至 `main`、核对 `main` post-merge CI 后打补丁 tag → 同步/移植至维护线与 `develop`（版本号衔接规则见 [`VERSIONING.md`](VERSIONING.md)）。
 
 ### Release 与 3.x 预发布
-- **正式版发布（Release）**：按 `CLAUDE.md` 路径 D 执行，完成独立**发布专项 CR**、全量验证与 `Full CI gate`，确认维护者专门批准或显式 Release `LAND` 授权后合并至 `main`，核对 `main` CI 与依赖审计状态后打 `vX.Y.Z` tag 发布五渠道，最终在原发布分支追加 Reopen 提交并回灌 `develop`。
-- **3.x 预发布（`-alpha.N` / `-beta.N` / `-rc.N`）**：当需要发布不推进 `main` 稳定标签的 3.x 候选版本时，从已审查的 `develop` 快照拉出 `release/v3.x.y-...` 短分支，完成独立发布专项 CR 与 `Full CI gate`（只审查 PR）后，直接在该远端发布分支的提交上打 `v3.*` tag 触发 [`release-rust.yml`](../../.github/workflows/release-rust.yml)；预发布分支不提前合并进 `main`，也不改变 `develop` 的 `-dev.0` 版本号。
+- **正式版发布（Release）**：按 `CLAUDE.md` 路径 D 执行，完成独立**发布专项 CR**、全量验证与 `Full CI gate`，确认维护者专门批准或显式 Release `LAND` 授权后合并至 `main`，核对 `main` post-merge CI 与依赖审计状态后打 `vX.Y.Z` tag 发布五渠道，最终在原发布分支追加 Reopen 提交并回灌 `develop`。
+- **3.x 预发布（`-alpha.N` / `-beta.N` / `-rc.N`）**：当需要发布不推进 `main` 稳定标签的 3.x 候选版本时，从已审查的 `develop` 快照拉出 `release/v3.x.y-...` 短分支，并基于同一快照创建临时审查基线分支（例如 `chore/v3.x.y-rc.N-review-base`），面向该临时基线打开只审查 PR 并添加 `ci:full` 标签（避免 `tools/ci/versions.mjs` 在 `main`/`develop` 上因稳定版或 `-dev.0` 声明校验而阻断预发布版本号）。完成独立发布专项 CR 与 `Full CI gate` 后，直接在该远端发布分支提交上打 `v3.*` tag 触发 [`release-rust.yml`](../../.github/workflows/release-rust.yml)，随后关闭只审查 PR 并清理临时基线分支；预发布分支不提前合并进 `main`，也不改变 `develop` 的 `-dev.0` 版本号。
 - **发布专项 CR 必查三维度**（由未参与发布准备的独立只读审查者执行）：
   1. **交付与证据**：核对自上一稳定 tag 到候选提交的累计变更摘要、已有 PR 评审与验证记录，确认无遗漏或未闭环项；
   2. **发布一致性**：核对 `Cargo.toml`、`Cargo.lock`、`versions.json` 及全部锚点文档、双语 `CHANGELOG`、`STATUS.*`、`ROADMAP.*`、依赖许可清单与 `issue-seal` 一致性；

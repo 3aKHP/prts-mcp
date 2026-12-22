@@ -25,7 +25,7 @@ Grade: Release
 - [ ] `node tools/ci/dependency-licenses.mjs` 与 `node tools/ci/issue-seal.mjs` 通过，且无未决阻断性依赖审计飘红、过期豁免或未复核的 yanked 依赖（见 `docs/dev/SLD.md`）
 - [ ] 首次发布 `issue-seal` 前：已在仓库 Settings → Pages 将部署源设为 **GitHub Actions**（确保合并至 `main` 触发 `pages.yml` 时可正常部署）
 - [ ] 面向 `main` 的 `Full CI gate`（五平台原生归档、npm/PyPI 探测、Docker 构建与候选聚合）全绿
-- [ ] 独立发布专项 CR（交付证据、发布一致性、跨 PR 集成风险）完成，所有 Blocking / Should-fix 已闭环
+- [ ] 独立发布专项 CR（交付证据、发布一致性、跨 PR 集成风险）完成：全部 Blocking 已修复，Should-fix 已修复或书面记录延后理由与跟踪方式
 - [ ] 候选合并与 tag 批准已记录（维护者人工批准或显式 Release `LAND` 授权）：
 
 ## Release CR

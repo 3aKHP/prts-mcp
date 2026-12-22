@@ -4,7 +4,7 @@
 
 - 公开文档写作规范见 [`DOCUMENTING.md`](DOCUMENTING.md)
 - 跨平台开发环境与验证命令见 [`ENVIRONMENT.md`](ENVIRONMENT.md)
-- PR 分级与双轨评审流程见 [`WORKFLOW.md`](WORKFLOW.md)
+- PR 分级、本地独立评审与非阻塞 Bot 信号规则见 [`WORKFLOW.md`](WORKFLOW.md)，受托推进与并发执行见 [`SLD.md`](SLD.md)
 - 外部贡献者指南见 [`CONTRIBUTING.zh-CN.md`](../../CONTRIBUTING.zh-CN.md) / [`CONTRIBUTING.md`](../../CONTRIBUTING.md)
 - AI 协作者日常指令见 [`CLAUDE.md`](../../CLAUDE.md)
 

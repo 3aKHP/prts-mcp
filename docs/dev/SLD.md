@@ -33,12 +33,12 @@ PRTS-MCP 将“**质量门禁**”与“**操作授权**”拆分为两条完全
 
 | 变更分级 | `SHIP` | `LAND`（隐含 `SHIP`） | `DEPLOY`（独立正交） |
 | --- | --- | --- | --- |
-| **Quick PR** | 从 `develop` 建短分支 → 实现与本地验证 → `commit`、`push`、开 PR | CI 全绿后 `--merge` 合入 `develop` → 清理短分支、拉齐 `develop` | Pre-Deploy CR（含未审代码高风险快检）→ 试运行或上线并核验 |
-| **Standard PR** | 从 `develop` 建短分支 → 实现、验证与本地 Tier 1 独立 CR → `commit`、`push`、开 PR | 本地 Tier 1 CR 清零（含实质修复增量复核）且 CI 全绿 → `--merge` 合入 `develop` → 清理短分支 | Pre-Deploy CR → 试运行或上线并核验 |
+| **Quick PR** | 从目标集成分支（3.x 为 `develop`，LTS 为对应维护分支）建短分支 → 实现与本地验证 → `commit`、`push`、开 PR | CI 全绿后 `--merge` 合入目标分支 → 清理短分支、拉齐基线 | Pre-Deploy CR（含未审代码高风险快检）→ 试运行或上线并核验 |
+| **Standard PR** | 从目标集成分支（3.x 为 `develop`，LTS 为对应维护分支）建短分支 → 实现、验证与本地 Tier 1 独立 CR → `commit`、`push`、开 PR | 本地 Tier 1 CR 清零（全部 `Blocking` 修复，`Should-fix` 修复或记录延后理由；实质修复须增量复核）且 CI 全绿 → `--merge` 合入目标分支 → 清理短分支 | Pre-Deploy CR → 试运行或上线并核验 |
 | **Huge PR** | 本地专题计划 → 拆分多个 Standard PR 实现 → 整体五透镜深度审查 → 开 PR | 五透镜审查与各拆分 PR 门禁全部清零且 CI 全绿 → 顺序 `--merge` 合入 `develop` → 清理短分支 | Pre-Deploy CR → 试运行或上线并核验 |
-| **Hot-Fix** | 从 `main` 建 `fix/vX.Y.Z-*` → 最小修复、验证与 Tier 1 CR → 开 PR 至 `main` | `Full CI gate` 与 CR 全绿 → 合并至 `main` → 核对 `main` CI → 打 patch tag → 核验发布渠道 → 同步/移植至维护线与 `develop` | Pre-Deploy CR → 生产紧急升级并核验健康、版本与日志 |
-| **3.x 预发布** | 从已审 `develop` 拉出 `release/v3.x.y-*` → 冻结预发布版本 → 独立发布 CR 与只审查 PR（带 `ci:full`） | 独立 CR 与 `Full CI gate` 全绿 → 在远端发布分支提交上打 `v3.x.y-*` tag → 核验 `next` / Prerelease 渠道 → 关闭只审查 PR 并清理临时分支（不合入 `main`/`develop`） | Pre-Deploy CR → 生产灰度或 RC 试运行并核验（保留回滚副本） |
-| **Release** | 从 `develop` 拉出 `release/vX.Y.Z` → 冻结版本、`versions.json`、锚点文档与双语 `CHANGELOG` → 独立发布专项 CR → 开 `release/vX.Y.Z → main` PR | 独立发布 CR 与 `Full CI gate` 全绿 → 合并至 `main` → 核对 `main` CI → 打正式 `vX.Y.Z` tag → 核验五条公开渠道就位 → 追加 Reopen（`-dev.0`）提交并经 PR 回灌 `develop`、清理分支 | Pre-Deploy CR → 生产正式版升级并核验健康、工具面、同步状态与回滚清理 |
+| **Hot-Fix** | 从 `main` 建 `fix/vX.Y.Z-*` → 最小修复、验证与非平凡变更的 Tier 1 CR → 开 PR 至 `main` | 门禁（`Full CI gate` + 非平凡变更 Tier 1 CR）全绿 → 合并至 `main` → 核对 `main` post-merge CI → 打 patch tag → 核验发布渠道 → 同步/移植至维护线与 `develop` | Pre-Deploy CR → 生产紧急升级并核验健康、版本与日志 |
+| **3.x 预发布** | 从已审 `develop` 快照拉出 `release/v3.x.y-*` 冻结预发布版本，并基于同一快照建立临时审查基线分支 → 独立发布 CR → 开面向该临时基线的只审查 PR（加 `ci:full` 标签，避开 `main`/`develop` 版本锚点校验冲突） | 独立发布 CR 与 `Full CI gate` 全绿 → 在远端发布分支提交上打 `v3.x.y-*` tag → 核验 `next` / Prerelease 五渠道 → 关闭只审查 PR 并清理临时基线与发布分支（不合入 `main`/`develop`） | Pre-Deploy CR → 生产灰度或 RC 试运行并核验（保留回滚副本） |
+| **Release** | 从 `develop` 拉出 `release/vX.Y.Z` → 冻结版本、`versions.json`、锚点文档与双语 `CHANGELOG` → 独立发布专项 CR → 开 `release/vX.Y.Z → main` PR | 独立发布 CR 与 `Full CI gate` 全绿 → 合并至 `main` → 核对 `main` post-merge CI → 打正式 `vX.Y.Z` tag → 核验五条公开渠道就位 → 追加 Reopen（`-dev.0`）提交并经 PR 回灌 `develop`、清理分支 | Pre-Deploy CR → 生产正式版升级并核验健康、工具面、同步状态与回滚清理 |
 
 常见授权组合示例：
 
@@ -58,7 +58,7 @@ PRTS-MCP 将“**质量门禁**”与“**操作授权**”拆分为两条完全
 **硬红线（任何 SLD 授权均不可绕过）**：
 
 - **质量门禁不可降级**：不得跳过或削弱本级必需的 CI、`Full CI gate`、Tier 1 独立 CR、五透镜深度审查、发布专项 CR 或 `DEPLOY` 必做的部署前 CR。
-- **Git 历史与合入防线不可破坏**：禁止 `git push --force`、禁止 `--no-verify`、禁止 `--amend` 已推送提交、禁止 squash merge，也严禁直接向 `main`、`lts/2.8` 或 `lts/1.7` 推送提交。
+- **Git 历史与合入防线不可破坏**：禁止 `git push --force`、禁止 `--no-verify`、禁止 `--amend` 已推送提交、禁止 squash merge，也严禁直接向 `develop`、`main`、`lts/2.8` 或 `lts/1.7` 推送提交（[`WORKFLOW.md`](WORKFLOW.md#1-核心硬规则) 中 `develop` 分支保护为人类维护者保留的应急直推豁免严格位于 SLD 授权范围之外）。
 - **隐私、凭据与加密诊断边界不可越过**：禁止将 `CLAUDE.local.md`、`.env`、`.mcp.json`、`docker-compose.override.yml`、Token、私钥、私有代理/镜像地址、本地工作目录或未脱敏的 `issue-seal` 解密内容（见 [`ADR-0025`](adr/ADR-0025-issue-seal-encrypted-diagnostics.md)）写入受追踪路径、commit message、PR、Issue 或公开文档。
 - **发布异常不重打 tag**：多渠道发布流水线（`release-rust.yml`）中如遇单渠道网络抖动或注册表传播失败，必须遵循 [`RELEASE-CD-RECOVERY.md`](RELEASE-CD-RECOVERY.md) 在原 workflow run 幂等恢复，严禁删除重打 tag 或重新打包覆盖。
 - **未决高危风险必须熔断停步**：遇到未预批准的不可逆数据卷或 SQLite Schema 变更、部署后健康／版本核验失败（严禁盲目覆盖损坏现有数据卷）、评审出现未决架构或安全 Blocking 分歧、意外触发 Huge PR 门槛，或出现未决依赖审计飘红时，立即停步、保留现场并汇报。
@@ -139,10 +139,10 @@ PRTS-MCP 的依赖安全与合规校验覆盖 Rust 依赖锁文件（`Cargo.lock
 保持审计与许可门禁阻塞，采用独立的定向修复 PR 先合入 `develop`（紧急生产漏洞走 `Hot-Fix` 至 `main`）以解阻流水线：
 
 1. **分诊评估**：核实 GHSA／CVE／RUSTSEC 编号或撤回原因、严重度、直接或传递依赖链，以及受影响代码是否进入运行时二进制（运行时依赖 vs 仅构建／打包工具依赖），核对 MSRV（`rust-version`）与许可证兼容性。
-2. **独立修复分支与 PR**：新建 `chore/deps-patch-<package>`（或按 [`WORKFLOW.md`](WORKFLOW.md#依赖安全更新) 将 Dependabot 安全 PR 改 base 为 `develop`），严禁将无关依赖修补混入在途业务 PR。
+2. **独立修复分支与 PR**：新建 `chore/v<version>-deps-patch-<package>`（或按 [`WORKFLOW.md`](WORKFLOW.md#依赖安全更新) 将 Dependabot 安全 PR 改 base 为 `develop`），严禁将无关依赖修补混入在途业务 PR。
    - **Rust 依赖（`Cargo.lock`）**：优先使用 `cargo update -p <crate>` 做最小定向更新，同步运行 `node tools/ci/dependency-licenses.mjs --write` 核对第三方许可清单变化，并验证 MSRV、`clippy` 与完整测试。
    - **PyPI 打包工具依赖（`tools/pypi/uv.lock`）**：定向更新锁文件并运行 `uv run --locked --project tools/pypi python -m unittest discover -s tools/pypi/tests`，确认生成的 Wheel 元数据与依赖声明不受影响。
-3. **提交信息与解阻**：Commit 与 PR 正文写明公告 ID／撤回版本、依赖链、可达性判断与验证命令。修复 PR 合入后，在途业务 PR 同步基线或重跑 CI 即可恢复绿灯。
+3. **提交信息与解阻**：Commit 与 PR 正文写明公告 ID／撤回版本、依赖链、可达性判断与验证命令。修复 PR 合入目标基线后，在途业务 PR 必须先合并或 rebase 最新基线，让新一轮 CI 在包含该修复或豁免的候选提交上运行并通过，不能仅对仍携带旧锁文件的提交盲目重跑 CI。
 
 ### 3. 例外豁免路径（Waiver）
 

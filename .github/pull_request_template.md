@@ -5,7 +5,7 @@
     Quick PR        小/中型低风险改动，未触及高风险域；CI 全绿即可合并（无强制独立 CR）
     Standard PR     中型改动或触及高风险域；本地 Tier 1 独立 CR + CI 全绿
     Huge PR         跨模块大型改动；事前专题计划 + 拆分多个 Standard PR + 五透镜深度审查 + CI 全绿
-    Hot-Fix         main 稳定版阻断回归或紧急安全修复（目标 main，合并后回灌 develop）
+    Hot-Fix         main 稳定版阻断回归或紧急安全修复（目标 main；Full CI gate + 非平凡变更 Tier 1 CR，合并核对 main CI 后打 tag 并回灌 develop）
     Release         正式发布（目标 main；请显式选用 .github/PULL_REQUEST_TEMPLATE/release.md）
   （外部 KHPilot Bot Review 为非阻塞补充信号，0 分钟额外等待；受托推进授权见 docs/dev/SLD.md。）
 
