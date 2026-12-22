@@ -17,11 +17,11 @@ PRTS-MCP 3.0 将底层业务实现统一为原生 Rust，同时完整保留 2.8.
 
 ```bash
 # 方案 A：保留 2.x 的 prts-mcp-ts 命令名，直接升级到 3.x
-npm install -g prts-mcp-ts@3.2.5
+npm install -g prts-mcp-ts@3.3.0
 prts-mcp-ts-stdio
 
 # 方案 B：改用 3.x 新主包 prts-mcp（默认启动 HTTP，可通过环境变量切 stdio）
-npm install -g prts-mcp@3.2.5
+npm install -g prts-mcp@3.3.0
 ```
 
 > **关于版本标签的说明**：3.0.0 发布后，不带版本标签的 `npm install -g prts-mcp-ts` 与 `ghcr.io/3akhp/prts-mcp:latest` 会安装 3.x。已固定 GHCR `:2`、npm `@lts-2.8`、精确 `2.8.x` 版本号或未更新锁文件的部署不会被自动升级到 3.x。`lts/2.8` 与 `lts/1.7` 分支将继续接收维护修复至 **2027-07-02**。

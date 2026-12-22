@@ -23,6 +23,7 @@
       {"file": "docs/dev/DOCKER-DISTRIBUTION.md", "pattern": "ghcr\\.io/3akhp/prts-mcp:([0-9]+\\.[0-9]+\\.[0-9]+)"},
       {"file": "docs/migration-2.x-to-3.0.md", "pattern": "`@([0-9]+\\.[0-9]+\\.[0-9]+)`"},
       {"file": "docs/migration-2.x-to-3.0.md", "pattern": "（`:([0-9]+\\.[0-9]+\\.[0-9]+)`"},
+      {"file": "docs/migration-2.x-to-3.0.md", "pattern": "\\nnpm install -g prts-mcp(?:-ts)?@([0-9]+\\.[0-9]+\\.[0-9]+)"},
       {"file": "README.md", "pattern": "cargo install prts-mcp --version ([0-9]+\\.[0-9]+\\.[0-9]+)"},
       {"file": ".mcp.example.json", "pattern": "ghcr\\.io/3akhp/prts-mcp:([0-9]+\\.[0-9]+\\.[0-9]+)"},
       {"file": ".mcp.example.json", "pattern": "prts-mcp-ts@([0-9]+\\.[0-9]+\\.[0-9]+)"},
