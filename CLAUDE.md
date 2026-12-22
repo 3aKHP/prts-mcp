@@ -113,7 +113,7 @@ PRTS-MCP 的 3.x 开发线是位于仓库根目录的原生 Rust 工程，业务
 2. 完成代码或文档修改；若涉及用户可见行为变化，同步更新权威文档与中英文 `CHANGELOG` 的 `Unreleased` 段落。
 3. 按 [`WORKFLOW.md`](docs/dev/WORKFLOW.md) 最小验证矩阵执行本地验证（如 `./scripts/check-runtime.sh --full`）。
 4. 推送分支并打开 PR 至 `develop`（写明 Summary、Test plan、未尽事宜及 `Closes #<issue>` / `Refs #<issue>`）。
-5. 按变更分级执行验证与评审（Quick PR 待 CI 全绿；Standard PR 及以上完成本地独立 CR 并闭环实质问题），由维护者合并或按 `LAND` 授权落地。
+5. 按变更分级执行验证与评审（Quick PR 按第 5 节待 CI 全绿并闭环任何已核实的实质 finding；Standard PR 及以上完成本地独立 CR 并闭环实质问题），由维护者合并或按 `LAND` 授权落地。
 
 ### 路径 B：LTS 维护修复（目标：`lts/2.8` 或 `lts/1.7`）
 1. 先阅读 [`docs/dev/LTS.md`](docs/dev/LTS.md)，从对应 LTS 分支创建 `fix/v2.8.x-<topic>` 或 `fix/v1.7.x-<topic>`。
