@@ -6,6 +6,8 @@
 
 2.8.1 基线时的原始分语言更新日志可在 [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) 查看（[Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)），1.7.1 与 1.7.2 的维护记录来自已发布的 [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) 与 [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) 标签。
 
+## [Unreleased]
+
 ## [3.3.0] - 2026-12-23
 
 **子玩法 VFS 架构、同步凭据隔离与 MITNC-1.0**：引入类 Linux 虚拟文件系统（VFS）子玩法挂载树，覆盖集成战略与卫戍协议（工具数由 24 扩展至 **26 个**，`IMAGES_ENABLED=false` 时为 25 个，零 SQLite Schema 变更）；将 `GITHUB_TOKEN` 严格限定于直连 Release 列表请求；新增 `issue-seal` 后量子加密诊断块支持；并将自有源码与文档许可协议切换为 `MITNC-1.0`。
