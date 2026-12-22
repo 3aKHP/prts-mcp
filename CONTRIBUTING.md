@@ -9,6 +9,8 @@ Before getting started, please review the relevant guides (full index in [`docs/
 - [`docs/dev/ENVIRONMENT.md`](docs/dev/ENVIRONMENT.md) — local toolchain setup and platform verification commands
 - [`docs/dev/STYLE.md`](docs/dev/STYLE.md) — architecture boundaries, coding conventions, and testing requirements
 - [`docs/dev/DOCUMENTING.md`](docs/dev/DOCUMENTING.md) — standards for writing and updating public documentation
+- [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md) — PR grading, independent code review, CI tiers, and verification matrix
+- [`docs/dev/SLD.md`](docs/dev/SLD.md) — delegated execution (`SHIP` / `LAND` / `DEPLOY`), Pre-Deploy CR, concurrent execution, and Audit Drift handling
 - [`docs/dev/LTS.md`](docs/dev/LTS.md) — maintenance scope and workflow for `lts/2.8` and `lts/1.7`
 - [`SECURITY.md`](SECURITY.md#english) — private reporting flow for security vulnerabilities
 
@@ -60,8 +62,8 @@ Root `AGENTS.md` and `CLAUDE.md` define shared collaboration workflows for AI ag
 
 ### Review Process
 
-PRs may receive feedback from human maintainers, automated bots (KHPilot), and clean-context independent reviewers arranged by the maintainer (see [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md)). External contributors do not need to run any specific AI reviewer before opening a PR.
+Review gates follow [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md): Quick PRs require green CI only; Standard PRs and higher require a clean-context local independent review arranged by maintainers alongside green CI; Huge PRs add multi-lens review, and Releases use a dedicated Release CR. External contributors do not need to run any specific AI reviewer before opening a PR.
 
-- Treat automated bot comments as findings to verify rather than automatic merge gates. To request a re-review or ask a follow-up question after pushing fixes, mention `@khpilot` (or `@khpilot[bot]`) in a PR comment.
+- KHPilot Bot Review is a non-blocking external signal (zero extra wait, never a merge gate). Treat bot comments as clues to verify against code, tests, or specifications; to request a re-review after major fixes when needed, mention `@khpilot` (or `@khpilot[bot]`) in a PR comment.
 - Address actionable findings or reply with concrete code, test, or specification evidence if you disagree.
-- CI status is determined by GitHub Checks, and all merges are performed by human maintainers.
+- CI status is determined by GitHub Checks; merges preserve merge-commit history (no squash) and are performed by human maintainers or within explicit [`docs/dev/SLD.md`](docs/dev/SLD.md) `LAND` authorization.

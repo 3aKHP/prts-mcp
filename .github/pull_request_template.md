@@ -2,11 +2,12 @@
   每个 PR 只承载一个主要意图（docs/dev/WORKFLOW.md「核心硬规则」）。
 
   分级——保留适用的一项（docs/dev/WORKFLOW.md「变更分级与高风险域」）：
-    Quick PR        小/中型低风险改动，未触及高风险域
-    Standard PR     中型改动或触及高风险域；双轨 CR（先开 PR 触发 KHPilot，并行本地独立 CR）
-    Huge PR         跨模块大型改动；事前专题计划 + 拆分多个 Standard PR + 多透镜审查
+    Quick PR        小/中型低风险改动，未触及高风险域；CI 全绿即可合并（无强制独立 CR）
+    Standard PR     中型改动或触及高风险域；本地 Tier 1 独立 CR + CI 全绿
+    Huge PR         跨模块大型改动；事前专题计划 + 拆分多个 Standard PR + 五透镜深度审查 + CI 全绿
     Hot-Fix         main 稳定版阻断回归或紧急安全修复（目标 main，合并后回灌 develop）
     Release         正式发布（目标 main；请显式选用 .github/PULL_REQUEST_TEMPLATE/release.md）
+  （外部 KHPilot Bot Review 为非阻塞补充信号，0 分钟额外等待；受托推进授权见 docs/dev/SLD.md。）
 
   Issue 关联：完整解决时单独成行写 `Closes #<issue>`；部分关联或铺垫写 `Refs #<issue>`；无关联时删除。
   文档同改：用户可见变更须同步更新权威文档与中英文 CHANGELOG 的 Unreleased 段落。
