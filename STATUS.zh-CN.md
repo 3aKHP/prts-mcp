@@ -6,7 +6,7 @@
 
 | 分支 / 版本线 | 当前状态 |
 | --- | --- |
-| 公开稳定版（`main`） | [`3.2.5`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.2.5)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
+| 公开稳定版（`main`） | [`3.3.0`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.0)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
 | 主开发分支（`develop`） | `3.3.0-dev.0`（根目录原生 Rust Cargo 工程）。 |
 | `lts/2.8` | Python 与 TypeScript 2.8.x 长期维护线（最新补丁版本 `2.8.2`，功能基线 `2.8.1`，24 个工具）。 |
 | `lts/1.7` | Python 与 TypeScript 1.7.x 长期维护线（最新补丁版本 `1.7.3`，功能基线 `1.7.0`，32 个工具）。 |
@@ -15,13 +15,17 @@
 ## 3.x 架构与仓库结构
 
 - **运行时**：仓库根目录为原生 Rust 工程，静态链接 C 正则引擎组件（`vendor/quickjs-regexp/`），无需 JavaScript 或 Python 业务运行时。
-- **核心能力**：提供 26 个 MCP 工具（`IMAGES_ENABLED=false` 时为 25 个；`3.2.x` 稳定版为 24 / 23 个），同时支持传统有状态会话（legacy）与 `2026-07-28` 无状态现代信封（modern）两代 MCP 协议，支持 Streamable HTTP 与 stdio 两种传输方式，并具备感知数据代际激活的游戏表、关卡、剧情与立绘自动同步能力。
+- **核心能力**：提供 26 个 MCP 工具（`IMAGES_ENABLED=false` 时为 25 个），同时支持传统有状态会话（legacy）与 `2026-07-28` 无状态现代信封（modern）两代 MCP 协议，支持 Streamable HTTP 与 stdio 两种传输方式，并具备感知数据代际激活的游戏表、关卡、剧情与立绘自动同步能力。
 - **各入口默认传输方式**：
   - `prts-mcp`（原生二进制、Cargo 安装与 npm 新主包）：默认使用 Streamable HTTP（`:3000/mcp`）；设置 `PRTS_TRANSPORT=stdio` 切换为 stdio。
   - `prts-mcp-ts`、`prts-mcp-ts-bun`（HTTP）与 `prts-mcp-ts-stdio`（stdio）：底层调用 Rust 二进制，保留 2.x 固定传输行为。
   - `prts-mcp-ghcr`（Docker 镜像默认入口，3.2.2+ PyPI Wheel 启动桥同样调用该入口）：保留默认 `stdio`；设置 `PRTS_TRANSPORT=http` 切换为 HTTP。
   - `prtsctl`（3.2.2 新增）：提供管理子命令（`config`、`doctor`、`data`、`service`、`runtime`、`serve`、`completion`），无参数运行时仅输出帮助信息。
 - **仓库目录结构**：根目录包含 `Cargo.toml`、`src/`、`native/`、`vendor/`、`tests/`、`contracts/`、`tools/`、`packaging/` 与 `Dockerfile`。旧 Python 与 TypeScript 实现在 `lts/2.8` 与 `lts/1.7` 分支独立维护（见 [LTS 维护政策](docs/dev/LTS.md)）。源码许可证与第三方内容版权声明分别见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+
+## 3.3.0 — 子玩法 VFS 架构、同步凭据隔离与 MITNC-1.0
+
+引入类 Linux 虚拟文件系统（VFS）子玩法挂载树（`list_modes`、`get_mode_entry` 与 `search(scope="modes", path_prefix=...)`），将工具面扩展至 **26 个**（`IMAGES_ENABLED=false` 时为 25 个），在零 SQLite Schema 变更（保持 `user_version=1`）下覆盖集成战略（`rogue_1`–`rogue_6` 通用资料、主题独有模块、按手记名查结局与按干员查月度小队）和卫戍协议（支持新版 `AUTOCHESS` 与旧版 `AUTOCHESS_SEASON`、分模式首领生命值、策略限制、基础与精锐干员对照、驻防特质、盟约与装备合成）。同步将 `GITHUB_TOKEN` 严格收敛至 `api.github.com` Release 列表首跳请求，新增后量子加密 Issue 诊断块支持（`issue-seal` / `private-context:v1`），清理锁定依赖与安全告警，并将自有源码与文档许可协议切换为 `MITNC-1.0`（`LicenseRef-MITNC-1.0`，见 [ADR-0026](docs/dev/adr/ADR-0026-mitnc-source-license.md)）。
 
 ## 3.2.5 — 稳定化、五渠道验收与里程碑收官
 

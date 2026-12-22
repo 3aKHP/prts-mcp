@@ -6,23 +6,26 @@
 
 2.8.1 基线时的原始分语言更新日志可在 [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) 查看（[Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)），1.7.1 与 1.7.2 的维护记录来自已发布的 [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) 与 [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) 标签。
 
-## [Unreleased]
+## [3.3.0] - 2026-12-23
+
+**子玩法 VFS 架构、同步凭据隔离与 MITNC-1.0**：引入类 Linux 虚拟文件系统（VFS）子玩法挂载树，覆盖集成战略与卫戍协议（工具数由 24 扩展至 **26 个**，`IMAGES_ENABLED=false` 时为 25 个，零 SQLite Schema 变更）；将 `GITHUB_TOKEN` 严格限定于直连 Release 列表请求；新增 `issue-seal` 后量子加密诊断块支持；并将自有源码与文档许可协议切换为 `MITNC-1.0`。
 
 ### 新增
 
-- 新增 `list_modes`、`get_mode_entry`，可浏览集成战略和卫戍协议资料。`search(scope="modes")` 支持按 `path_prefix` 限定范围，可按手记标题查找结局、按干员查找月度小队。
-- 卫戍协议支持对照干员基础与精锐状态，并按赛季互查驻防特质、盟约成员、装备合成和效果。
-- 卫戍协议补充各模式首领生命值、经核对的图鉴链接、策略干员与限制条件，以及赛季版本信息。
-- 为公开 GitHub Issue 新增后量子加密诊断块支持（`issue-seal` / `private-context:v1`），提供仓库公钥清单（`.github/issue-seal.json`）、标准 `age` 公钥（`.github/private-context.pub`）、离线 GitHub Pages 加密页（`.github/pages/seal/`）、CI 一致性校验与 `ADR-0025`。
-- 补齐结构化 GitHub Issue 模板（`.github/ISSUE_TEMPLATE/`，涵盖缺陷报告、功能提案、备忘与安全报告引导）及 Pull Request 模板（`.github/pull_request_template.md` 与 `.github/PULL_REQUEST_TEMPLATE/release.md`）。
+- 新增 `list_modes`、`get_mode_entry`，可浏览集成战略和卫戍协议资料。`search(scope="modes")` 支持按 `path_prefix` 限定范围，可按手记标题查找结局、按干员查找月度小队（#372、#373、#382）。
+- 卫戍协议支持对照干员基础与精锐状态，并按赛季互查驻防特质、盟约成员、装备合成和效果（#381）。
+- 卫戍协议补充各模式首领生命值、经核对的图鉴链接、策略干员与限制条件，以及赛季版本信息（#380）。
+- 为公开 GitHub Issue 新增后量子加密诊断块支持（`issue-seal` / `private-context:v1`），提供仓库公钥清单（`.github/issue-seal.json`）、标准 `age` 公钥（`.github/private-context.pub`）、离线 GitHub Pages 加密页（`.github/pages/seal/`）、CI 一致性校验与 `ADR-0025`（#374）。
+- 补齐结构化 GitHub Issue 模板（`.github/ISSUE_TEMPLATE/`，涵盖缺陷报告、功能提案、备忘与安全报告引导）及 Pull Request 模板（`.github/pull_request_template.md` 与 `.github/PULL_REQUEST_TEMPLATE/release.md`）（#375）。
 
 ### 变更
 
-- 将 PRTS-MCP 自有源代码与文档的许可协议由 MIT 变更为源码可用协议 MIT + NO CLAUDE License（`MITNC-1.0` / `LicenseRef-MITNC-1.0`），同步更新 Cargo（`license-file = "LICENSE"`）、npm（`SEE LICENSE IN LICENSE`）与 PyPI（`LicenseRef-MITNC-1.0`）发行元数据，并在 `ADR-0026` 中记录本次决策。依据第 2(c) 条，独立用户仍可自由通过 Claude Desktop、Claude Code 等自选工具接入或开发本项目；既有 MIT 历史版本及 `lts/2.8`、`lts/1.7` 分支保持不变。
+- 将 PRTS-MCP 自有源代码与文档的许可协议由 MIT 变更为源码可用协议 MIT + NO CLAUDE License（`MITNC-1.0` / `LicenseRef-MITNC-1.0`），同步更新 Cargo（`license-file = "LICENSE"`）、npm（`SEE LICENSE IN LICENSE`）与 PyPI（`LicenseRef-MITNC-1.0`）发行元数据，并在 `ADR-0026` 中记录本次决策（#384）。依据第 2(c) 条，独立用户仍可自由通过 Claude Desktop、Claude Code 等自选工具接入或开发本项目；既有 MIT 历史版本及 `lts/2.8`、`lts/1.7` 分支保持不变。
+- 更新 `Cargo.lock` 中四项已撤回依赖（`pin-project-lite` `0.2.17` → `0.2.19`、`serde` / `serde_core` / `serde_derive` `1.0.229` → `1.0.230`）并同步 `contracts/dependency-licenses.json`（#386）；将打包工具环境 `tools/pypi/uv.lock` 中的 `filelock` 由 `4.2.6` 升级至 `4.3.0`（#378）。
 
 ### 安全
 
-- 查询 GitHub Release 列表时，仅向 `api.github.com` 发送的每页首个请求携带 `GITHUB_TOKEN`。重定向、镜像、清单及资产下载请求不再携带该令牌。加载配置时拒绝包含空白、不可打印字符或非 ASCII 字符的令牌。
+- 查询 GitHub Release 列表时，仅向 `api.github.com` 发送的每页首个请求携带 `GITHUB_TOKEN`。重定向、镜像、清单及资产下载请求不再携带该令牌。加载配置时拒绝包含空白、不可打印字符或非 ASCII 字符的令牌（#379）。
 
 ## [3.2.5] - 2026-12-03
 
