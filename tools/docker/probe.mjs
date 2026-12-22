@@ -71,7 +71,7 @@ try {
  const bad=await new Promise((resolve,reject)=>{const child=startStdio(`${prefix}-bad`,['--network','none'],{PRTS_TRANSPORT:'http',PORT:'abc'});let stderr='',stdout='';child.stderr.on('data',d=>{stderr+=d;});child.stdout.on('data',d=>{stdout+=d;});child.stdin.end();const timer=setTimeout(()=>{child.kill();reject(Error('Invalid PORT exit timeout'));},15000);child.on('close',code=>{clearTimeout(timer);resolve({code,stderr,stdout});});});
  assert.equal(bad.code,1);assert.equal(bad.stdout,'');assert.match(bad.stderr,/PORT must be numeric/);
  checks.push({case:'GHCR HTTP non-numeric PORT reports stderr and exits 1'});
- const off=await http(`${prefix}-http`,fresh);assert.match(JSON.stringify(await off.call('get_operator_basic_info',{name:'阿米娅'})),/阿米娅/);assert.equal((await off.modern()).tools.length,23);
+ const off=await http(`${prefix}-http`,fresh);assert.match(JSON.stringify(await off.call('get_operator_basic_info',{name:'阿米娅'})),/阿米娅/);assert.equal((await off.modern()).tools.length,25);
  assert.equal(docker(['exec',`${prefix}-http`,'cat','/proc/1/comm']).trim(),'tini');
  checks.push({case:'explicit HTTP with default PORT 3000, legacy/modern MCP and tini PID1 stop',exit:await stop(`${prefix}-http`)});
  console.log(`DOCKER_STAGE: ${id} isolated mirror and actual legacy TS volume`);

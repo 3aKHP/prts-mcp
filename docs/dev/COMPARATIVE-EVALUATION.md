@@ -336,4 +336,4 @@ python3 -m unittest discover -s tools/experiments/tests -p 'test_*.py'
 
 同时运行适用的示例。涉及远程驱动的改动，还需要在独立环境中验证并保留证据。
 
-PR 描述中请写明计划与产物的标识、公开报告、收益与退化、结论的适用范围，以及运行时或依赖版本的变化，并按 [`WORKFLOW.md`](WORKFLOW.md) 完成对应的验证与双轨审查。
+PR 描述中请写明计划与产物的标识、公开报告、收益与退化、结论的适用范围，以及运行时或依赖版本的变化，并按 [`WORKFLOW.md`](WORKFLOW.md) 完成对应的验证与独立评审。

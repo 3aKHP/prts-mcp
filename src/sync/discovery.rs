@@ -4,6 +4,7 @@
 //! repo, so data sync filters by tag prefix and orders by the
 //! (versionId, revision) tuple — never by created_at or raw strings.
 
+use crate::config::DataSource;
 use serde_json::Value;
 
 use super::transport::Transport;
@@ -192,12 +193,13 @@ pub fn latest_data_release(releases: &[Value]) -> Result<Option<Value>, SyncErro
 /// `listReleases`: the tag-prefix-filtered list API. None on any failure.
 pub async fn list_releases(
     transport: &dyn Transport,
-    owner: &str,
-    repo: &str,
+    source: &DataSource,
     timeout_ms: u64,
 ) -> Option<Vec<Value>> {
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=100");
-    let data = transport.fetch_json(&url, timeout_ms).await.ok()?;
+    let data = transport
+        .fetch_releases(source, None, timeout_ms)
+        .await
+        .ok()?;
     data.as_array().cloned()
 }
 
@@ -207,17 +209,16 @@ pub async fn list_releases(
 /// unproven).
 pub async fn list_releases_paginated(
     transport: &dyn Transport,
-    owner: &str,
-    repo: &str,
+    source: &DataSource,
     stop: impl Fn(&Value) -> bool,
 ) -> Option<Vec<Value>> {
-    const MAX_PAGES: usize = 20;
+    const MAX_PAGES: u32 = 20;
     let mut releases: Vec<Value> = Vec::new();
     for page in 1..=MAX_PAGES {
-        let url = format!(
-            "https://api.github.com/repos/{owner}/{repo}/releases?per_page=100&page={page}"
-        );
-        let data = transport.fetch_json(&url, 10_000).await.ok()?;
+        let data = transport
+            .fetch_releases(source, Some(page), 10_000)
+            .await
+            .ok()?;
         let page_items = data.as_array()?.clone();
         releases.extend(page_items.clone());
         if page_items.iter().any(&stop) {
@@ -281,7 +282,8 @@ pub async fn check_latest_release(
     spec: &ReleaseSpec,
     timeout_ms: u64,
 ) -> Result<Option<(String, String)>, SyncError> {
-    let Some(releases) = list_releases(transport, &spec.owner, &spec.repo, timeout_ms).await else {
+    let source = DataSource::parse(Some(&spec.repo_slug())).map_err(SyncError::message)?;
+    let Some(releases) = list_releases(transport, &source, timeout_ms).await else {
         return Ok(None);
     };
     let latest = latest_data_release(&releases)?;

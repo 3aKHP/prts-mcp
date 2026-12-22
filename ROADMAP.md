@@ -2,7 +2,11 @@
 
 [简体中文](ROADMAP.zh-CN.md)
 
-The current public stable release is `3.2.5`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.2.5-dev.0`).
+The current public stable release is `3.3.0`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.0-dev.0`).
+
+## 3.3.0 — Gamemode VFS Architecture, Sync Hardening & MITNC-1.0
+
+Shipped the Linux VFS-style mount tree (`ModeProvider` plugin layer) and two general-purpose tools (`list_modes`, `get_mode_entry`) alongside `search(scope="modes", path_prefix=...)`, bringing the tool surface to **26 tools** (`25` when `IMAGES_ENABLED=false`) without per-mode tool proliferation. Phase 1 covers **Integrated Strategies** (`rogue_1`–`rogue_6` shared categories + theme-specific modules gated by `moduleTypes`, plus note-title and member lookup) and **Stronghold Protocol** (formal seasons available in the snapshot, including versioned `AUTOCHESS` and legacy `AUTOCHESS_SEASON`, per-mode boss HP, base/elite operator comparisons, garrison traits, bonds, and equipment recipes) with zero SQLite schema changes (`user_version=1`) and verified cross-tool links to `read_story`, `get_operator_basic_info`, `get_enemy_info`, and `get_stage_info` ([ADR-0024](docs/dev/adr/ADR-0024-gamemode-vfs-architecture.md)). Also scoped `GITHUB_TOKEN` strictly to direct Release list requests, added `issue-seal` encrypted diagnostic support ([ADR-0025](docs/dev/adr/ADR-0025-issue-seal-encrypted-diagnostics.md)), and relicensed project-owned source and docs to `MITNC-1.0` ([ADR-0026](docs/dev/adr/ADR-0026-mitnc-source-license.md)). Follow-up `3.3.x` work will evaluate Stronghold Protocol multi-version browsing and upstream historical season archival.
 
 ## 3.2.5 — Stabilization, Five-Channel Verification & Milestone Release
 

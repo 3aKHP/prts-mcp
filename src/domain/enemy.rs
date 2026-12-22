@@ -117,7 +117,7 @@ pub fn name_to_enemy_id(view: &DataView) -> Result<Arc<Vec<(String, String)>>, S
     )
 }
 
-fn resolve_enemy_id(view: &DataView, name: &str) -> Result<Option<String>, String> {
+pub(crate) fn resolve_enemy_id(view: &DataView, name: &str) -> Result<Option<String>, String> {
     Ok(name_to_enemy_id(view)?
         .iter()
         .find(|(n, _)| n == name)

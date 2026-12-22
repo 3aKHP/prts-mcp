@@ -651,10 +651,6 @@ mod tests {
         fn mirrors(&self) -> Vec<String> {
             self.mirrors.clone()
         }
-
-        fn github_headers(&self) -> Vec<(String, String)> {
-            vec![]
-        }
     }
 
     fn temp_spec(name: &str) -> (PathBuf, ReleaseSpec) {
@@ -1126,9 +1122,6 @@ mod tests {
                 Err(TransportError::Network("unused".into()))
             }
             fn mirrors(&self) -> Vec<String> {
-                vec![]
-            }
-            fn github_headers(&self) -> Vec<(String, String)> {
                 vec![]
             }
         }

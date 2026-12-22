@@ -1,6 +1,6 @@
 {
   "schema_version": "prts-rust-plan/dependency-licenses/v2",
-  "recorded_at": "2026-11-08",
+  "recorded_at": "2026-12-22",
   "toolchain": "1.96.1 (rust-toolchain.toml)",
   "lockfile": "Cargo.lock (committed)",
   "lock_package_count": 301,
@@ -47,7 +47,7 @@
   ],
   "notes": [
     "No GPL/AGPL-only dependency enters the build; the single LGPL mention is an OR alternative of r-efi (not selected).",
-    "Package artifacts ship the outer repo LICENSE (MIT) + NOTICE (third-party content incl. PRTS Wiki CC BY-NC-SA data terms) — see tools/package-native.mjs.",
+    "Package artifacts ship the outer repo LICENSE (MITNC-1.0 / LicenseRef-MITNC-1.0) + NOTICE (third-party content incl. PRTS Wiki CC BY-NC-SA data terms) — see tools/package-native.mjs.",
     "The registry dependency inventory is generated from the locked Cargo metadata; vendored components are recorded separately.",
     "The SQLite dataset adds rusqlite/libsqlite3-sys with bundled SQLite; SQLite itself is public domain. New registry dependencies retain permissive licenses."
   ],
@@ -888,7 +888,7 @@
     },
     {
       "name": "pin-project-lite",
-      "version": "0.2.17",
+      "version": "0.2.19",
       "license": "Apache-2.0 OR MIT",
       "repository": "https://github.com/taiki-e/pin-project-lite"
     },
@@ -1122,19 +1122,19 @@
     },
     {
       "name": "serde",
-      "version": "1.0.229",
+      "version": "1.0.230",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/serde-rs/serde"
     },
     {
       "name": "serde_core",
-      "version": "1.0.229",
+      "version": "1.0.230",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/serde-rs/serde"
     },
     {
       "name": "serde_derive",
-      "version": "1.0.229",
+      "version": "1.0.230",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/serde-rs/serde"
     },

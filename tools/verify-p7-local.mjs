@@ -88,8 +88,8 @@ const responseOf = (id) => {
 check("standalone binary runs with empty PATH (no Node/Bun)", !err.includes("error"));
 const toolsList = responseOf(9);
 check(
-  "tools/list exposes all 24 tools",
-  toolsList?.result?.tools?.length === 24,
+  "tools/list exposes all 26 tools",
+  toolsList?.result?.tools?.length === 26,
   `count=${toolsList?.result?.tools?.length}`,
 );
 const listStages = responseOf(10);

@@ -247,9 +247,6 @@ mod tests {
         fn mirrors(&self) -> Vec<String> {
             vec![]
         }
-        fn github_headers(&self) -> Vec<(String, String)> {
-            vec![]
-        }
     }
     #[tokio::test(start_paused = true)]
     async fn json_periodic_cycle_is_not_delayed_by_startup_retry_chain() {

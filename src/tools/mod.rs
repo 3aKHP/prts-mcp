@@ -2,6 +2,7 @@
 
 pub mod artwork_tools;
 pub mod gamedata_tools;
+mod mode_tools;
 pub mod output;
 pub mod story_tools;
 pub mod wiki_tools;
@@ -21,9 +22,7 @@ pub type DispatchFuture<'a> = Pin<Box<dyn Future<Output = DispatchResult> + Send
 
 pub type DispatchFn = for<'a> fn(&'a AppHandle, &'a Value) -> DispatchFuture<'a>;
 
-/// A registered tool: name + description + input schema published verbatim
-/// from the oracle's tools/list capture (contracts/cases/golden), plus the
-/// dispatch entry point.
+/// A registered tool's public declaration and dispatch entry point.
 #[derive(Clone)]
 pub struct ToolEntry {
     pub name: &'static str,
@@ -162,9 +161,8 @@ async fn sqlite_dispatch(
     })
 }
 
-/// Embed a tool declaration captured from the oracle (name/description/
-/// inputSchema with the captured key order) and wrap a synchronous
-/// dispatcher into the boxed-future slot.
+/// Embed a tool declaration and wrap a synchronous dispatcher into the
+/// boxed-future slot.
 macro_rules! tool {
     ($name:literal, $dispatch:path) => {
         ToolEntry {
@@ -220,7 +218,7 @@ macro_rules! tool_async {
 }
 
 /// The full tool surface: `operator_artwork` is registered only when
-/// IMAGES_ENABLED (TS registers artwork behind the same gate; 24 vs 23).
+/// IMAGES_ENABLED (26 tools with images and 25 without).
 pub fn registry() -> Vec<ToolEntry> {
     registry_for(true)
 }
@@ -267,6 +265,8 @@ pub fn registry_for(images_enabled: bool) -> Vec<ToolEntry> {
             story_tools::find_character_appearances
         ),
         tool!("find_speakers_in", story_tools::find_speakers_in),
+        tool!("list_modes", mode_tools::list_modes),
+        tool!("get_mode_entry", mode_tools::get_mode_entry),
     ];
     if images_enabled {
         tools.push(tool_async!(

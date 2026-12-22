@@ -1,6 +1,6 @@
 [package]
 name = "prts-mcp"
-version = "3.2.5"
+version = "3.3.0"
 edition = "2021"
 rust-version = "1.89"
 publish = ["crates-io"]
@@ -11,7 +11,7 @@ keywords = ["mcp", "arknights", "prts", "game-data"]
 categories = ["command-line-utilities"]
 readme = "README.md"
 include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/rust-toolchain.toml", "/src/**", "!/src/bin/prts-mcp-rust.rs", "/native/**", "/vendor/**", "/contracts/data-declarations.json", "/contracts/sqlite-schema-v1.sql", "/examples/data_compiler.rs", "/examples/data_compiler/**", "/LICENSE", "/NOTICE", "/README.md", "/CHANGELOG.md"]
-license = "MIT"
+license-file = "LICENSE"
 
 [lib]
 name = "prts_mcp_rust"

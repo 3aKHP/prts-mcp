@@ -118,7 +118,7 @@ async function stdio(bin, overrides, images = false) {
     assert.equal(hello.result.serverInfo.version, version);
     state.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     const tools = await call('tools/list', {});
-    assert.equal(tools.result.tools.length, images ? 24 : 23);
+    assert.equal(tools.result.tools.length, images ? 26 : 25);
     if (!images) {
       const basic = await call('tools/call', { name: 'get_operator_basic_info', arguments: { name: '阿米娅' } });
       assert.deepEqual(basic.result, golden('operator.basic.default'));
@@ -130,7 +130,7 @@ async function stdio(bin, overrides, images = false) {
     assert.deepEqual(await bounded(state.closed, state, 'stdio EOF'), { code: 0, signal: null });
     assert.equal(buffer.trim(), '');
     for (const line of state.stdout.trim().split('\n')) assert.equal(JSON.parse(line).jsonrpc, '2.0');
-    checks.push({ bin, transport: 'stdio', tools: images ? 24 : 23, exit: 'EOF -> 0', path: 'empty' });
+    checks.push({ bin, transport: 'stdio', tools: images ? 26 : 25, exit: 'EOF -> 0', path: 'empty' });
   } finally { if (state.child.exitCode === null) state.child.kill(); }
 }
 async function freePort() {
@@ -175,7 +175,7 @@ async function http(bin, overrides) {
     assert.ok(hello.session);
     await send('notifications/initialized', {}, undefined, { 'Mcp-Session-Id': hello.session });
     const listed = await send('tools/list', {}, 2, { 'Mcp-Session-Id': hello.session });
-    assert.equal(listed.body.result.tools.length, 23);
+    assert.equal(listed.body.result.tools.length, 25);
     const basic = await send('tools/call', { name: 'get_operator_basic_info', arguments: { name: '阿米娅' } }, 3,
       { 'Mcp-Session-Id': hello.session });
     assert.deepEqual(basic.body.result, golden('operator.basic.default'));
@@ -183,7 +183,7 @@ async function http(bin, overrides) {
     const modernParams = { _meta: { 'io.modelcontextprotocol/protocolVersion': modern,
       'io.modelcontextprotocol/clientInfo': init.clientInfo, 'io.modelcontextprotocol/clientCapabilities': {} } };
     const direct = await send('tools/list', modernParams, 4, { 'MCP-Protocol-Version': modern, 'Mcp-Method': 'tools/list' });
-    assert.equal(direct.body.result.tools.length, 23);
+    assert.equal(direct.body.result.tools.length, 25);
     state.child.kill('SIGTERM');
     const exit = await bounded(state.closed, state, 'HTTP shutdown');
     assert.ok(exit.code === 0 || exit.signal === 'SIGTERM' || baseline && exit.code === 143 || config.os === 'win32' && exit.code === 1,

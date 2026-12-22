@@ -64,9 +64,6 @@ impl Transport for Offline {
     fn mirrors(&self) -> Vec<String> {
         vec![]
     }
-    fn github_headers(&self) -> Vec<(String, String)> {
-        vec![]
-    }
 }
 #[tokio::test]
 async fn held_database_lock_exhausts_budget_without_network() {

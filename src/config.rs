@@ -22,7 +22,7 @@ pub fn parse_max_image_bytes(raw: &str) -> Result<usize, String> {
 }
 
 use crate::sync::scheduler::resolve_auto_sync_interval_ms;
-use crate::sync::transport::parse_mirrors;
+use crate::sync::transport::{parse_mirrors, GitHubToken};
 use crate::tools::output::OutputChannel;
 
 /// Files whose presence marks an excel dataset "complete" (config.ts
@@ -115,8 +115,8 @@ pub struct RuntimeConfig {
     /// PRTS_AUTO_SYNC_INTERVAL_SECONDS: 0 = startup sync only; invalid
     /// spellings fall back to the 3600s default.
     pub auto_sync_interval_ms: u64,
-    /// GITHUB_TOKEN — used for GitHub request auth; never logged.
-    pub github_token: Option<String>,
+    /// Only used for direct GitHub Release list requests.
+    pub github_token: Option<GitHubToken>,
     /// GITHUB_MIRRORS parsed at startup.
     pub github_mirrors: Vec<String>,
     /// SESSION_IDLE_TIMEOUT_MS: None disables idle eviction (`<= 0` sentinel);
@@ -308,10 +308,20 @@ fn excel_path_of(root: &Path) -> PathBuf {
     root.join("zh_CN").join("gamedata").join("excel")
 }
 
+/// An undecodable token must still override file settings. The replacement
+/// character cannot pass GitHubToken's ASCII validation.
+pub(crate) fn environment_string(key: &str, value: std::ffi::OsString) -> Option<String> {
+    if key == "GITHUB_TOKEN" || (cfg!(windows) && key.eq_ignore_ascii_case("GITHUB_TOKEN")) {
+        Some(value.to_string_lossy().into_owned())
+    } else {
+        value.into_string().ok()
+    }
+}
+
 impl RuntimeConfig {
     pub fn from_env() -> Self {
         let mut config = Self::try_from_lookup_with_home(
-            |name| std::env::var(name).ok(),
+            |name| environment_string(name, std::env::var_os(name)?),
             std::env::home_dir().as_deref(),
         )
         .unwrap_or_else(|error| {
@@ -441,7 +451,10 @@ impl RuntimeConfig {
             auto_sync_interval_ms: resolve_auto_sync_interval_ms(
                 lookup("PRTS_AUTO_SYNC_INTERVAL_SECONDS").as_deref(),
             ),
-            github_token: lookup("GITHUB_TOKEN").filter(|t| !t.is_empty()),
+            github_token: lookup("GITHUB_TOKEN")
+                .filter(|t| !t.is_empty())
+                .map(|t| t.parse())
+                .transpose()?,
             github_mirrors: parse_mirrors(lookup("GITHUB_MIRRORS").as_deref().unwrap_or("")),
             session_idle_timeout_ms: match lookup("SESSION_IDLE_TIMEOUT_MS") {
                 None => Some(86_400_000.0),
@@ -743,7 +756,7 @@ mod tests {
             c.github_mirrors,
             vec!["https://a.example", "https://b.example"]
         );
-        assert_eq!(c.github_token.as_deref(), Some("secret"));
+        assert_eq!(c.github_token, Some("secret".parse().unwrap()));
         let none = cfg(&[("GAMEDATA_PATH", "/tmp/x"), ("GITHUB_TOKEN", "")]);
         assert_eq!(none.github_token, None);
     }

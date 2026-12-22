@@ -42,6 +42,17 @@ jobs:
       - name: Version consistency with versions.json
         if: steps.policy.outputs.run == 'true'
         run: node tools/ci/versions.mjs
+      - name: Verify issue-seal consistency
+        if: steps.policy.outputs.run == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF"
+            node tools/ci/issue-seal.mjs --base FETCH_HEAD
+          else
+            node tools/ci/issue-seal.mjs
+          fi
       - uses: actions/setup-go@v6
         if: steps.policy.outputs.run == 'true'
         with:

@@ -228,8 +228,7 @@ async fn sync_images_locked(
     source: &DataSource,
     lease: std::sync::Arc<std::fs::File>,
 ) -> SyncResult {
-    let Some(mut releases) = list_releases(transport, source.owner(), source.repo(), 10_000).await
-    else {
+    let Some(mut releases) = list_releases(transport, source, 10_000).await else {
         return offline_or_no_data(image_dir, "Network unavailable");
     };
 
@@ -403,9 +402,7 @@ async fn sync_images_locked(
         let tag = r.get("tag_name").and_then(|t| t.as_str()).unwrap_or("");
         images_tag_version(tag).is_some_and(|v| v.as_str() <= apply_after.as_str())
     }) {
-        match list_releases_paginated(transport, source.owner(), source.repo(), covers_chain_start)
-            .await
-        {
+        match list_releases_paginated(transport, source, covers_chain_start).await {
             Some(paged) => releases = paged,
             None => {
                 return offline_or_no_data(

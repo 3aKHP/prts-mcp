@@ -75,7 +75,7 @@ PRTS-MCP 运行依赖两类外部数据源：
 
 服务端在读取数据时遵循严格的**优先级与只读隔离原则**：
 1. **用户数据优先**：只要可写数据根目录（如 `/data`）中存在完整且校验通过的用户数据，服务端始终优先读取用户数据。
-2. **无缝离线兜底**：当首次启动尚未完成后台同步，或处于完全无外网的离线环境且用户数据目录为空时，服务端自动回退读取安装包内置的备用数据，确保 24 个工具中的本地数据工具立即可用。
+2. **无缝离线兜底**：当首次启动尚未完成后台同步，或处于完全无外网的离线环境且用户数据目录为空时，服务端自动回退读取安装包内置的备用数据，确保 26 个工具中的本地数据工具立即可用。
 3. **只读隔离**：后台自动同步始终只写入可写的用户数据目录，绝不会修改安装目录或容器镜像内的 `/app/data`。
 4. **源码编译、`crates.io` 与 PyPI 例外**：通过 `cargo build`、`cargo install`（`crates.io`）或 `3.2.2+` PyPI Wheel 安装的版本不包含内置备用数据，首次启动需完成自动同步或显式提供本地数据路径后方可查询。
 
@@ -101,7 +101,7 @@ PRTS-MCP 运行依赖两类外部数据源：
 
 | 配置项 | 作用与配置建议 |
 | --- | --- |
-| `GITHUB_TOKEN` | 填入 GitHub Personal Access Token（无需特殊仓库写权限，普通只读公开访问即可），可将 GitHub API 限额从匿名 IP 的 60 次/小时提升至 5000 次/小时。Token 不会输出到日志。 |
+| `GITHUB_TOKEN` | 填入 GitHub Personal Access Token（公开数据源只需公开仓库只读权限），可将 GitHub API 常规限额从匿名 IP 的 60 次/小时提升至个人账号的 5000 次/小时。查询 Release 列表时，每页只在首次请求 `https://api.github.com` 时携带令牌。重定向、镜像、清单及资产下载均不携带该令牌。 |
 | `GITHUB_MIRRORS` | 逗号分隔的 GitHub Release 下载回退镜像前缀（例如 `https://ghproxy.net,https://mirror.example.com`）。**注意**：服务端会先尝试直连 GitHub 原地址，直连失败后才按顺序拼接 `<mirror>/<original_url>` 重试；无论是否走镜像，都会严格执行 manifest 与 SHA-256 校验。 |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | 标准的出站代理与免代理主机列表（同时支持小写环境变量），对 GitHub 同步与 PRTS Wiki 请求均生效。 |
 | `NODE_EXTRA_CA_CERTS` | 若 PRTS Wiki 请求经过企业内网 TLS 拦截网关或使用自签名根证书，可将该变量指向自定义 CA 的 PEM 证书文件路径；仅对 Wiki HTTP 客户端生效。 |
@@ -113,7 +113,7 @@ PRTS-MCP 运行依赖两类外部数据源：
 如果你在宿主机上自己维护了 `ArknightsGameData` 仓库克隆或离线 `zh_CN.zip` 剧情包，可通过 `GAMEDATA_PATH` 与 `STORYJSON_PATH` 指向本地路径：
 
 ```bash
-docker run -d --name prts-mcp -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v /srv/ArknightsGameData:/data/custom:ro -e GAMEDATA_PATH=/data/custom -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.2.5
+docker run -d --name prts-mcp -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v /srv/ArknightsGameData:/data/custom:ro -e GAMEDATA_PATH=/data/custom -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.3.0
 ```
 
 **管理员必须注意的三条路径规则**：

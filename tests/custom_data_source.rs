@@ -91,9 +91,6 @@ impl Transport for Fixture {
     fn mirrors(&self) -> Vec<String> {
         vec![]
     }
-    fn github_headers(&self) -> Vec<(String, String)> {
-        vec![]
-    }
 }
 fn config(root: &Path, slug: &str) -> RuntimeConfig {
     let mut config = RuntimeConfig::from_lookup(|key| match key {

@@ -1,11 +1,18 @@
 //! HTTP transport for GitHub Release sync: mirrors, headers, cascading fetch.
 //!
-//! Port of TS `sync/transport.ts` with one sanctioned deviation (docs/02):
+//! Only direct Release list requests can carry GitHub credentials. As before,
 //! release archives stream to a temp file with an incremental SHA-256 instead
 //! of buffering the whole body (TS `arrayBuffer`) before writing. The
 //! candidate cascade, per-candidate timeouts, and the typed direct-404
 //! semantics are the oracle contract.
 
+mod github;
+#[cfg(all(test, repo_tests))]
+#[path = "../../tests/support/sync_wire.rs"]
+mod wire_tests;
+use crate::config::DataSource;
+pub use github::GitHubToken;
+use github::{ReleaseApi, ReleaseList};
 use std::path::Path;
 use std::time::Duration;
 
@@ -53,6 +60,18 @@ pub fn parse_mirrors(raw: &str) -> Vec<String> {
 /// (docs/06: harness injection at construction, no global fetch mocking).
 #[async_trait]
 pub trait Transport: Send + Sync {
+    /// Only this operation can opt into GitHub authentication. Fakes and
+    /// transports without credentials use the ordinary JSON path.
+    async fn fetch_releases(
+        &self,
+        source: &DataSource,
+        page: Option<u32>,
+        timeout_ms: u64,
+    ) -> Result<Value, TransportError> {
+        self.fetch_json(ReleaseList::new(source, page).as_str(), timeout_ms)
+            .await
+    }
+
     /// fetchCascading + `res.json()` — an ok response whose body fails to
     /// parse is `InvalidJson` (TS callers see the json() rejection).
     async fn fetch_json(&self, url: &str, timeout_ms: u64) -> Result<Value, TransportError>;
@@ -109,23 +128,35 @@ pub trait Transport: Send + Sync {
     /// `parseMirrors()` at construction time — the blind-download fallback
     /// only exists when mirrors are configured.
     fn mirrors(&self) -> Vec<String>;
+}
 
-    /// GitHub request headers. Implementations must never log the token.
-    fn github_headers(&self) -> Vec<(String, String)>;
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    ReleaseList(&'a ReleaseList),
+    Public(&'a str),
+}
+
+impl<'a> Target<'a> {
+    fn url(self) -> &'a str {
+        match self {
+            Self::ReleaseList(list) => list.as_str(),
+            Self::Public(url) => url,
+        }
+    }
 }
 
 pub struct ReqwestTransport {
     client: reqwest::Client,
     mirrors: Vec<String>,
-    token: Option<String>,
+    api: ReleaseApi,
 }
 
 impl ReqwestTransport {
     /// Compatibility constructor for callers without an application snapshot.
-    pub fn new(mirrors: Vec<String>, token: Option<String>) -> Self {
+    pub fn new(mirrors: Vec<String>, token: Option<GitHubToken>) -> Self {
         Self::try_new(mirrors, token).expect("reqwest client builds")
     }
-    pub fn try_new(mirrors: Vec<String>, token: Option<String>) -> Result<Self, String> {
+    pub fn try_new(mirrors: Vec<String>, token: Option<GitHubToken>) -> Result<Self, String> {
         Self::with_network(
             mirrors,
             token,
@@ -134,82 +165,88 @@ impl ReqwestTransport {
     }
     pub fn with_network(
         mirrors: Vec<String>,
-        token: Option<String>,
+        token: Option<GitHubToken>,
         network: &crate::config::network::NetworkConfig,
     ) -> Result<Self, String> {
         let client = network
             .client_builder()
+            .user_agent(GITHUB_UA)
             .build()
             .map_err(|_| "无法构建同步 HTTP 客户端")?;
+        let api = ReleaseApi::new(network.client_builder(), token)?;
         Ok(Self {
             client,
             mirrors,
-            token,
+            api,
         })
     }
 
-    /// Candidates: `[url, mirror1/url, mirror2/url, …]`.
-    fn candidates(&self, url: &str) -> Vec<String> {
-        let mut out = vec![url.to_string()];
-        for mirror in &self.mirrors {
-            out.push(format!("{mirror}/{url}"));
-        }
-        out
-    }
-
-    /// One attempt with its own timeout budget (an earlier candidate's
-    /// timeout never eats a later candidate's budget).
+    /// Each mirror starts with a fresh timeout and an anonymous request.
     async fn attempt(
         &self,
-        url: &str,
+        target: Target<'_>,
         timeout_ms: u64,
     ) -> Result<reqwest::Response, TransportError> {
-        let mut request = self.client.get(url);
-        for (name, value) in self.github_headers() {
-            request = request.header(name, value);
-        }
         let timeout = Duration::from_millis(timeout_ms.max(1));
-        tokio::time::timeout(timeout, request.send())
-            .await
-            .map_err(|_| TransportError::Network(format!("timeout after {timeout_ms}ms: {url}")))?
-            .map_err(|e| TransportError::Network(e.to_string()))
+        tokio::time::timeout(timeout, async {
+            match target {
+                Target::ReleaseList(list) => self.api.get(list).await,
+                Target::Public(url) => self
+                    .client
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| TransportError::Network(e.without_url().to_string())),
+            }
+        })
+        .await
+        .map_err(|_| TransportError::Network(format!("timeout after {timeout_ms}ms")))?
     }
 
     async fn consume(
         &self,
-        url: &str,
+        target: Target<'_>,
         timeout_ms: u64,
     ) -> Result<reqwest::Response, TransportError> {
-        {
-            let candidates = self.candidates(url);
-            let mut last_error = TransportError::Network("All URL candidates failed".to_string());
-            for (index, candidate) in candidates.iter().enumerate() {
-                match self.attempt(candidate, timeout_ms).await {
-                    Ok(response) => {
-                        let status = response.status().as_u16();
-                        if (200..300).contains(&status) {
-                            return Ok(response);
-                        }
-                        if index == 0 && status == 404 {
-                            // Direct 404 — the asset genuinely does not
-                            // exist; mirrors cannot help. Typed, stop.
-                            last_error = TransportError::AssetNotFound(candidate.clone());
-                            break;
-                        }
-                        last_error = TransportError::Http(status);
-                        // Other direct 4xx — the resource does not exist.
-                        if index == 0 && (400..500).contains(&status) {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        last_error = err;
-                    }
+        let url = target.url();
+        let mut last_error = match self.attempt(target, timeout_ms).await {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(response);
                 }
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    return Err(TransportError::AssetNotFound(url.to_owned()));
+                }
+                if status.is_client_error() {
+                    return Err(TransportError::Http(status.as_u16()));
+                }
+                TransportError::Http(status.as_u16())
             }
-            Err(last_error)
+            Err(err) => err,
+        };
+        for mirror in &self.mirrors {
+            match self
+                .attempt(Target::Public(&format!("{mirror}/{url}")), timeout_ms)
+                .await
+            {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) => last_error = TransportError::Http(response.status().as_u16()),
+                Err(err) => last_error = err,
+            }
         }
+        Err(last_error)
     }
+
+    async fn json(&self, target: Target<'_>, timeout_ms: u64) -> Result<Value, TransportError> {
+        let response = self.consume(target, timeout_ms).await?;
+        let text = response
+            .text()
+            .await
+            .map_err(|e| TransportError::InvalidJson(e.without_url().to_string()))?;
+        serde_json::from_str(&text).map_err(|e| TransportError::InvalidJson(e.to_string()))
+    }
+
     async fn stream_file(
         &self,
         url: &str,
@@ -218,7 +255,7 @@ impl ReqwestTransport {
         limit: u64,
         mut hasher: Option<Sha256>,
     ) -> Result<(u64, Option<String>), TransportError> {
-        let mut response = self.consume(url, timeout_ms).await?;
+        let mut response = self.consume(Target::Public(url), timeout_ms).await?;
         if response
             .content_length()
             .is_some_and(|length| length > limit)
@@ -241,7 +278,7 @@ impl ReqwestTransport {
             let chunk = response
                 .chunk()
                 .await
-                .map_err(|e| TransportError::Network(e.to_string()))?;
+                .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
             let Some(chunk) = chunk else { break };
             bytes = bytes
                 .checked_add(chunk.len() as u64)
@@ -266,13 +303,21 @@ impl ReqwestTransport {
 
 #[async_trait]
 impl Transport for ReqwestTransport {
+    async fn fetch_releases(
+        &self,
+        source: &DataSource,
+        page: Option<u32>,
+        timeout_ms: u64,
+    ) -> Result<Value, TransportError> {
+        self.json(
+            Target::ReleaseList(&ReleaseList::new(source, page)),
+            timeout_ms,
+        )
+        .await
+    }
+
     async fn fetch_json(&self, url: &str, timeout_ms: u64) -> Result<Value, TransportError> {
-        let response = self.consume(url, timeout_ms).await?;
-        let text = response
-            .text()
-            .await
-            .map_err(|e| TransportError::InvalidJson(e.to_string()))?;
-        serde_json::from_str(&text).map_err(|e| TransportError::InvalidJson(e.to_string()))
+        self.json(Target::Public(url), timeout_ms).await
     }
 
     async fn download(
@@ -325,14 +370,6 @@ impl Transport for ReqwestTransport {
 
     fn mirrors(&self) -> Vec<String> {
         self.mirrors.clone()
-    }
-
-    fn github_headers(&self) -> Vec<(String, String)> {
-        let mut headers = vec![("User-Agent".to_string(), GITHUB_UA.to_string())];
-        if let Some(token) = &self.token {
-            headers.push(("Authorization".to_string(), format!("Bearer {token}")));
-        }
-        headers
     }
 }
 

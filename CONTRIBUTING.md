@@ -2,13 +2,15 @@
 
 [简体中文](CONTRIBUTING.zh-CN.md)
 
-Thank you for your interest in contributing to PRTS-MCP. This guide covers the root Rust project (`3.2.5-dev.0` on `develop`). Legacy Python and TypeScript maintenance takes place on the `lts/2.8` and `lts/1.7` branches.
+Thank you for your interest in contributing to PRTS-MCP. This guide covers the root Rust project (`3.3.0-dev.0` on `develop`). Legacy Python and TypeScript maintenance takes place on the `lts/2.8` and `lts/1.7` branches.
 
 Before getting started, please review the relevant guides (full index in [`docs/README.md`](docs/README.md)):
 
 - [`docs/dev/ENVIRONMENT.md`](docs/dev/ENVIRONMENT.md) — local toolchain setup and platform verification commands
 - [`docs/dev/STYLE.md`](docs/dev/STYLE.md) — architecture boundaries, coding conventions, and testing requirements
 - [`docs/dev/DOCUMENTING.md`](docs/dev/DOCUMENTING.md) — standards for writing and updating public documentation
+- [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md) — PR grading, independent code review, CI tiers, and verification matrix
+- [`docs/dev/SLD.md`](docs/dev/SLD.md) — delegated execution (`SHIP` / `LAND` / `DEPLOY`), Pre-Deploy CR, concurrent execution, and Audit Drift handling
 - [`docs/dev/LTS.md`](docs/dev/LTS.md) — maintenance scope and workflow for `lts/2.8` and `lts/1.7`
 - [`SECURITY.md`](SECURITY.md#english) — private reporting flow for security vulnerabilities
 
@@ -39,11 +41,16 @@ Root `AGENTS.md` and `CLAUDE.md` define shared collaboration workflows for AI ag
 
 - Never commit personal absolute paths, usernames, tokens, private proxy/mirror URLs, or machine-specific shell shims.
 - Before committing, check `git diff HEAD -- AGENTS.md CLAUDE.md` and only stage changes to those files when intentionally updating repository-wide collaboration rules. Avoid hiding local edits with `git update-index --skip-worktree` or `--assume-unchanged`, which can silently block upstream updates.
-- Keep `.env`, `.mcp.json`, `docker-compose.override.yml`, local notes under `dev/`, build artifacts, logs, and downloaded game datasets out of Git commits.
+- Keep `CLAUDE.local.md`, `.env`, `.mcp.json`, `docker-compose.override.yml`, local notes under `dev/`, build artifacts, logs, and downloaded game datasets out of Git commits.
 
 ## 4. Reporting Issues
 
 - **Bugs and feature requests**: open a public GitHub Issue. For bug reports, please include the package/version, entry point (`prts-mcp`, `prts-mcp-ts*`, or Docker), transport mode (`stdio` or Streamable HTTP), reproduction steps, expected vs. actual behavior, and sanitized `stderr` logs. For feature proposals, describe the use case and whether it requires changes to the MCP tool schemas.
+- **Encrypted diagnostic context (`issue-seal`)**: if a regular bug report requires sharing non-credential private text with maintainers (such as internal proxy/mirror URLs, host paths, or client config excerpts), encrypt it locally via one of these public methods (up to 24 KiB plaintext / 48 KiB block):
+  - Web encryptor: [PRTS-MCP encryptor page](https://3akhp.github.io/prts-mcp/seal/) (available once published on `main`, producing a `private-context:v1` Markdown block; serve via a local static HTTP server if opening a local copy offline).
+  - Native `age >= 1.3.0`: `age -a -R .github/private-context.pub` (outputs a bare `age` ciphertext block decrypted offline by maintainers).
+
+  Never include credentials, tokens, high-risk PII, or security vulnerabilities, and never drag screenshots into public GitHub editors. Keep the public issue body clear and sanitized so external contributors without the private key and automated triage can collaborate directly; if the public summary is insufficient, comment on the issue to ask maintainers for a sanitized minimal reproduction or summary. If the web page reports an expired or revoked key, do not encrypt until maintainers publish a replacement key.
 - **Security vulnerabilities**: do **not** open a public issue. Follow the private reporting instructions in [`SECURITY.md`](SECURITY.md#english).
 - **Automated triage**: the repository's KHPilot GitHub App may post initial AI-assisted triage comments on issues. Treat bot comments as informational pointers — final triage, prioritization, and scheduling decisions are made by human maintainers.
 
@@ -55,8 +62,8 @@ Root `AGENTS.md` and `CLAUDE.md` define shared collaboration workflows for AI ag
 
 ### Review Process
 
-PRs may receive feedback from human maintainers, automated bots (KHPilot), and clean-context independent reviewers arranged by the maintainer (see [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md)). External contributors do not need to run any specific AI reviewer before opening a PR.
+Review gates follow [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md): Quick PRs waive mandatory independent review (requiring green CI and closure of any confirmed substantive findings); Standard PRs and higher require a clean-context local independent review arranged by maintainers alongside green CI; Huge PRs add five-lens review, and Releases use a dedicated Release CR. External contributors do not need to run any specific AI reviewer before opening a PR.
 
-- Treat automated bot comments as findings to verify rather than automatic merge gates. To request a re-review or ask a follow-up question after pushing fixes, mention `@khpilot` (or `@khpilot[bot]`) in a PR comment.
+- KHPilot Bot Review is a non-blocking external signal (zero extra wait, never a merge gate). Treat bot comments as clues to verify against code, tests, or specifications; to request a re-review after major fixes when needed, mention `@khpilot` (or `@khpilot[bot]`) in a PR comment.
 - Address actionable findings or reply with concrete code, test, or specification evidence if you disagree.
-- CI status is determined by GitHub Checks, and all merges are performed by human maintainers.
+- CI status is determined by GitHub Checks; merges preserve merge-commit history (no squash) and are performed by human maintainers or within explicit [`docs/dev/SLD.md`](docs/dev/SLD.md) `LAND` authorization.
