@@ -9,7 +9,7 @@
 | `lts/2.8` | Python/TypeScript 2.8.x long-term maintenance branch (EOL `2027-07-02`). |
 | `lts/1.7` | Python/TypeScript 1.7.x long-term maintenance branch (EOL `2027-07-02`). |
 
-Never push directly to any long-lived branch. Create a topic branch (`<type>/v<version>-<topic>`) from the appropriate base branch and open a Pull Request. Human maintainers perform all merges. When porting fixes from `lts/2.8` or `lts/1.7` to 3.x, reimplement them in Rust on `develop` — never merge a legacy branch into `develop`.
+Never push directly to any long-lived branch. Create a topic branch (`<type>/v<version>-<topic>`) from the appropriate base branch and open a Pull Request. By default, human maintainers perform all merges; when explicitly granted SLD authorization (`SHIP` / `LAND` / `DEPLOY`), operate strictly within the granted scope and quality gates defined in [`docs/dev/SLD.md`](docs/dev/SLD.md). When porting fixes from `lts/2.8` or `lts/1.7` to 3.x, reimplement them in Rust on `develop` — never merge a legacy branch into `develop`.
 
 ## 2. Startup Reads
 
@@ -19,7 +19,8 @@ Before making non-trivial changes, consult the authoritative guides:
 
 - [`CLAUDE.md`](CLAUDE.md) and [`docs/dev/STYLE.md`](docs/dev/STYLE.md) — collaboration rules, module architecture, Rust conventions, and known pitfalls.
 - [`docs/dev/DOCUMENTING.md`](docs/dev/DOCUMENTING.md) — required standards whenever writing, editing, or reviewing public documentation.
-- [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md) and [`docs/dev/VERSIONING.md`](docs/dev/VERSIONING.md) — PR grading, dual-track code review, minimum verification matrix, and SemVer compatibility promises.
+- [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md) and [`docs/dev/VERSIONING.md`](docs/dev/VERSIONING.md) — PR grading, local independent code review, non-blocking external Bot Review, minimum verification matrix, and SemVer compatibility promises.
+- [`docs/dev/SLD.md`](docs/dev/SLD.md) — orthogonal SLD delegated execution (`SHIP` / `LAND` / `DEPLOY`), Pre-Deploy CR, SubAgent parallel development, multi-PR queue orchestration, and CI Audit Drift handling.
 - [`docs/dev/LTS.md`](docs/dev/LTS.md) — maintenance scope and release rules for `lts/2.8` and `lts/1.7`.
 - [`STATUS.md`](STATUS.md) and [`ROADMAP.md`](ROADMAP.md) — current release state, 3.0 migration milestones, and post-3.0 backlog.
 - [`docs/glossary.md`](docs/glossary.md) — project terminology and abbreviations (single entry point for definitions).
@@ -53,9 +54,9 @@ For quantitative code or benchmark comparisons, use [`docs/dev/COMPARATIVE-EVALU
 
 ## 5. Code Review
 
-Standard and higher-tier PRs require **dual-track review**: open the PR first to trigger KHPilot Bot Review, and run an independent clean-context, read-only review in parallel (see [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md) and [`CLAUDE.md`](CLAUDE.md)).
+Review requirements scale by PR grade (see [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md) and [`CLAUDE.md`](CLAUDE.md)): Quick PRs waive mandatory independent CR and Bot waiting (requiring green CI and closure of any confirmed substantive findings); Standard PRs and higher require a clean-context, read-only local independent review plus green CI; production `DEPLOY` requires a clean-context Pre-Deploy CR ([`docs/dev/SLD.md`](docs/dev/SLD.md)).
 
-KHPilot is advisory, never a merge prerequisite. Missing, interrupted, incomplete, or `action_required` Bot results do not delay work or require a waiver. Required CI and independent review still apply; verified substantive findings must be resolved regardless of their source.
+KHPilot Bot Review is a non-blocking external signal (0-minute wait, never a merge prerequisite). Missing, interrupted, incomplete, or `action_required` Bot results do not delay work or require a waiver. Do not feed Bot findings into the local independent reviewer (anti-anchoring); verify any received substantive findings against code, tests, and contracts and resolve confirmed issues regardless of source.
 
 ## 6. Issue Encrypted Context (`issue-seal`)
 

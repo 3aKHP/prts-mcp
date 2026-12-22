@@ -52,7 +52,8 @@ English readers: the root [README](../README.md#english) and [Security Policy](.
   - [dev/STYLE.md](dev/STYLE.md)：Rust 架构分层、代码规范、CHANGELOG 编写规则与已知工程陷阱。
   - [dev/adr/README.md](dev/adr/README.md)：架构决策记录（ADR）索引与撰写规范——自 3.1 起逐条记录影响契约、公开行为、数据语义、分发与安全姿态的决策（含 ADR-0001 至 ADR-0026）。
   - [dev/DOCUMENTING.md](dev/DOCUMENTING.md)：公开文档写作、角色划分与审查规范。
-  - [dev/WORKFLOW.md](dev/WORKFLOW.md)：变更分级、双轨 Code Review、普通与全量 CI 策略、最小验证矩阵及安全依赖更新分流。
+  - [dev/WORKFLOW.md](dev/WORKFLOW.md)：变更分级、本地独立 Code Review、非阻塞外部 Bot Review、普通与全量 CI 策略、最小验证矩阵及安全依赖更新分流。
+  - [dev/SLD.md](dev/SLD.md)：受托连续推进（SLD 体系）、部署前 CR（Pre-Deploy CR）、SubAgent 并行开发、多 PR 连续推进与 CI 依赖审计飘红处置规范。
   - [dev/VERSIONING.md](dev/VERSIONING.md)：版本号语义与向后兼容性承诺。
   - [dev/LTS.md](dev/LTS.md)：`lts/1.7` 与 `lts/2.8` 两条长期支持分支的维护规则。
   - [dev/E2E.md](dev/E2E.md)：全量 E2E 真机测试流程。

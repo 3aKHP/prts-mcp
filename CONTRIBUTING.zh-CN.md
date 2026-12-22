@@ -9,6 +9,8 @@
 - [`docs/dev/ENVIRONMENT.md`](docs/dev/ENVIRONMENT.md) — 本地工具链配置与跨平台验证命令
 - [`docs/dev/STYLE.md`](docs/dev/STYLE.md) — 架构分层、代码规范与测试要求
 - [`docs/dev/DOCUMENTING.md`](docs/dev/DOCUMENTING.md) — 公开文档写作、维护与审查规范
+- [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md) — PR 变更分级、本地独立审阅、CI 分级与最小验证矩阵
+- [`docs/dev/SLD.md`](docs/dev/SLD.md) — 受托连续推进（SLD 体系）、部署前 CR、并发开发与依赖审计飘红处置
 - [`docs/dev/LTS.md`](docs/dev/LTS.md) — `lts/2.8` 与 `lts/1.7` 长期维护分支规则
 - [`SECURITY.md`](SECURITY.md#中文) — 安全漏洞的私密报告流程
 
@@ -60,8 +62,8 @@
 
 ### 审阅机制
 
-PR 打开后，可能会收到人类维护者、自动化 Bot（KHPilot）以及维护者安排的独立上下文 Reviewer 的审阅意见（机制详见 [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md)）。外部贡献者在提交 PR 前无需自行运行特定的 AI 审阅工具。
+审阅门禁遵循 [`docs/dev/WORKFLOW.md`](docs/dev/WORKFLOW.md)：Quick PR 免除强制本地独立审阅（待 GitHub CI 全绿且无未闭环的已核实实质 finding 即可合并）；Standard PR 及以上须通过维护者安排的本地干净上下文独立审阅与 CI 全绿；Huge PR 额外执行五透镜审查，Release 执行独立发布专项 CR。外部贡献者在提交 PR 前无需自行运行特定的 AI 审阅工具。
 
-- 自动化评论属于待核实的审查线索，并非自动合并门禁。推送修复提交后，如确有必要请求 Bot 复审或追问，可在 PR 评论中提及 `@khpilot`（或 `@khpilot[bot]`）。
+- KHPilot 自动化评审为非阻塞外部补充信号（0 分钟额外等待，不构成合并门禁）。请将其意见视为待核实的审查线索；仅在修复重大问题且确有必要复核时，在 PR 评论中提及 `@khpilot`（或 `@khpilot[bot]`）。
 - 请逐条回应审阅中的实质问题；若对某条意见有异议，请附上代码、测试或文档依据说明理由。
-- CI 通过状态以 GitHub Checks 为准，最终是否合并由人类维护者决定。
+- CI 通过状态以 GitHub Checks 为准；合并保留 merge commit 历史（不 squash），默认由人类维护者执行，或在显式 [`docs/dev/SLD.md`](docs/dev/SLD.md) `LAND` 授权范围内落地。
