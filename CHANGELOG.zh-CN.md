@@ -12,9 +12,9 @@
 
 ### 新增
 
-- 新增 `list_modes`、`get_mode_entry`，可浏览集成战略和卫戍协议资料。`search(scope="modes")` 支持按 `path_prefix` 限定范围，可按手记标题查找结局、按干员查找月度小队（#372、#373、#382）。
+- 新增 `list_modes`、`get_mode_entry`，可浏览集成战略和卫戍协议资料。`search(scope="modes")` 支持按 `path_prefix` 限定范围，可按手记标题查找结局、按干员查找月度小队（#372、#382）。
 - 卫戍协议支持对照干员基础与精锐状态，并按赛季互查驻防特质、盟约成员、装备合成和效果（#381）。
-- 卫戍协议补充各模式首领生命值、经核对的图鉴链接、策略干员与限制条件，以及赛季版本信息（#380）。
+- 卫戍协议同时兼容新版按版本组织的 `AUTOCHESS`（每赛季选取最新版本）与旧版 `AUTOCHESS_SEASON` 数据结构，并补充各模式首领生命值、经核对的图鉴链接、策略干员与限制条件，以及赛季版本信息（#373、#380）。
 - 为公开 GitHub Issue 新增后量子加密诊断块支持（`issue-seal` / `private-context:v1`），提供仓库公钥清单（`.github/issue-seal.json`）、标准 `age` 公钥（`.github/private-context.pub`）、离线 GitHub Pages 加密页（`.github/pages/seal/`）、CI 一致性校验与 `ADR-0025`（#374）。
 - 补齐结构化 GitHub Issue 模板（`.github/ISSUE_TEMPLATE/`，涵盖缺陷报告、功能提案、备忘与安全报告引导）及 Pull Request 模板（`.github/pull_request_template.md` 与 `.github/PULL_REQUEST_TEMPLATE/release.md`）（#375）。
 

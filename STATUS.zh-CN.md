@@ -25,7 +25,7 @@
 
 ## 3.3.0 — 子玩法 VFS 架构、同步凭据隔离与 MITNC-1.0
 
-引入类 Linux 虚拟文件系统（VFS）子玩法挂载树（`list_modes`、`get_mode_entry` 与 `search(scope="modes", path_prefix=...)`），将工具面扩展至 **26 个**（`IMAGES_ENABLED=false` 时为 25 个），在零 SQLite Schema 变更（保持 `user_version=1`）下覆盖集成战略（`rogue_1`–`rogue_6` 通用资料、主题独有模块、按手记名查结局与按干员查月度小队）和卫戍协议（支持新版 `AUTOCHESS` 与旧版 `AUTOCHESS_SEASON`、分模式首领生命值、策略限制、基础与精锐干员对照、驻防特质、盟约与装备合成）。同步将 `GITHUB_TOKEN` 严格收敛至 `api.github.com` Release 列表首跳请求，新增后量子加密 Issue 诊断块支持（`issue-seal` / `private-context:v1`），清理锁定依赖与安全告警，并将自有源码与文档许可协议切换为 `MITNC-1.0`（`LicenseRef-MITNC-1.0`，见 [ADR-0026](docs/dev/adr/ADR-0026-mitnc-source-license.md)）。
+引入类 Linux 虚拟文件系统（VFS）子玩法挂载树（`list_modes`、`get_mode_entry` 与 `search(scope="modes", path_prefix=...)`），将工具面扩展至 **26 个**（`IMAGES_ENABLED=false` 时为 25 个），在零 SQLite Schema 变更（保持 `user_version=1`）下覆盖集成战略（`rogue_1`–`rogue_6` 通用资料、主题独有模块、按手记名查结局与按干员查月度小队）和卫戍协议（支持新版 `AUTOCHESS` 与旧版 `AUTOCHESS_SEASON`、分模式首领生命值、策略限制、基础与精锐干员对照、驻防特质、盟约与装备合成）。同步将 `GITHUB_TOKEN` 严格收敛至 `api.github.com` Release 列表首跳请求，新增后量子加密 Issue 诊断块支持（`issue-seal` / `private-context:v1`），更新锁定 Rust 与 PyPI 打包依赖，并将自有源码与文档许可协议切换为 `MITNC-1.0`（`LicenseRef-MITNC-1.0`，见 [ADR-0026](docs/dev/adr/ADR-0026-mitnc-source-license.md)）。
 
 ## 3.2.5 — 稳定化、五渠道验收与里程碑收官
 
