@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { basename } from 'node:path';
 import { test } from 'node:test';
 import { releasePolicy, verifyVersion, verifyNpmEvidence, verifyDockerEvidence, zipMemberPattern } from './common.mjs';
 import {
@@ -9,12 +10,15 @@ import {
   isFloatingDockerTag,
   isValidSha256Digest,
   parseImageInspect,
+  parseSingleImageDescriptor,
   publishDocker,
   retryReadback,
   validateIndexDocument,
 } from './docker-publication.mjs';
 
 const HEX = c => `sha256:${c.repeat(64)}`;
+const DOCKER_MANIFEST_V2 = 'application/vnd.docker.distribution.manifest.v2+json';
+const OCI_MANIFEST_V1 = 'application/vnd.oci.image.manifest.v1+json';
 
 test('ZIP metadata lookup handles Windows separators and rejects missing or duplicate identities',()=>{
   assert.equal(zipMemberPattern(['data\\BUNDLE.json'],'data/BUNDLE.json'),'data\\\\BUNDLE.json');
@@ -61,6 +65,7 @@ test('Docker registry error classifier fails closed on auth, CLI, TLS, transient
     'Error response from daemon: pull access denied for ghcr.io/3akhp/prts-mcp, repository does not exist or may require \'docker login\'',
     'permission denied: manifest unknown',
     'unexpected status from HEAD request: 401 Unauthorized',
+    'HTTP/1.1 401',
     'HTTP 403 Forbidden: name unknown',
     'ERROR: failed to authorize: failed to fetch oauth token',
   ]) {
@@ -70,12 +75,14 @@ test('Docker registry error classifier fails closed on auth, CLI, TLS, transient
   for (const err of [
     { stderr: 'unknown flag: --raw' },
     { stderr: "docker: 'buildx' is not a docker command." },
+    { stderr: 'Usage:  docker [OPTIONS] COMMAND' },
     { stderr: 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' },
     { stderr: 'x509: certificate signed by unknown authority' },
     { stderr: '/bin/sh: docker: command not found' },
     { stderr: 'Error: file not found' },
     { stderr: 'invalid reference format' },
     { stderr: 'HTTP 400 Bad Request' },
+    { stderr: 'HTTP/2 400' },
     { code: 'ENOENT', message: 'spawnSync docker ENOENT' },
   ]) {
     assert.equal(classifyRegistryError(err).category, 'cli', JSON.stringify(err));
@@ -90,6 +97,7 @@ test('Docker registry error classifier fails closed on auth, CLI, TLS, transient
     { stderr: 'HTTP 500 Internal Server Error' },
     { stderr: '502 Bad Gateway' },
     { stderr: 'unexpected status from GET request: 503 Service Unavailable' },
+    { stderr: 'HTTP/2 503' },
     { stderr: 'status code 504: Gateway Timeout' },
     { code: 'ETIMEDOUT', message: 'timed out' },
   ]) {
@@ -101,6 +109,7 @@ test('Docker registry error classifier fails closed on auth, CLI, TLS, transient
     'name unknown',
     'Error response from daemon: manifest for ghcr.io/3akhp/prts-mcp:3.3.1-linux-x64 not found: manifest unknown',
     'ERROR: ghcr.io/3akhp/prts-mcp:3.3.1: not found',
+    'ERROR: ghcr.io/3akhp/prts-mcp@' + HEX('a') + ': not found',
     'unexpected status from HEAD request to https://ghcr.io/v2/3akhp/prts-mcp/manifests/3.3.1: 404 Not Found',
   ]) {
     assert.equal(classifyRegistryError({ stderr }).category, 'absent', stderr);
@@ -110,6 +119,8 @@ test('Docker registry error classifier fails closed on auth, CLI, TLS, transient
     { stderr: '' },
     { stderr: 'unrecognized registry failure' },
     { stderr: '/usr/local/bin/docker: not found' },
+    { stderr: 'error: config.d/credentials: not found' },
+    { stderr: 'v1.2/docker: not found' },
     { stderr: 'some arbitrary message not found here' },
   ]) {
     assert.equal(classifyRegistryError(err).category, 'unknown', JSON.stringify(err));
@@ -136,6 +147,28 @@ test('Docker digest, inspect, floating tag and index validators enforce strict f
   }
   const parsed = parseImageInspect(JSON.stringify([{ Id: HEX('1'), Architecture: 'amd64', Os: 'linux' }]), 'test');
   assert.equal(parsed.Id, HEX('1'));
+
+  assert.deepEqual(
+    parseSingleImageDescriptor(`${DOCKER_MANIFEST_V2} ${HEX('a')}`, 'ref'),
+    { mediaType: DOCKER_MANIFEST_V2, digest: HEX('a') },
+  );
+  assert.deepEqual(
+    parseSingleImageDescriptor(`${OCI_MANIFEST_V1} ${HEX('b')}\n`, 'ref'),
+    { mediaType: OCI_MANIFEST_V1, digest: HEX('b') },
+  );
+  for (const [label, raw, category] of [
+    ['oci index', `application/vnd.oci.image.index.v1+json ${HEX('a')}`, 'structural'],
+    ['docker manifest list', `application/vnd.docker.distribution.manifest.list.v2+json ${HEX('a')}`, 'structural'],
+    ['missing media type', HEX('a'), 'malformed'],
+    ['go template missing', `<no value> ${HEX('a')}`, 'malformed'],
+    ['invalid digest', `${DOCKER_MANIFEST_V2} sha256:amd64`, 'malformed'],
+  ]) {
+    assert.throws(
+      () => parseSingleImageDescriptor(raw, 'ref'),
+      error => error instanceof DockerReadbackError && error.category === category,
+      label,
+    );
+  }
 
   const stablePolicy = releasePolicy('3.3.1', 'refs/tags/v3.3.1', { stableEnabled: true });
   assert.equal(isFloatingDockerTag('3.3.1', stablePolicy), false);
@@ -249,10 +282,7 @@ test('publishDocker exhausts bounded readback retries without replaying push or 
     'linux-x64-image.json': { commit, image: 'local:linux-x64', imageId: HEX('1') },
     'linux-arm64-image.json': { commit, image: 'local:linux-arm64', imageId: HEX('2') },
   };
-  const readJson = filePath => {
-    const base = filePath.split('/').at(-1);
-    return receipts[base];
-  };
+  const readJson = filePath => receipts[basename(filePath)];
   const makeError = stderr => Object.assign(new Error(stderr), { stderr });
 
   // 1. Post-push digest readback exhausts 5 attempts with default [1000, 2000, 4000, 8000] and never replays push.
@@ -324,7 +354,7 @@ test('publishDocker exhausts bounded readback retries without replaying push or 
         return JSON.stringify([{ Id: isArm ? HEX('2') : HEX('1'), Architecture: isArm ? 'arm64' : 'amd64', Os: 'linux', ...(digestRef ? { RepoDigests: digestRef } : {}) }]);
       }
       if (args[0] === 'buildx' && args[2] === 'inspect' && args.includes('--format')) {
-        return args[3].includes('arm64') ? HEX('b') : HEX('a');
+        return `${DOCKER_MANIFEST_V2} ${args[3].includes('arm64') ? HEX('b') : HEX('a')}`;
       }
       if (args[0] === 'buildx' && args[2] === 'create') {
         created.add(args[4]);

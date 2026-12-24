@@ -23,6 +23,8 @@ const MANIFEST_DIGESTS={
   staleArm64:'sha256:'+'d'.repeat(64),
   mismatch:'sha256:'+'e'.repeat(64),
 };
+const DOCKER_MANIFEST_V2='application/vnd.docker.distribution.manifest.v2+json';
+const OCI_INDEX_V1='application/vnd.oci.image.index.v1+json';
 function fixture(mode='fresh',version='3.0.0-alpha.1',dockerOptions={}) {
   const root=mkdtempSync(join(tmpdir(),'prts-publish-test-'));
   const put=(path,body)=>{mkdirSync(dirname(join(root,path)),{recursive:true});writeFileSync(join(root,path),body);};
@@ -85,6 +87,7 @@ const save=()=>fs.writeFileSync(statePath,JSON.stringify(state));
 const bump=(op,ref)=>{const key=op+'|'+ref;state.counts[key]=(state.counts[key]||0)+1;save();return state.counts[key];};
 const IMAGE_IDS=${JSON.stringify(IMAGE_IDS)};
 const DIGESTS=${JSON.stringify(MANIFEST_DIGESTS)};
+const DOCKER_MANIFEST_V2=${JSON.stringify(DOCKER_MANIFEST_V2)};
 const fail=(msg)=>{console.error(msg);process.exit(1);};
 
 const handleScripted=(op,ref,n)=>{
@@ -151,7 +154,7 @@ if(args[0]==='buildx'&&args[2]==='inspect'){
     const n=bump('inspect-digest',ref);
     handleScripted('inspect-digest',ref,n);
     const isArm=ref.includes('arm64');
-    console.log(isArm?DIGESTS.arm64:DIGESTS.amd64);
+    console.log(DOCKER_MANIFEST_V2+' '+(isArm?DIGESTS.arm64:DIGESTS.amd64));
     process.exit(0);
   }
   const n=bump('inspect-raw',ref);
@@ -683,7 +686,7 @@ test('valid sha256 remote digest whose identity mismatches audited local image i
   ]) {
     const f = fixture('fresh', version, {
       ...extra,
-      responses: { [`inspect-digest|${amdRef}`]: [{ stdout: MANIFEST_DIGESTS.mismatch }] },
+      responses: { [`inspect-digest|${amdRef}`]: [{ stdout: `${DOCKER_MANIFEST_V2} ${MANIFEST_DIGESTS.mismatch}` }] },
     });
     try {
       const r = f.run('publish-docker');
@@ -703,7 +706,7 @@ test('fresh Docker push retries transient readback failures without replaying pu
     responses: {
       [`inspect-digest|${amdRef}`]: [
         { stderr: 'manifest unknown' },
-        { stdout: MANIFEST_DIGESTS.amd64 },
+        { stdout: `${DOCKER_MANIFEST_V2} ${MANIFEST_DIGESTS.amd64}` },
       ],
       [`pull|${armDigestRef}`]: [
         { stderr: 'unexpected status from HEAD request: 503 Service Unavailable' },
@@ -844,6 +847,98 @@ test('floating tags retry stale digests and immediately reject swapped platforms
       assert.match(r.stderr, /\[structural\]/);
       assert.equal(f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'inspect' && c.args[3] === targetRef).length, 1);
       assert(!f.commands().some(c => c.args[0] === 'buildx' && c.args[2] === 'create' && c.args[4] === 'ghcr.io/3akhp/prts-mcp:latest'));
+    } finally { f.cleanup(); }
+  }
+});
+
+test('single-arch tag resolving to an index manifest or missing RepoDigests is rejected without creating indexes', () => {
+  const version = '3.0.0-alpha.1';
+  const amdRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-x64`;
+  const amdDigestRef = `ghcr.io/3akhp/prts-mcp@${MANIFEST_DIGESTS.amd64}`;
+
+  // Single-arch tag pointing to an OCI image index is rejected immediately (non-retryable structural error).
+  {
+    const f = fixture('fresh', version, {
+      responses: { [`inspect-digest|${amdRef}`]: [{ stdout: `${OCI_INDEX_V1} ${MANIFEST_DIGESTS.amd64}` }] },
+    });
+    try {
+      const r = f.run('publish-docker');
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /\[structural\].*single-architecture image manifest/);
+      assert.equal(f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'inspect' && c.args.includes('--format')).length, 1);
+      assert.equal(f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').length, 0);
+    } finally { f.cleanup(); }
+  }
+
+  // Omitted or mismatched RepoDigests on by-digest inspect fails closed immediately.
+  for (const [label, payload] of [
+    ['omitted', JSON.stringify([{ Id: IMAGE_IDS['linux-x64'], Architecture: 'amd64', Os: 'linux' }])],
+    ['mismatched', JSON.stringify([{ Id: IMAGE_IDS['linux-x64'], Architecture: 'amd64', Os: 'linux', RepoDigests: [`ghcr.io/3akhp/prts-mcp@${MANIFEST_DIGESTS.mismatch}`] }])],
+  ]) {
+    const f = fixture('fresh', version, {
+      responses: { [`image-inspect|${amdDigestRef}`]: [{ stdout: payload }] },
+    });
+    try {
+      const r = f.run('publish-docker');
+      assert.notEqual(r.status, 0, label);
+      assert.match(r.stderr, /\[identity_conflict\].*RepoDigests/);
+      assert.equal(f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').length, 0);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('idempotent Docker recovery reuses matching remote images and immutable index without redundant writes', () => {
+  const version = '3.0.0';
+  const amdRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-x64`;
+  const armRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-arm64`;
+  const verRef = `ghcr.io/3akhp/prts-mcp:${version}`;
+  const matchJson = JSON.stringify({
+    manifests: [
+      { digest: MANIFEST_DIGESTS.amd64, platform: { os: 'linux', architecture: 'amd64' } },
+      { digest: MANIFEST_DIGESTS.arm64, platform: { os: 'linux', architecture: 'arm64' } },
+    ],
+  });
+
+  // Full reuse: both arch images and immutable version index already exist -> 0 pushes, only floating tags created.
+  {
+    const f = fixture('fresh', version, {
+      existingArch: [amdRef, armRef],
+      responses: { [`inspect-raw|${verRef}`]: [{ stdout: matchJson }] },
+    });
+    try {
+      f.env.RUST_STABLE_RELEASE_ENABLED = 'true';
+      const r = f.run('publish-docker');
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /DOCKER_EXISTING_VERIFIED:.*linux-x64/);
+      assert.match(r.stdout, /DOCKER_EXISTING_VERIFIED:.*linux-arm64/);
+      assert.match(r.stdout, /DOCKER_INDEX_EXISTING_VERIFIED: ghcr\.io\/3akhp\/prts-mcp:3\.0\.0/);
+      assert.equal(f.commands().filter(c => c.args[0] === 'push').length, 0);
+      assert.deepEqual(
+        f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').map(c => c.args[4]),
+        ['ghcr.io/3akhp/prts-mcp:3', 'ghcr.io/3akhp/prts-mcp:latest'],
+      );
+    } finally { f.cleanup(); }
+  }
+
+  // Partial reuse: linux-x64 already exists, linux-arm64 is absent -> only linux-arm64 pushed, all indexes created.
+  {
+    const f = fixture('fresh', version, {
+      existingArch: [amdRef],
+    });
+    try {
+      f.env.RUST_STABLE_RELEASE_ENABLED = 'true';
+      const r = f.run('publish-docker');
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /DOCKER_EXISTING_VERIFIED:.*linux-x64/);
+      assert.match(r.stdout, /DOCKER_PREFLIGHT_ABSENT:.*linux-arm64/);
+      assert.deepEqual(
+        f.commands().filter(c => c.args[0] === 'push').map(c => c.args[1]),
+        [armRef],
+      );
+      assert.deepEqual(
+        f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').map(c => c.args[4]),
+        [verRef, 'ghcr.io/3akhp/prts-mcp:3', 'ghcr.io/3akhp/prts-mcp:latest'],
+      );
     } finally { f.cleanup(); }
   }
 });

@@ -8,6 +8,10 @@ export const PLATFORMS = Object.freeze([
   Object.freeze(['linux-arm64', 'arm64']),
 ]);
 export const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+export const SINGLE_IMAGE_MANIFEST_MEDIA_TYPES = new Set([
+  'application/vnd.docker.distribution.manifest.v2+json',
+  'application/vnd.oci.image.manifest.v1+json',
+]);
 export const DEFAULT_READBACK_DELAYS_MS = Object.freeze([1000, 2000, 4000, 8000]);
 export const DEFAULT_READ_TIMEOUT_MS = 60_000;
 
@@ -15,7 +19,7 @@ const AUTH_ERROR_RE = new RegExp(
   [
     '\\b(?:unauthorized|unauthenticated|forbidden|denied|access\\s+denied|permission\\s+denied|authentication\\s+required|no\\s+basic\\s+auth\\s+credentials|insufficient_scope|token\\s+expired|bad\\s+credentials|failed\\s+to\\s+authorize)\\b',
     '\\bmay\\s+require\\s+[\'"]?docker\\s+login[\'"]?',
-    '\\b(?:http\\s*|status(?:\\s+code)?[:=\\s]+)(?:401|403)\\b',
+    '\\b(?:http(?:\\/[0-9.]+)?\\s+|status(?:\\s+code)?[:=\\s]+)(?:401|403)\\b',
     '\\b(?:401\\s+unauthorized|403\\s+forbidden)\\b',
   ].join('|'),
   'i',
@@ -24,11 +28,12 @@ const AUTH_ERROR_RE = new RegExp(
 const CLI_OR_LOCAL_ERROR_RE = new RegExp(
   [
     '\\b(?:command\\s+not\\s+found|file\\s+not\\s+found|executable\\s+file\\s+not\\s+found|no\\s+such\\s+file\\s+or\\s+directory)\\b',
-    '\\b(?:unknown\\s+(?:flag|shorthand\\s+flag|command)|flag\\s+needs\\s+an\\s+argument|requires\\s+(?:at\\s+least|exactly)\\s+\\d+\\s+argument|invalid\\s+(?:reference\\s+format|argument|template|digest)|usage:)\\b',
+    '\\b(?:unknown\\s+(?:flag|shorthand\\s+flag|command)|flag\\s+needs\\s+an\\s+argument|requires\\s+(?:at\\s+least|exactly)\\s+\\d+\\s+argument|invalid\\s+(?:reference\\s+format|argument|template|digest))\\b',
+    '\\busage:(?:\\s|$)',
     '\\b(?:cannot\\s+connect\\s+to\\s+the\\s+docker\\s+daemon|is\\s+the\\s+docker\\s+daemon\\s+running|is\\s+not\\s+a\\s+docker\\s+command)\\b',
     '(?:x509:|tls:|\\bcertificate\\s+(?:signed\\s+by|has\\s+expired|is\\s+not\\s+valid|verify\\s+failed)\\b)',
     '\\b(?:manifest[_\\s]+invalid|digest[_\\s]+invalid)\\b',
-    '\\b(?:http\\s*|status(?:\\s+code)?[:=\\s]+)400\\b',
+    '\\b(?:http(?:\\/[0-9.]+)?\\s+|status(?:\\s+code)?[:=\\s]+)400\\b',
     '\\b400\\s+bad\\s+request\\b',
   ].join('|'),
   'i',
@@ -38,7 +43,7 @@ const TRANSIENT_ERROR_RE = new RegExp(
   [
     '\\b(?:connection\\s+reset(?:\\s+by\\s+peer)?|broken\\s+pipe|unexpected\\s+eof|i\\/o\\s+timeout|client\\.timeout|context\\s+deadline\\s+exceeded|timed?\\s*out|temporary\\s+failure\\s+in\\s+name\\s+resolution|try\\s+again|connection\\s+closed|service\\s+temporarily\\s+unavailable)\\b',
     ':\\s*eof\\b',
-    '\\b(?:http\\s*|status(?:\\s+code)?[:=\\s]+)(?:429|500|502|503|504)\\b',
+    '\\b(?:http(?:\\/[0-9.]+)?\\s+|status(?:\\s+code)?[:=\\s]+)(?:429|500|502|503|504)\\b',
     '\\b(?:429\\s+too\\s+many\\s+requests|too\\s+many\\s+requests|500\\s+internal\\s+server\\s+error|502\\s+bad\\s+gateway|503\\s+service\\s+unavailable|504\\s+gateway\\s+timeout)\\b',
   ].join('|'),
   'i',
@@ -50,7 +55,7 @@ const ABSENT_ERROR_RE = new RegExp(
     '\\bname[_\\s]+unknown\\b',
     '\\bmanifest\\s+for\\s+\\S+\\s+not\\s+found\\b',
     '\\b404\\s+not\\s+found\\b',
-    '(?:^|[\\s"\'(\\[])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\\d+)?\\/[a-z0-9._/-]+(?:(?::[a-zA-Z0-9_.-]+)|(?:@sha256:[0-9a-f]{64}))?:\\s*not\\s+found\\b',
+    '(?:^|[\\s"\'(\\[])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\\d+)?\\/[a-z0-9._/-]+(?:(?::[a-zA-Z0-9_.-]+)|(?:@sha256:[0-9a-f]{64})):\\s*not\\s+found\\b',
   ].join('|'),
   'i',
 );
@@ -369,6 +374,26 @@ export function probeRemoteArchImage({ run, remote, arch, expected, readTimeoutM
   }
 }
 
+export function parseSingleImageDescriptor(rawText, ref) {
+  const trimmed = typeof rawText === 'string' ? rawText.trim() : '';
+  const parts = trimmed ? trimmed.split(/\s+/) : [];
+  if (parts.length !== 2) {
+    throw new DockerReadbackError(
+      'malformed',
+      `Unexpected manifest descriptor for ${ref}: expected "<mediaType> <digest>", got ${JSON.stringify(trimmed)}`,
+    );
+  }
+  const [mediaType, digest] = parts;
+  if (!SINGLE_IMAGE_MANIFEST_MEDIA_TYPES.has(mediaType)) {
+    throw new DockerReadbackError(
+      'structural',
+      `Expected single-architecture image manifest for ${ref}, got mediaType ${JSON.stringify(mediaType)}`,
+    );
+  }
+  assertValidSha256Digest(digest, `remote manifest ${ref}`);
+  return { mediaType, digest };
+}
+
 export function readAndBindArchDigestOnce({
   run,
   registry = REGISTRY,
@@ -378,12 +403,16 @@ export function readAndBindArchDigestOnce({
   allowTransientRetry = false,
   readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
 }) {
-  let digestRaw;
+  let descriptorRaw;
   try {
-    digestRaw = run('docker', ['buildx', 'imagetools', 'inspect', remote, '--format', '{{.Manifest.Digest}}'], {
-      stdio: 'pipe',
-      timeout: readTimeoutMs,
-    });
+    descriptorRaw = run(
+      'docker',
+      ['buildx', 'imagetools', 'inspect', remote, '--format', '{{.Manifest.MediaType}} {{.Manifest.Digest}}'],
+      {
+        stdio: 'pipe',
+        timeout: readTimeoutMs,
+      },
+    );
   } catch (error) {
     const classified = classifyRegistryError(error);
     const retryable = allowTransientRetry && (classified.category === 'absent' || classified.category === 'transient');
@@ -394,8 +423,7 @@ export function readAndBindArchDigestOnce({
     );
   }
 
-  const digest = typeof digestRaw === 'string' ? digestRaw.trim() : '';
-  assertValidSha256Digest(digest, `remote manifest ${remote}`);
+  const { digest } = parseSingleImageDescriptor(descriptorRaw, remote);
 
   const digestRef = `${registry}@${digest}`;
   try {
@@ -430,14 +458,12 @@ export function readAndBindArchDigestOnce({
 
   const pulled = parseImageInspect(inspectRaw, digestRef);
   assertMatchingArchImage(pulled, expected, `${remote} (${digestRef})`);
-  if (pulled.RepoDigests !== undefined) {
-    if (!Array.isArray(pulled.RepoDigests) || !pulled.RepoDigests.includes(digestRef)) {
-      throw new DockerReadbackError(
-        'identity_conflict',
-        `Pulled image ${digestRef} RepoDigests does not bind ${digestRef}`,
-        { retryable: false },
-      );
-    }
+  if (!Array.isArray(pulled.RepoDigests) || !pulled.RepoDigests.includes(digestRef)) {
+    throw new DockerReadbackError(
+      'identity_conflict',
+      `Pulled image ${digestRef} RepoDigests does not bind ${digestRef}`,
+      { retryable: false },
+    );
   }
   return digest;
 }

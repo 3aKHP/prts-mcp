@@ -12,7 +12,7 @@
 
 - PyPI Wheel 现已完整收录 `licenses/` 下各层级的第三方许可文件，补齐此前漏包的 `licenses/native-regexp-NOTICES.txt` 及 Rust 标准库深层许可声明。
 - 发行打包与候选聚合现会对每个 PyPI Wheel 的 PEP 639 许可元数据（`LicenseRef-MITNC-1.0`）、`LICENSE` 与 `NOTICE` 正文，以及随包第三方许可文件和 `THIRD-PARTY.json` 清单与经审计的原生归档执行逐项核验。
-- GHCR 镜像发布脚本（`tools/release/publish-docker.mjs`）现会在推送前对双原生架构执行三态 fail-closed 写前预检，严格校验远端 `sha256` manifest digest 格式并核实其与已审计本地镜像及架构的身份对应关系，同时在写后读回阶段对瞬时注册表不可见与浮动标签陈旧索引执行有限重试（不重放 `push` 或 `create`）。
+- GHCR 镜像发布脚本（`tools/release/publish-docker.mjs`）现会在推送前对双原生架构执行三态 fail-closed 写前预检，严格校验远端 `sha256` manifest digest 格式并核实其与已审计本地镜像及架构的身份对应关系，同时在写后读回阶段对瞬时注册表不可见或临时错误以及浮动标签陈旧索引执行有限重试（不重放 `push` 或 `create`）。
 
 ## [3.3.0] - 2026-12-23
 
