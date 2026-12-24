@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -219,6 +220,18 @@ class PackTests(unittest.TestCase):
                 "METADATA is malformed",
                 updates={dist + "/METADATA": malformed_meta.encode("utf-8")},
             )
+            # Duplicate single-use Core Metadata header (e.g. Summary)
+            check_mutated(
+                "duplicate-single-use-summary",
+                "duplicate single-use header: summary",
+                updates={
+                    dist + "/METADATA": original_meta.replace(
+                        "Summary: Arknights fan-creation MCP server with native Rust runtime\n",
+                        "Summary: Arknights fan-creation MCP server with native Rust runtime\nSummary: Duplicate summary\n",
+                        1,
+                    ).encode("utf-8")
+                },
+            )
             # Wrong Metadata-Version
             check_mutated(
                 "wrong-metadata-version",
@@ -234,7 +247,7 @@ class PackTests(unittest.TestCase):
             # Duplicate License-Expression
             check_mutated(
                 "duplicate-license-expression",
-                "License-Expression",
+                "duplicate single-use header: license-expression",
                 updates={
                     dist + "/METADATA": original_meta.replace(
                         "License-Expression: LicenseRef-MITNC-1.0\n",
@@ -325,6 +338,16 @@ class PackTests(unittest.TestCase):
                 "tampered-third-party-bytes",
                 "Wheel license file checksum differs",
                 updates={dist + "/licenses/licenses/rust-standard-library/licenses/MIT.txt": b"tampered third-party text\n"},
+            )
+            # Non-UTF-8 license file bytes rejected even when digests match RECORD and receipt
+            non_utf8_bytes = b"\xff\xfeinvalid-utf8-notice\n"
+            non_utf8_map = dict(receipt["licenseFiles"])
+            non_utf8_map["licenses/rust-standard-library/licenses/MIT.txt"] = hashlib.sha256(non_utf8_bytes).hexdigest()
+            check_mutated(
+                "non-utf8-third-party-bytes",
+                "not valid UTF-8",
+                updates={dist + "/licenses/licenses/rust-standard-library/licenses/MIT.txt": non_utf8_bytes},
+                receipt_overrides={"licenseFiles": non_utf8_map},
             )
             # Forged NOTICE path (nested fake NOTICE replacing root NOTICE)
             forged_notice_meta = original_meta.replace("License-File: NOTICE\n", "License-File: licenses/fake/NOTICE\n", 1).encode("utf-8")
@@ -442,17 +465,30 @@ class PackTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "glob metacharacter"):
                     pack.pack("linux-x64", bad_native, directory / "bad-glob-out")
 
-            # Non-BMP Unicode license filename round-trips cleanly through TOML and Hatchling
-            unicode_rel = "licenses/unicode-1.0.0/LICENSE-\U00020000.txt"
-            unicode_native = directory / "unicode-native"
+            # Locked crate build-metadata '+' path and non-BMP Unicode path emit valid PyPA PEP 639 globs
+            # and resolve back to the exact original paths inside the built wheel.
+            special_paths = {
+                "licenses/toml_edit-0.25.17+spec-1.1.0/LICENSE-MIT": "toml_edit MIT notice\n",
+                "licenses/unicode-1.0.0/LICENSE-\U00020000.txt": "non-BMP unicode notice\n",
+            }
+            special_native = directory / "special-paths-native"
             build_native_fixture(
-                unicode_native,
+                special_native,
                 "linux-x64",
                 targets,
-                extra_licenses={unicode_rel: "non-BMP unicode notice\n"},
+                extra_licenses=special_paths,
             )
+            special_out = directory / "special-paths-out"
             with patch.object(pack, "git", side_effect=lambda *args: "" if args[0] == "status" else "abc"):
-                unicode_receipt = pack.pack("linux-x64", unicode_native, directory / "unicode-out")
-            self.assertIn(unicode_rel, unicode_receipt["licenseFiles"])
-            unicode_wheel = directory / "unicode-out/wheels" / unicode_receipt["filename"]
-            inspect_wheel(unicode_wheel, unicode_receipt)
+                special_receipt = pack.pack("linux-x64", special_native, special_out)
+            import tomllib
+            rendered_pyproject = tomllib.loads((special_out / "stage/pyproject.toml").read_text(encoding="utf-8"))
+            rendered_globs = rendered_pyproject["project"]["license-files"]
+            self.assertIn("licenses/toml_edit-0.25.17?spec-1.1.0/LICENSE-MIT", rendered_globs)
+            self.assertIn("licenses/unicode-1.0.0/LICENSE-?.txt", rendered_globs)
+            for pattern in rendered_globs:
+                self.assertRegex(pattern, r"^[A-Za-z0-9_./?-]+$")
+            for rel in special_paths:
+                self.assertIn(rel, special_receipt["licenseFiles"])
+            special_wheel = special_out / "wheels" / special_receipt["filename"]
+            inspect_wheel(special_wheel, special_receipt)

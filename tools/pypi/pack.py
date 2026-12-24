@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 
-from common import ROOT, TAGS, collect_license_files, git, inspect_wheel, inventory, product_version, python_version, read, sha, write
+from common import ROOT, TAGS, collect_license_files, git, inspect_wheel, inventory, license_glob_patterns, product_version, python_version, read, sha, write
 
 
 def pack(platform, native_dir, output):
@@ -43,7 +43,7 @@ def pack(platform, native_dir, output):
     (stage / "pyproject.toml").write_text(
         pyproject_template
         .replace("@VERSION@", pyversion)
-        .replace("@LICENSE_FILES@", json.dumps(list(license_files), indent=2, ensure_ascii=False)),
+        .replace("@LICENSE_FILES@", json.dumps(license_glob_patterns(license_files), indent=2)),
         encoding="utf-8",
     )
     (stage / "README.md").write_text(

@@ -18,6 +18,44 @@ EXPECTED_NATIVE_REGEXP_NOTICE = "licenses/native-regexp-NOTICES.txt"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 GLOB_META_RE = re.compile(r"[*?\[\]]")
+PYPA_GLOB_SAFE_RE = re.compile(r"[^A-Za-z0-9_./-]")
+SINGLE_USE_METADATA_FIELDS = frozenset({
+    "metadata-version",
+    "name",
+    "version",
+    "summary",
+    "description",
+    "description-content-type",
+    "keywords",
+    "home-page",
+    "download-url",
+    "author",
+    "author-email",
+    "maintainer",
+    "maintainer-email",
+    "license",
+    "license-expression",
+    "requires-python",
+})
+MULTI_USE_METADATA_FIELDS = frozenset({
+    "platform",
+    "supported-platform",
+    "classifier",
+    "requires",
+    "provides",
+    "obsoletes",
+    "requires-dist",
+    "provides-dist",
+    "obsoletes-dist",
+    "requires-external",
+    "project-url",
+    "provides-extra",
+    "dynamic",
+    "license-file",
+    "import-name",
+    "import-namespace",
+})
+RECOGNIZED_METADATA_FIELDS = SINGLE_USE_METADATA_FIELDS | MULTI_USE_METADATA_FIELDS
 TAGS = {
     "linux-x64": "manylinux_2_28_x86_64",
     "linux-arm64": "manylinux_2_28_aarch64",
@@ -108,6 +146,49 @@ def validate_license_inventory(license_files):
     if not any(rel.startswith("licenses/") for rel in license_files):
         raise ValueError("Wheel receipt licenseFiles must include third-party notices under licenses/")
     return license_files
+
+
+def _glob_matches_path(pattern, path):
+    pat_parts = pattern.split("/")
+    path_parts = path.split("/")
+    if len(pat_parts) != len(path_parts):
+        return False
+    return all(
+        len(pp) == len(tp) and all(pc == "?" or pc == tc for pc, tc in zip(pp, tp))
+        for pp, tp in zip(pat_parts, path_parts)
+    )
+
+
+def license_glob_patterns(license_files):
+    """Render valid, non-overlapping PyPA PEP 639 glob patterns for inventoried license files."""
+    validate_license_inventory(license_files)
+    raw_patterns = sorted({PYPA_GLOB_SAFE_RE.sub("?", name) for name in license_files})
+    wildcard_patterns = [p for p in raw_patterns if "?" in p]
+    patterns = [
+        p
+        for p in raw_patterns
+        if "?" in p or not any(_glob_matches_path(wp, p) for wp in wildcard_patterns)
+    ]
+    for name in license_files:
+        if sum(1 for p in patterns if _glob_matches_path(p, name)) != 1:
+            raise ValueError(f"Ambiguous license glob pattern overlap for {name!r}")
+    return patterns
+
+
+def validate_core_metadata(meta):
+    if meta.defects:
+        raise ValueError(f"Wheel METADATA is malformed: {meta.defects[0]}")
+    for header in frozenset(name.lower() for name in meta.keys()):
+        if header not in RECOGNIZED_METADATA_FIELDS:
+            raise ValueError(f"Wheel METADATA has unrecognized header: {header}")
+        values = meta.get_all(header) or []
+        if header in SINGLE_USE_METADATA_FIELDS and len(values) > 1:
+            raise ValueError(f"Wheel METADATA has duplicate single-use header: {header}")
+        if header == "project-url" and any("," not in value for value in values):
+            raise ValueError("Wheel METADATA has invalid Project-URL header")
+    payload = meta.get_payload()
+    if meta.get_all("Description") is not None and isinstance(payload, str) and payload.strip():
+        raise ValueError("Wheel METADATA must not provide both Description header and body")
 
 
 def collect_license_files(inventory_rows):
@@ -221,8 +302,7 @@ def inspect_wheel(path, receipt, *, source_root=ROOT):
         if "prtsctl = prts_mcp.server:management_main" not in entrypoints or "prts-mcp = prts_mcp.server:main" not in entrypoints:
             raise ValueError("Wheel entry points differ")
         meta = Parser().parsestr(wheel.read(dist + "/METADATA").decode("utf-8"))
-        if meta.defects:
-            raise ValueError(f"Wheel METADATA is malformed: {meta.defects[0]}")
+        validate_core_metadata(meta)
         if meta.get_all("Metadata-Version") != [EXPECTED_METADATA_VERSION]:
             raise ValueError("Wheel Metadata-Version differs")
         if (meta.get_all("Name") != ["prts-mcp"] or meta.get_all("Version") != [version]
@@ -267,7 +347,12 @@ def inspect_wheel(path, receipt, *, source_root=ROOT):
             if wheel.read(license_prefix + root_notice) != source_file.read_bytes():
                 raise ValueError(f"Wheel {root_notice} bytes differ from repository {root_notice}")
         for rel, expected_digest in expected_license_files.items():
-            actual_digest = hashlib.sha256(wheel.read(license_prefix + rel)).hexdigest()
+            data = wheel.read(license_prefix + rel)
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise ValueError(f"Wheel license file is not valid UTF-8: {rel}") from error
+            actual_digest = hashlib.sha256(data).hexdigest()
             if actual_digest != expected_digest:
                 raise ValueError(f"Wheel license file checksum differs: {rel}")
         third_party_bytes = wheel.read("prts_mcp/THIRD-PARTY.json")
