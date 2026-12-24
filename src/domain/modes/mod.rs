@@ -28,6 +28,13 @@ pub trait MountedMode: Send + Sync {
     fn list_dir(&self, segments: &[&str]) -> Result<DirLookup, String>;
     fn get_entry(&self, view: &DataView, segments: &[&str]) -> Result<EntryLookup, String>;
     fn search_records(&self) -> &[ModeSearchRecord];
+
+    /// Return search records visible under `segments` (relative to this mount).
+    /// Providers with alternate views override this so default searches stay
+    /// deduplicated while explicit prefixes search the requested view.
+    fn search_records_for(&self, _segments: &[&str]) -> &[ModeSearchRecord] {
+        self.search_records()
+    }
 }
 
 #[derive(Clone, Copy, Serialize)]

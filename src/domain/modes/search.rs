@@ -23,16 +23,16 @@ pub fn build_mode_search(
     let prefix = format!("/{}", segments.join("/"));
     let regex = JsRegex::compile(pattern).map_err(|e| messages::regex_error_message(&e))?;
     let mut mounts = Vec::new();
-    let errors = if let Some(id) = segments.first() {
+    let (errors, sub_segments): (_, Vec<&str>) = if let Some((id, rest)) = segments.split_first() {
         mounts.extend(find_mount(view, id)?);
-        Vec::new()
+        (Vec::new(), rest.iter().map(String::as_str).collect())
     } else {
-        visit_mounts(view, |mode| mounts.push(mode))
+        (visit_mounts(view, |mode| mounts.push(mode)), Vec::new())
     };
 
     let mut results = Vec::new();
     'mounts: for mount in mounts {
-        for record in mount.search_records() {
+        for record in mount.search_records_for(&sub_segments) {
             cancellation::check()?;
             if matches_prefix(&record.path, &prefix) && regex.is_match(&record.search_text)? {
                 results.push(json!({
