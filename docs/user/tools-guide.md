@@ -61,11 +61,11 @@ PRTS-MCP 提供 **26 个 MCP 工具**（当 `IMAGES_ENABLED=false` 时为 25 个
 2. **第二步调 `action="get"`**：将上一步返回的 `artwork_id` 原样传入 `operator_artwork(operator_name="阿米娅", action="get", artwork_id="...", variant="large")` 获取图片（默认 `large` 最大 1024px，`preview` 最大 256px）。
 
 ### 工作流六：子玩法资料探索（集成战略与卫戍协议）
-**适用场景**：查阅集成战略六常驻主题的藏品、强化变体、结局与手记、战术分队、月度小队、事件场景及主题独有机制（如萨米密文板/坍缩范式、界园通宝/岁时、黑流树海天气/引擎配件），或对比卫戍协议不同赛季的盟约、策略、调配干员与装备。
+**适用场景**：查阅集成战略六常驻主题的藏品、强化变体、结局与手记、战术分队、月度小队、事件场景及主题独有机制（如萨米密文板/坍缩范式、界园通宝/岁时、黑流树海天气/引擎配件），或对比卫戍协议不同赛季及同一赛季不同版本的盟约、策略、调配干员与装备。
 
-1. **逐层浏览目录（`list_modes`）**：不传 `path` 列出已挂载玩法（`/integrated_strategies`、`/stronghold_protocol`），再逐级展开主题/赛季与分类目录（如 `list_modes(path="/integrated_strategies/rogue_3/relic")`）。
-2. **关键词与别名定位（`search`）**：调用 `search(scope="modes", pattern="傀影.*残破合影")` 或带路径过滤的 `search(scope="modes", pattern="阿米娅", path_prefix="/stronghold_protocol/act3autochess/bands")`，获取规范 `path`。赛季以当前目录为准。也可按手记标题查结局、按干员名查月度小队。
-3. **读取详情与跨工具跳转（`get_mode_entry`）**：将上一步返回的精确 `path` 传入 `get_mode_entry`，读取结构化详情、强化变体及经当前数据快照核验的跨工具关联（如跳转 `read_story` 读结局/月度小队通讯、`get_operator_basic_info` 查干员、`get_stage_info` 查基础关卡）。
+1. **逐层浏览目录（`list_modes`）**：不传 `path` 列出已挂载玩法（`/integrated_strategies`、`/stronghold_protocol`），再逐级展开主题/赛季与分类目录（如 `list_modes(path="/integrated_strategies/rogue_3/relic")`）。卫戍协议的版本化赛季在默认最新视图之外提供 `versions/` 子目录（如 `/stronghold_protocol/act3autochess/versions`），按数值版本顺序完整列出该赛季的全部真实版本。
+2. **关键词与别名定位（`search`）**：调用 `search(scope="modes", pattern="傀影.*残破合影")` 或带路径过滤的 `search(scope="modes", pattern="阿米娅", path_prefix="/stronghold_protocol/act3autochess/bands")`，获取规范 `path`。默认检索只覆盖最新视图以避免重复结果；如需对比卫戍协议多个版本或限定单一历史版本，可将 `path_prefix` 设为 `/stronghold_protocol/<season_id>/versions` 或 `/stronghold_protocol/<season_id>/versions/<version_id>`。赛季与版本以当前目录为准，也可按手记标题查结局、按干员名查月度小队。
+3. **读取详情与跨工具跳转（`get_mode_entry`）**：将上一步返回的精确 `path` 传入 `get_mode_entry`，读取结构化详情、强化变体及经当前数据快照核验的跨工具关联（如跳转 `read_story` 读结局/月度小队通讯、`get_operator_basic_info` 查干员、`get_stage_info` 查基础关卡）。读取显式版本路径时，条目内的玩法关联路径会自动保持在该版本视图内部。
 
 ---
 
