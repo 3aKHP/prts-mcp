@@ -9,7 +9,20 @@ from publish import missing_files, prepare, verify, candidate
 
 class PublicationTests(unittest.TestCase):
     def setUp(self):
-        self.receipts = [dict(filename=f"wheel-{i}.whl", version="3.2.2", sha256=str(i) * 64) for i in range(5)]
+        self.receipts = [
+            dict(
+                filename=f"wheel-{i}.whl",
+                version="3.2.2",
+                sha256=str(i) * 64,
+                thirdPartySha256="d" * 64,
+                licenseFiles={
+                    "LICENSE": "a" * 64,
+                    "NOTICE": "b" * 64,
+                    "licenses/native-regexp-NOTICES.txt": "c" * 64,
+                },
+            )
+            for i in range(5)
+        ]
 
     def remote(self, receipts):
         return dict(info=dict(version="3.2.2", requires_python=">=3.11", requires_dist=None), urls=[dict(filename=r["filename"], digests=dict(sha256=r["sha256"]), yanked=False) for r in receipts])
@@ -83,3 +96,141 @@ class PublicationTests(unittest.TestCase):
             self.assertIn('.github/', status())
             (root / '.gitignore').write_text('modified source')
             self.assertIn(' M .gitignore', status())
+
+    def test_candidate_handoff_accepts_matching_snapshot_and_rejects_digest_mismatch(self):
+        import json
+        import os
+        import shutil
+        import subprocess
+        from unittest.mock import patch
+        import common
+        from common import ROOT as REPO_ROOT, TAGS, sha, write
+        import pack
+        import publish
+        from test_pack import build_native_fixture, mutate_wheel
+
+        release_version = "3.3.1-rc.1"
+        targets = json.loads((REPO_ROOT / "packaging/native/targets.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for rel in (
+                "LICENSE",
+                "NOTICE",
+                ".gitignore",
+                "packaging/native/targets.json",
+                "packaging/npm/data-release.json",
+                "tools/npm/common.mjs",
+                "tools/docker/inventory.mjs",
+                "tools/release/common.mjs",
+                "tools/release/check-version.mjs",
+                "tools/release/verify-snapshot.mjs",
+            ):
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dest)
+            (root / "Cargo.toml").write_text(f'[package]\nname = "prts-mcp"\nversion = "{release_version}"\n', encoding="utf-8")
+            (root / "Cargo.lock").write_text(f'[[package]]\nname = "prts-mcp"\nversion = "{release_version}"\n', encoding="utf-8")
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "fixture"],
+                check=True,
+            )
+            commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(root), "tag", f"v{release_version}", commit], check=True)
+            subprocess.run(["git", "-C", str(root), "update-ref", f"refs/remotes/origin/release/v{release_version}", commit], check=True)
+
+            release_dir = root / "artifacts/release"
+            release_dir.mkdir(parents=True)
+            native = root / "artifacts/native-fixture"
+            receipts_by_platform = {}
+            for platform in TAGS:
+                build_native_fixture(native, platform, targets, version=release_version, commit=commit)
+                with (
+                    patch.object(pack, "product_version", return_value=release_version),
+                    patch.object(pack, "git", side_effect=lambda *args: "" if args[0] == "status" else commit),
+                ):
+                    receipt = pack.pack(platform, native, root / "artifacts/packed" / platform)
+                wheel_src = root / "artifacts/packed" / platform / "wheels" / receipt["filename"]
+                shutil.copy2(wheel_src, release_dir / receipt["filename"])
+                write(release_dir / f"{platform}-pypi-package.json", receipt)
+                write(release_dir / f"{platform}-pypi-evidence.json", {**receipt, "native": True})
+                receipts_by_platform[platform] = receipt
+
+            package_names = [
+                *(f"@3akhp/prts-mcp-{p}" for p in targets),
+                "@3akhp/prts-mcp-data",
+                "@3akhp/prts-mcp-runtime",
+                "prts-mcp",
+                "prts-mcp-ts",
+            ]
+            write(
+                release_dir / "RELEASE.json",
+                {
+                    "schema": "prts-mcp-release/v1",
+                    "version": release_version,
+                    "commit": commit,
+                    "platforms": [{"platform": p} for p in targets],
+                    "packages": [{"name": name, "version": release_version} for name in package_names],
+                },
+            )
+
+            def write_snapshot_sums():
+                (release_dir / "SHA256SUMS").write_text(
+                    "".join(
+                        f"{sha(p)}  {p.relative_to(release_dir).as_posix()}\n"
+                        for p in sorted(release_dir.rglob("*"))
+                        if p.is_file() and p.name != "SHA256SUMS"
+                    ),
+                    encoding="utf-8",
+                )
+
+            write_snapshot_sums()
+            env = {
+                "RUST_PYPI_PUBLISH_ENABLED": "true",
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF_TYPE": "tag",
+                "GITHUB_REF": f"refs/tags/v{release_version}",
+                "GITHUB_REPOSITORY": "3aKHP/prts-mcp",
+            }
+            with patch.dict(os.environ, env), patch.object(publish, "ROOT", root), patch.object(common, "ROOT", root):
+                # Exercises real git status, check-version.mjs --release, verify-snapshot.mjs, and inspect_wheel.
+                directory, manifest, receipts = publish.candidate()
+                self.assertEqual(directory, release_dir)
+                self.assertEqual(manifest["commit"], commit)
+                self.assertEqual(len(receipts), len(TAGS))
+
+                # Unrecorded receipt edit is caught by real verify-snapshot.mjs checksum check
+                linux_receipt = receipts_by_platform["linux-x64"]
+                write(release_dir / "linux-x64-pypi-evidence.json", {**linux_receipt, "native": True, "thirdPartySha256": "0" * 64})
+                with self.assertRaises(subprocess.CalledProcessError):
+                    publish.candidate()
+
+                # Same-path evidence licenseFiles digest mismatch (even with updated SHA256SUMS) fails closed
+                bad_evidence = {
+                    **linux_receipt,
+                    "native": True,
+                    "licenseFiles": {**linux_receipt["licenseFiles"], "licenses/native-regexp-NOTICES.txt": "0" * 64},
+                }
+                write(release_dir / "linux-x64-pypi-evidence.json", bad_evidence)
+                write_snapshot_sums()
+                with self.assertRaisesRegex(ValueError, "installation evidence differs"):
+                    publish.candidate()
+                write(release_dir / "linux-x64-pypi-evidence.json", {**linux_receipt, "native": True})
+
+                # Same-path wheel notice bytes tampered (with recomputed RECORD, outer sha256, and SHA256SUMS)
+                wheel_path = release_dir / linux_receipt["filename"]
+                dist = f"prts_mcp-{linux_receipt['version']}.dist-info"
+                tampered_wheel = root / "artifacts/tampered.whl"
+                new_sha = mutate_wheel(
+                    wheel_path,
+                    tampered_wheel,
+                    updates={dist + "/licenses/licenses/native-regexp-NOTICES.txt": b"tampered quickjs notice\n"},
+                )
+                shutil.copy2(tampered_wheel, wheel_path)
+                updated_receipt = {**linux_receipt, "sha256": new_sha}
+                write(release_dir / "linux-x64-pypi-package.json", updated_receipt)
+                write(release_dir / "linux-x64-pypi-evidence.json", {**updated_receipt, "native": True})
+                write_snapshot_sums()
+                with self.assertRaisesRegex(ValueError, "license file checksum differs"):
+                    publish.candidate()

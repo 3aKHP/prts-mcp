@@ -8,6 +8,11 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+### Fixed
+
+- PyPI wheels now include all third-party license notices across every directory depth under `licenses/`, restoring the previously omitted `licenses/native-regexp-NOTICES.txt` and nested Rust standard-library notices.
+- Release packaging and collection now verify each PyPI wheel's PEP 639 metadata (`LicenseRef-MITNC-1.0`), `LICENSE` and `NOTICE` contents, and bundled third-party notices and `THIRD-PARTY.json` manifest against the audited native archive.
+
 ## [3.3.0] - 2026-12-23
 
 **Gamemode VFS Architecture, Sync Hardening & MITNC-1.0**: Adds a Linux VFS-style gamemode mount tree covering Integrated Strategies and Stronghold Protocol (expanding the tool surface from 24 to **26 tools**, or 25 with `IMAGES_ENABLED=false`, with zero SQLite schema changes), scopes `GITHUB_TOKEN` strictly to direct Release list requests, adds `issue-seal` encrypted diagnostic context support, and relicenses project-owned source code and documentation to `MITNC-1.0`.

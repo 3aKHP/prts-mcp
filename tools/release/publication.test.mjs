@@ -8,6 +8,7 @@ import { execFileSync,spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { prepareGithubAssets, githubAssetNames, nativeArchives } from './github-assets.mjs';
 import { verifyExactInventory } from '../docker/inventory.mjs';
+import { readNativeArchivePypiInventory, verifyPypi, requiredChecks } from '../pypi/evidence.mjs';
 const project=fileURLToPath(new URL('../../',import.meta.url));
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 function fixture(mode='fresh',version='3.0.0-alpha.1') {
@@ -310,4 +311,170 @@ test('missing matching Chinese release notes cannot publish another version or U
     assert.match(result.stderr, /CHANGELOG requires one section for 3\.0\.0-rc\.1/);
     assert.deepEqual(f.commands(), []);
   } finally { f.cleanup(); }
+});
+test('collection handoff extracts TAR and Windows ZIP SHA256SUMS, accepts matching wheels, and rejects digest mismatches', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'prts-pypi-evidence-test-'));
+  try {
+    const productVersion = readFileSync(join(project, 'Cargo.toml'), 'utf8').match(/^version = "([^"]+)"/m)[1];
+    const pyVersion = productVersion.replace(/-dev\.(\d+)$/, '.dev$1').replace(/-alpha\.(\d+)$/, 'a$1').replace(/-beta\.(\d+)$/, 'b$1').replace(/-rc\.(\d+)$/, 'rc$1');
+    const commit = 'abc123def456';
+    const nativeBytes = Buffer.from('synthetic native server');
+    const managementBytes = Buffer.from('synthetic management cli');
+    const licenseBytes = readFileSync(join(project, 'LICENSE'));
+    const noticeBytes = readFileSync(join(project, 'NOTICE'));
+    const quickjsBytes = Buffer.from('QuickJS notice\n');
+    const crateBytes = Buffer.from('MIT crate notice\n');
+    const stdlibCopyrightBytes = Buffer.from('<html>Rust stdlib</html>\n');
+    const stdlibMitBytes = Buffer.from('Rust MIT notice\n');
+    const thirdPartyBytes = Buffer.from(JSON.stringify({
+      scope: 'locked normal/build dependency closure',
+      rustStandardLibrary: 'licenses/rust-standard-library/COPYRIGHT-library.html',
+      nativeRegexp: 'licenses/native-regexp-NOTICES.txt',
+      packages: [{ name: 'test', version: '1.0.0', license: 'MIT', notices: ['LICENSE'] }],
+    }, null, 2) + '\n');
+    const nativeSha256 = hash(nativeBytes);
+    const managementSha256 = hash(managementBytes);
+    const thirdPartySha256 = hash(thirdPartyBytes);
+    const licenseFiles = {
+      LICENSE: hash(licenseBytes),
+      NOTICE: hash(noticeBytes),
+      'licenses/native-regexp-NOTICES.txt': hash(quickjsBytes),
+      'licenses/rust-standard-library/COPYRIGHT-library.html': hash(stdlibCopyrightBytes),
+      'licenses/rust-standard-library/licenses/MIT.txt': hash(stdlibMitBytes),
+      'licenses/test-1.0.0/LICENSE': hash(crateBytes),
+    };
+    const py = process.platform === 'win32' ? 'python' : 'python3';
+
+    function makeCandidateArchive(archivePath, sumsText, isZip) {
+      const stage = join(dir, isZip ? 'zip-stage' : 'tar-stage');
+      rmSync(stage, { recursive: true, force: true });
+      mkdirSync(stage, { recursive: true });
+      writeFileSync(join(stage, 'SHA256SUMS'), sumsText);
+      rmSync(archivePath, { force: true });
+      if (isZip) {
+        execFileSync(py, ['-c', `
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w') as zf:
+    zf.write(sys.argv[2], 'SHA256SUMS')
+`, archivePath, join(stage, 'SHA256SUMS')], { cwd: project, stdio: 'inherit' });
+      } else {
+        execFileSync('tar', ['-czf', archivePath, '-C', stage, '.'], { cwd: project, stdio: 'inherit' });
+      }
+    }
+
+    for (const cfg of [
+      { platform: 'linux-x64', os: 'linux', tag: 'manylinux_2_28_x86_64', target: 'x86_64-unknown-linux-gnu', ext: '', archiveExt: 'tar.gz' },
+      { platform: 'windows-x64', os: 'win32', tag: 'win_amd64', target: 'x86_64-pc-windows-msvc', ext: '.exe', archiveExt: 'zip' },
+    ]) {
+      const platDir = join(dir, cfg.platform);
+      const wheelsDir = join(platDir, 'wheels');
+      mkdirSync(wheelsDir, { recursive: true });
+      const filename = `prts_mcp-${pyVersion}-py3-none-${cfg.tag}.whl`;
+      const wheelPath = join(wheelsDir, filename);
+      const nativeSums = [
+        `${nativeSha256}  bin/prts-mcp-ghcr${cfg.ext}`,
+        `${managementSha256}  bin/prtsctl${cfg.ext}`,
+        `${thirdPartySha256}  THIRD-PARTY.json`,
+        ...Object.entries(licenseFiles).map(([rel, digest]) => `${digest}  ${rel}`),
+      ].join('\n') + '\n';
+      const archivePath = join(dir, `candidate-${cfg.platform}.${cfg.archiveExt}`);
+      makeCandidateArchive(archivePath, nativeSums, cfg.archiveExt === 'zip');
+
+      const dist = `prts_mcp-${pyVersion}.dist-info`;
+      const metadata = [
+        'Metadata-Version: 2.5',
+        'Name: prts-mcp',
+        `Version: ${pyVersion}`,
+        'Requires-Python: >=3.11',
+        'License-Expression: LicenseRef-MITNC-1.0',
+        ...Object.keys(licenseFiles).sort().map(rel => `License-File: ${rel}`),
+        '',
+        'Synthetic test wheel.\n',
+      ].join('\n');
+      const wheelMeta = `Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: false\nTag: py3-none-${cfg.tag}\n`;
+      const entryPoints = '[console_scripts]\nprts-mcp = prts_mcp.server:main\nprtsctl = prts_mcp.server:management_main\n';
+      const nativeReceipt = { schema: 'prts-mcp-pypi/v1', productVersion, version: pyVersion, platform: cfg.platform, commit, nativeSha256, managementSha256 };
+      const buildJson = { version: productVersion, platform: cfg.platform, commit, dirty: false };
+      const wheelMembers = [
+        ['prts_mcp/__init__.py', '', false],
+        ['prts_mcp/server.py', '', false],
+        ['prts_mcp/BUILD.json', JSON.stringify(buildJson), false],
+        ['prts_mcp/ABI.json', JSON.stringify({ platform: cfg.target }), false],
+        ['prts_mcp/THIRD-PARTY.json', thirdPartyBytes.toString('base64'), true],
+        ['prts_mcp/NATIVE.json', JSON.stringify(nativeReceipt), false],
+        [`prts_mcp/_native/prts-mcp-ghcr${cfg.ext}`, nativeBytes.toString('base64'), cfg.os === 'win32' ? true : 'exec'],
+        [`prts_mcp/_native/prtsctl${cfg.ext}`, managementBytes.toString('base64'), cfg.os === 'win32' ? true : 'exec'],
+        [`${dist}/METADATA`, metadata, false],
+        [`${dist}/WHEEL`, wheelMeta, false],
+        [`${dist}/entry_points.txt`, entryPoints, false],
+        [`${dist}/licenses/LICENSE`, licenseBytes.toString('base64'), true],
+        [`${dist}/licenses/NOTICE`, noticeBytes.toString('base64'), true],
+        [`${dist}/licenses/licenses/native-regexp-NOTICES.txt`, quickjsBytes.toString('base64'), true],
+        [`${dist}/licenses/licenses/rust-standard-library/COPYRIGHT-library.html`, stdlibCopyrightBytes.toString('base64'), true],
+        [`${dist}/licenses/licenses/rust-standard-library/licenses/MIT.txt`, stdlibMitBytes.toString('base64'), true],
+        [`${dist}/licenses/licenses/test-1.0.0/LICENSE`, crateBytes.toString('base64'), true],
+      ];
+      execFileSync(py, ['-c', `
+import base64, csv, hashlib, io, json, sys, zipfile
+wheel_path, dist, members = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+rows = []
+with zipfile.ZipFile(wheel_path, 'w') as zf:
+    for name, payload, mode in members:
+        data = base64.b64decode(payload) if mode in (True, 'exec') else payload.encode('utf-8')
+        info = zipfile.ZipInfo(name)
+        if mode == 'exec':
+            info.external_attr = 0o100755 << 16
+        zf.writestr(info, data)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode()
+        rows.append((name, 'sha256=' + digest, str(len(data))))
+    record = dist + '/RECORD'
+    rows.append((record, '', ''))
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator='\\n').writerows(rows)
+    zf.writestr(record, buf.getvalue().encode('utf-8'))
+`, wheelPath, dist, JSON.stringify(wheelMembers)], { cwd: project, stdio: 'inherit' });
+
+      const receipt = {
+        ...nativeReceipt,
+        filename,
+        sha256: hash(readFileSync(wheelPath)),
+        thirdPartySha256,
+        licenseFiles,
+      };
+      const checks = [...requiredChecks];
+      if (cfg.platform !== 'windows-x64') checks.splice(checks.indexOf('missing-native'), 0, 'readonly-install');
+      const evidence = { ...receipt, native: true, arch: 'x64', checks };
+      writeFileSync(join(platDir, 'package.json'), JSON.stringify(receipt));
+      writeFileSync(join(platDir, 'pypi-evidence.json'), JSON.stringify(evidence));
+
+      const extracted = readNativeArchivePypiInventory(archivePath, cfg.os);
+      const verified = verifyPypi(platDir, cfg.platform, productVersion, commit, extracted.nativeSha256, extracted.managementSha256, extracted.licenseFiles, extracted.thirdPartySha256);
+      assert.deepEqual(verified, receipt);
+
+      // Same-path notice digest mismatch inside the native archive is rejected
+      makeCandidateArchive(archivePath, nativeSums.replace(licenseFiles['licenses/native-regexp-NOTICES.txt'], '0'.repeat(64)), cfg.archiveExt === 'zip');
+      const badNotice = readNativeArchivePypiInventory(archivePath, cfg.os);
+      assert.throws(
+        () => verifyPypi(platDir, cfg.platform, productVersion, commit, badNotice.nativeSha256, badNotice.managementSha256, badNotice.licenseFiles, badNotice.thirdPartySha256),
+        assert.AssertionError
+      );
+      // Same-path THIRD-PARTY.json digest mismatch inside the native archive is rejected
+      makeCandidateArchive(archivePath, nativeSums.replace(thirdPartySha256, 'f'.repeat(64)), cfg.archiveExt === 'zip');
+      const badTp = readNativeArchivePypiInventory(archivePath, cfg.os);
+      assert.throws(
+        () => verifyPypi(platDir, cfg.platform, productVersion, commit, badTp.nativeSha256, badTp.managementSha256, badTp.licenseFiles, badTp.thirdPartySha256),
+        assert.AssertionError
+      );
+      // Missing expected inventory or mismatched evidence is rejected
+      assert.throws(
+        () => verifyPypi(platDir, cfg.platform, productVersion, commit, extracted.nativeSha256, extracted.managementSha256, undefined, extracted.thirdPartySha256),
+        /Expected native license inventory is required/
+      );
+      writeFileSync(join(platDir, 'pypi-evidence.json'), JSON.stringify({ ...evidence, licenseFiles: { ...licenseFiles, 'licenses/native-regexp-NOTICES.txt': '0'.repeat(64) } }));
+      assert.throws(
+        () => verifyPypi(platDir, cfg.platform, productVersion, commit, extracted.nativeSha256, extracted.managementSha256, extracted.licenseFiles, extracted.thirdPartySha256),
+        assert.AssertionError
+      );
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

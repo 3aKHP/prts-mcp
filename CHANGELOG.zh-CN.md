@@ -8,6 +8,11 @@
 
 ## [Unreleased]
 
+### 修复
+
+- PyPI Wheel 现已完整收录 `licenses/` 下各层级的第三方许可文件，补齐此前漏包的 `licenses/native-regexp-NOTICES.txt` 及 Rust 标准库深层许可声明。
+- 发行打包与候选聚合现会对每个 PyPI Wheel 的 PEP 639 许可元数据（`LicenseRef-MITNC-1.0`）、`LICENSE` 与 `NOTICE` 正文，以及随包第三方许可文件和 `THIRD-PARTY.json` 清单与经审计的原生归档执行逐项核验。
+
 ## [3.3.0] - 2026-12-23
 
 **子玩法 VFS 架构、同步凭据隔离与 MITNC-1.0**：引入类 Linux 虚拟文件系统（VFS）子玩法挂载树，覆盖集成战略与卫戍协议（工具数由 24 扩展至 **26 个**，`IMAGES_ENABLED=false` 时为 25 个，零 SQLite Schema 变更）；将 `GITHUB_TOKEN` 严格限定于直连 Release 列表请求；新增 `issue-seal` 后量子加密诊断块支持；并将自有源码与文档许可协议切换为 `MITNC-1.0`。
