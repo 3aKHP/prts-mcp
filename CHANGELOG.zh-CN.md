@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 卫戍协议版本化赛季（`AUTOCHESS`）现于原有默认最新版本视图之外，在 `/stronghold_protocol/<season_id>/versions/<version_id>/...` 下按数值顺序完整挂载所有可用版本（含最新版），视图内关联链接严格闭合于所属视图；默认 `search(scope="modes")` 仅检索默认视图避免重复，通过 `path_prefix` 指向 `versions/` 或指定版本即可进行跨版本或单版本检索，并新增 `ADR-0027` 记录该契约。
+
 ### 修复
 
 - PyPI Wheel 现已完整收录 `licenses/` 下各层级的第三方许可文件，补齐此前漏包的 `licenses/native-regexp-NOTICES.txt` 及 Rust 标准库深层许可声明。

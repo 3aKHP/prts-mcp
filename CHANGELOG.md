@@ -8,6 +8,10 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+### Added
+
+- Versioned Stronghold Protocol (`AUTOCHESS`) seasons now expose every available version under `/stronghold_protocol/<season_id>/versions/<version_id>/...` (ordered numerically, including the default latest version) alongside the unchanged default season view, with view-scoped internal relation links, deduplicated default `search(scope="modes")` results, explicit version/cross-version search via `path_prefix`, and `ADR-0027`.
+
 ### Fixed
 
 - PyPI wheels now include all third-party license notices across every directory depth under `licenses/`, restoring the previously omitted `licenses/native-regexp-NOTICES.txt` and nested Rust standard-library notices.
