@@ -14,6 +14,7 @@ class PublicationTests(unittest.TestCase):
                 filename=f"wheel-{i}.whl",
                 version="3.2.2",
                 sha256=str(i) * 64,
+                thirdPartySha256="d" * 64,
                 licenseFiles={
                     "LICENSE": "a" * 64,
                     "NOTICE": "b" * 64,
@@ -95,3 +96,69 @@ class PublicationTests(unittest.TestCase):
             self.assertIn('.github/', status())
             (root / '.gitignore').write_text('modified source')
             self.assertIn(' M .gitignore', status())
+
+    def test_candidate_handoff_accepts_matching_snapshot_and_rejects_digest_mismatch(self):
+        import json
+        import os
+        import shutil
+        from unittest.mock import patch
+        from common import ROOT as REPO_ROOT, TAGS, product_version, write
+        import pack
+        import publish
+        from test_pack import build_native_fixture, mutate_wheel
+
+        targets = json.loads((REPO_ROOT / "packaging/native/targets.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            release_dir = root / "artifacts/release"
+            release_dir.mkdir(parents=True)
+            native = root / "native"
+            receipts_by_platform = {}
+            for platform in TAGS:
+                build_native_fixture(native, platform, targets)
+                with patch.object(pack, "git", side_effect=lambda *args: "" if args[0] == "status" else "abc"):
+                    receipt = pack.pack(platform, native, root / "packed" / platform)
+                wheel_src = root / "packed" / platform / "wheels" / receipt["filename"]
+                shutil.copy2(wheel_src, release_dir / receipt["filename"])
+                write(release_dir / f"{platform}-pypi-package.json", receipt)
+                write(release_dir / f"{platform}-pypi-evidence.json", {**receipt, "native": True})
+                receipts_by_platform[platform] = receipt
+            write(release_dir / "RELEASE.json", {"version": product_version(), "commit": "abc"})
+            env = {
+                "RUST_PYPI_PUBLISH_ENABLED": "true",
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF_TYPE": "tag",
+            }
+            with patch.dict(os.environ, env), patch.object(publish, "ROOT", root), patch.object(publish, "git", return_value=""), patch.object(publish.subprocess, "run"):
+                directory, manifest, receipts = publish.candidate()
+                self.assertEqual(directory, release_dir)
+                self.assertEqual(manifest["commit"], "abc")
+                self.assertEqual(len(receipts), len(TAGS))
+
+                # Evidence same-path licenseFiles digest mismatch fails closed
+                linux_receipt = receipts_by_platform["linux-x64"]
+                bad_evidence = {
+                    **linux_receipt,
+                    "native": True,
+                    "licenseFiles": {**linux_receipt["licenseFiles"], "licenses/native-regexp-NOTICES.txt": "0" * 64},
+                }
+                write(release_dir / "linux-x64-pypi-evidence.json", bad_evidence)
+                with self.assertRaisesRegex(ValueError, "installation evidence differs"):
+                    publish.candidate()
+                write(release_dir / "linux-x64-pypi-evidence.json", {**linux_receipt, "native": True})
+
+                # Same-path wheel notice bytes tampered (with recomputed RECORD and outer wheel sha256)
+                wheel_path = release_dir / linux_receipt["filename"]
+                dist = f"prts_mcp-{linux_receipt['version']}.dist-info"
+                tampered_wheel = root / "tampered.whl"
+                new_sha = mutate_wheel(
+                    wheel_path,
+                    tampered_wheel,
+                    updates={dist + "/licenses/licenses/native-regexp-NOTICES.txt": b"tampered quickjs notice\n"},
+                )
+                shutil.copy2(tampered_wheel, wheel_path)
+                updated_receipt = {**linux_receipt, "sha256": new_sha}
+                write(release_dir / "linux-x64-pypi-package.json", updated_receipt)
+                write(release_dir / "linux-x64-pypi-evidence.json", {**updated_receipt, "native": True})
+                with self.assertRaisesRegex(ValueError, "license file checksum differs"):
+                    publish.candidate()

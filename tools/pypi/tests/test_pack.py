@@ -369,11 +369,39 @@ class PackTests(unittest.TestCase):
             # THIRD-PARTY.json pointing to non-existent file without removing anything
             broken_tp = json.loads(json.dumps(original_third_party))
             broken_tp["packages"][0]["notices"].append("MISSING-NOTICE")
+            broken_tp_bytes = (json.dumps(broken_tp, indent=2) + "\n").encode("utf-8")
             check_mutated(
                 "dangling-extra-third-party-ref",
                 "THIRD-PARTY.json references missing license file",
-                updates={"prts_mcp/THIRD-PARTY.json": (json.dumps(broken_tp, indent=2) + "\n").encode("utf-8")},
+                updates={"prts_mcp/THIRD-PARTY.json": broken_tp_bytes},
+                receipt_overrides={"thirdPartySha256": hashlib.sha256(broken_tp_bytes).hexdigest()},
             )
+            # THIRD-PARTY.json misattribution between QuickJS and Rust stdlib notices
+            for field, swapped in (
+                ("nativeRegexp", "licenses/rust-standard-library/COPYRIGHT-library.html"),
+                ("rustStandardLibrary", "licenses/native-regexp-NOTICES.txt"),
+            ):
+                swapped_tp = json.loads(json.dumps(original_third_party))
+                swapped_tp[field] = swapped
+                swapped_tp_bytes = (json.dumps(swapped_tp, indent=2) + "\n").encode("utf-8")
+                check_mutated(
+                    f"misattributed-{field}",
+                    f"THIRD-PARTY\\.json has invalid {field} path",
+                    updates={"prts_mcp/THIRD-PARTY.json": swapped_tp_bytes},
+                    receipt_overrides={"thirdPartySha256": hashlib.sha256(swapped_tp_bytes).hexdigest()},
+                )
+            # THIRD-PARTY.json checksum mismatch against receipt thirdPartySha256
+            altered_tp = json.loads(json.dumps(original_third_party))
+            altered_tp["scope"] = "altered scope"
+            check_mutated(
+                "third-party-digest-mismatch",
+                "THIRD-PARTY\\.json checksum differs",
+                updates={"prts_mcp/THIRD-PARTY.json": (json.dumps(altered_tp, indent=2) + "\n").encode("utf-8")},
+            )
+            # Missing trusted receipt thirdPartySha256
+            missing_tp_sha_receipt = {k: v for k, v in receipt.items() if k != "thirdPartySha256"}
+            with self.assertRaisesRegex(ValueError, "missing valid thirdPartySha256"):
+                inspect_wheel(wheel, missing_tp_sha_receipt)
             # Missing trusted receipt licenseFiles (fail-closed, never silently skip)
             missing_receipt = {k: v for k, v in receipt.items() if k != "licenseFiles"}
             with self.assertRaisesRegex(ValueError, "missing trusted licenseFiles"):

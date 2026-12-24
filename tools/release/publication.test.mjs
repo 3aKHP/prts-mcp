@@ -8,7 +8,7 @@ import { execFileSync,spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { prepareGithubAssets, githubAssetNames, nativeArchives } from './github-assets.mjs';
 import { verifyExactInventory } from '../docker/inventory.mjs';
-import { verifyPypi, requiredChecks } from '../pypi/evidence.mjs';
+import { parseNativePypiInventory, verifyPypi, requiredChecks } from '../pypi/evidence.mjs';
 const project=fileURLToPath(new URL('../../',import.meta.url));
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 function fixture(mode='fresh',version='3.0.0-alpha.1') {
@@ -312,24 +312,110 @@ test('missing matching Chinese release notes cannot publish another version or U
     assert.deepEqual(f.commands(), []);
   } finally { f.cleanup(); }
 });
-test('verifyPypi rejects missing or mismatched native licenseFiles inventory', () => {
+test('collection handoff parses native SHA256SUMS, accepts a matching wheel, and rejects digest mismatches', () => {
   const dir = mkdtempSync(join(tmpdir(), 'prts-pypi-evidence-test-'));
   try {
+    const productVersion = readFileSync(join(project, 'Cargo.toml'), 'utf8').match(/^version = "([^"]+)"/m)[1];
+    const pyVersion = productVersion.replace(/-dev\.(\d+)$/, '.dev$1').replace(/-alpha\.(\d+)$/, 'a$1').replace(/-beta\.(\d+)$/, 'b$1').replace(/-rc\.(\d+)$/, 'rc$1');
+    const platform = 'linux-x64';
+    const commit = 'abc123def456';
+    const filename = `prts_mcp-${pyVersion}-py3-none-manylinux_2_28_x86_64.whl`;
+    const wheelsDir = join(dir, 'wheels');
+    mkdirSync(wheelsDir, { recursive: true });
+    const wheelPath = join(wheelsDir, filename);
+    const nativeBytes = Buffer.from('synthetic native server');
+    const managementBytes = Buffer.from('synthetic management cli');
+    const licenseBytes = readFileSync(join(project, 'LICENSE'));
+    const noticeBytes = readFileSync(join(project, 'NOTICE'));
+    const quickjsBytes = Buffer.from('QuickJS notice\n');
+    const crateBytes = Buffer.from('MIT crate notice\n');
+    const stdlibCopyrightBytes = Buffer.from('<html>Rust stdlib</html>\n');
+    const stdlibMitBytes = Buffer.from('Rust MIT notice\n');
+    const thirdPartyBytes = Buffer.from(JSON.stringify({
+      scope: 'locked normal/build dependency closure',
+      rustStandardLibrary: 'licenses/rust-standard-library/COPYRIGHT-library.html',
+      nativeRegexp: 'licenses/native-regexp-NOTICES.txt',
+      packages: [{ name: 'test', version: '1.0.0', license: 'MIT', notices: ['LICENSE'] }],
+    }, null, 2) + '\n');
+    const nativeSha256 = hash(nativeBytes);
+    const managementSha256 = hash(managementBytes);
+    const thirdPartySha256 = hash(thirdPartyBytes);
     const licenseFiles = {
-      LICENSE: 'a'.repeat(64),
-      NOTICE: 'b'.repeat(64),
-      'licenses/native-regexp-NOTICES.txt': 'c'.repeat(64),
+      LICENSE: hash(licenseBytes),
+      NOTICE: hash(noticeBytes),
+      'licenses/native-regexp-NOTICES.txt': hash(quickjsBytes),
+      'licenses/rust-standard-library/COPYRIGHT-library.html': hash(stdlibCopyrightBytes),
+      'licenses/rust-standard-library/licenses/MIT.txt': hash(stdlibMitBytes),
+      'licenses/test-1.0.0/LICENSE': hash(crateBytes),
     };
+    const nativeSums = [
+      `${nativeSha256}  bin/prts-mcp-ghcr`,
+      `${managementSha256}  bin/prtsctl`,
+      `${thirdPartySha256}  THIRD-PARTY.json`,
+      ...Object.entries(licenseFiles).map(([rel, digest]) => `${digest}  ${rel}`),
+    ].join('\n') + '\n';
+
+    // Build a valid minimal wheel with stdlib Python only so check_wheel.py executes end-to-end.
+    const dist = `prts_mcp-${pyVersion}.dist-info`;
+    const metadata = [
+      'Metadata-Version: 2.5',
+      'Name: prts-mcp',
+      `Version: ${pyVersion}`,
+      'Requires-Python: >=3.11',
+      'License-Expression: LicenseRef-MITNC-1.0',
+      ...Object.keys(licenseFiles).sort().map(rel => `License-File: ${rel}`),
+      '',
+      'Synthetic test wheel.\n',
+    ].join('\n');
+    const wheelMeta = 'Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: false\nTag: py3-none-manylinux_2_28_x86_64\n';
+    const entryPoints = '[console_scripts]\nprts-mcp = prts_mcp.server:main\nprtsctl = prts_mcp.server:management_main\n';
+    const nativeReceipt = { schema: 'prts-mcp-pypi/v1', productVersion, version: pyVersion, platform, commit, nativeSha256, managementSha256 };
+    const buildJson = { version: productVersion, platform, commit, dirty: false };
+    const wheelMembers = [
+      ['prts_mcp/__init__.py', '', false],
+      ['prts_mcp/server.py', '', false],
+      ['prts_mcp/BUILD.json', JSON.stringify(buildJson), false],
+      ['prts_mcp/ABI.json', JSON.stringify({ platform: 'x86_64-unknown-linux-gnu' }), false],
+      ['prts_mcp/THIRD-PARTY.json', thirdPartyBytes.toString('base64'), true],
+      ['prts_mcp/NATIVE.json', JSON.stringify(nativeReceipt), false],
+      ['prts_mcp/_native/prts-mcp-ghcr', nativeBytes.toString('base64'), 'exec'],
+      ['prts_mcp/_native/prtsctl', managementBytes.toString('base64'), 'exec'],
+      [`${dist}/METADATA`, metadata, false],
+      [`${dist}/WHEEL`, wheelMeta, false],
+      [`${dist}/entry_points.txt`, entryPoints, false],
+      [`${dist}/licenses/LICENSE`, licenseBytes.toString('base64'), true],
+      [`${dist}/licenses/NOTICE`, noticeBytes.toString('base64'), true],
+      [`${dist}/licenses/licenses/native-regexp-NOTICES.txt`, quickjsBytes.toString('base64'), true],
+      [`${dist}/licenses/licenses/rust-standard-library/COPYRIGHT-library.html`, stdlibCopyrightBytes.toString('base64'), true],
+      [`${dist}/licenses/licenses/rust-standard-library/licenses/MIT.txt`, stdlibMitBytes.toString('base64'), true],
+      [`${dist}/licenses/licenses/test-1.0.0/LICENSE`, crateBytes.toString('base64'), true],
+    ];
+    const py = process.platform === 'win32' ? 'python' : 'python3';
+    execFileSync(py, ['-c', `
+import base64, csv, hashlib, io, json, sys, zipfile
+wheel_path, dist, members = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+rows = []
+with zipfile.ZipFile(wheel_path, 'w') as zf:
+    for name, payload, mode in members:
+        data = base64.b64decode(payload) if mode in (True, 'exec') else payload.encode('utf-8')
+        info = zipfile.ZipInfo(name)
+        if mode == 'exec':
+            info.external_attr = 0o100755 << 16
+        zf.writestr(info, data)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode()
+        rows.append((name, 'sha256=' + digest, str(len(data))))
+    record = dist + '/RECORD'
+    rows.append((record, '', ''))
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator='\\n').writerows(rows)
+    zf.writestr(record, buf.getvalue().encode('utf-8'))
+`, wheelPath, dist, JSON.stringify(wheelMembers)], { cwd: project, stdio: 'inherit' });
+
     const receipt = {
-      schema: 'prts-mcp-pypi/v1',
-      productVersion: '3.3.1-dev.0',
-      version: '3.3.1.dev0',
-      platform: 'linux-x64',
-      commit: 'abc123',
-      nativeSha256: '1'.repeat(64),
-      managementSha256: '2'.repeat(64),
-      filename: 'prts_mcp-3.3.1.dev0-py3-none-manylinux_2_28_x86_64.whl',
-      sha256: '3'.repeat(64),
+      ...nativeReceipt,
+      filename,
+      sha256: hash(readFileSync(wheelPath)),
+      thirdPartySha256,
       licenseFiles,
     };
     const checks = [...requiredChecks];
@@ -337,17 +423,33 @@ test('verifyPypi rejects missing or mismatched native licenseFiles inventory', (
     const evidence = { ...receipt, native: true, arch: 'x64', checks };
     writeFileSync(join(dir, 'package.json'), JSON.stringify(receipt));
     writeFileSync(join(dir, 'pypi-evidence.json'), JSON.stringify(evidence));
+
+    const parsed = parseNativePypiInventory(nativeSums, 'linux');
+    const verified = verifyPypi(dir, platform, productVersion, commit, parsed.nativeSha256, parsed.managementSha256, parsed.licenseFiles, parsed.thirdPartySha256);
+    assert.deepEqual(verified, receipt);
+
+    // Same-path notice digest mismatch from native SHA256SUMS is rejected before publication
+    const mismatchedLicenseSums = nativeSums.replace(licenseFiles['licenses/native-regexp-NOTICES.txt'], '0'.repeat(64));
+    const parsedMismatch = parseNativePypiInventory(mismatchedLicenseSums, 'linux');
     assert.throws(
-      () => verifyPypi(dir, 'linux-x64', '3.3.1-dev.0', 'abc123', '1'.repeat(64), '2'.repeat(64), undefined),
-      /Expected native license inventory is required/
-    );
-    assert.throws(
-      () => verifyPypi(dir, 'linux-x64', '3.3.1-dev.0', 'abc123', '1'.repeat(64), '2'.repeat(64), { ...licenseFiles, 'licenses/rust-standard-library/licenses/MIT.txt': 'd'.repeat(64) }),
+      () => verifyPypi(dir, platform, productVersion, commit, parsedMismatch.nativeSha256, parsedMismatch.managementSha256, parsedMismatch.licenseFiles, parsedMismatch.thirdPartySha256),
       assert.AssertionError
     );
-    writeFileSync(join(dir, 'pypi-evidence.json'), JSON.stringify({ ...evidence, licenseFiles: { LICENSE: 'a'.repeat(64) } }));
+    // Same-path THIRD-PARTY.json digest mismatch is rejected
+    const mismatchedTpSums = nativeSums.replace(thirdPartySha256, 'f'.repeat(64));
+    const parsedTpMismatch = parseNativePypiInventory(mismatchedTpSums, 'linux');
     assert.throws(
-      () => verifyPypi(dir, 'linux-x64', '3.3.1-dev.0', 'abc123', '1'.repeat(64), '2'.repeat(64), licenseFiles),
+      () => verifyPypi(dir, platform, productVersion, commit, parsedTpMismatch.nativeSha256, parsedTpMismatch.managementSha256, parsedTpMismatch.licenseFiles, parsedTpMismatch.thirdPartySha256),
+      assert.AssertionError
+    );
+    // Missing expected inventory or mismatched evidence is rejected
+    assert.throws(
+      () => verifyPypi(dir, platform, productVersion, commit, parsed.nativeSha256, parsed.managementSha256, undefined, parsed.thirdPartySha256),
+      /Expected native license inventory is required/
+    );
+    writeFileSync(join(dir, 'pypi-evidence.json'), JSON.stringify({ ...evidence, licenseFiles: { ...licenseFiles, 'licenses/native-regexp-NOTICES.txt': '0'.repeat(64) } }));
+    assert.throws(
+      () => verifyPypi(dir, platform, productVersion, commit, parsed.nativeSha256, parsed.managementSha256, parsed.licenseFiles, parsed.thirdPartySha256),
       assert.AssertionError
     );
   } finally { rmSync(dir, { recursive: true, force: true }); }

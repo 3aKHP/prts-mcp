@@ -21,6 +21,8 @@ def pack(platform, native_dir, output):
             or build["commit"] != git("rev-parse", "HEAD")):
         raise ValueError("Wheel requires a clean, same-commit audited native build")
     native_files = inventory(native_dir)
+    if "THIRD-PARTY.json" not in native_files:
+        raise ValueError("Native payload is missing THIRD-PARTY.json")
     license_files = collect_license_files(native_files)
     abi = read(native_dir / "ABI.json")
     if abi["platform"] != targets[platform]["target"]:
@@ -78,7 +80,12 @@ def pack(platform, native_dir, output):
     subprocess.run([sys.executable, "-m", "hatchling", "build", "-t", "wheel", "-d", str(wheels.resolve())],
                    cwd=stage, env={**os.environ, "PRTS_PYPI_PLATFORM_TAG": TAGS[platform]}, check=True)
     wheel, = wheels.glob("*.whl")
-    receipt.update(filename=wheel.name, sha256=sha(wheel), licenseFiles=license_files)
+    receipt.update(
+        filename=wheel.name,
+        sha256=sha(wheel),
+        thirdPartySha256=native_files["THIRD-PARTY.json"],
+        licenseFiles=license_files,
+    )
     inspect_wheel(wheel, receipt)
     write(output / "package.json", receipt)
     return receipt

@@ -10,7 +10,7 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ### Fixed
 
-- Fix PyPI wheel packaging to emit an explicit, deterministic `license-files` list covering all directory depths under `licenses/` (including `licenses/native-regexp-NOTICES.txt` and nested Rust standard-library notices) instead of a non-recursive glob. Wheel inspection and release collection now enforce exact PEP 639 license metadata (`Metadata-Version: 2.5`, single `License-Expression: LicenseRef-MITNC-1.0`, no legacy `License` header), byte-for-byte `LICENSE` and `NOTICE` checks, full third-party notice hash verification, and `THIRD-PARTY.json` reference integrity.
+- Fix PyPI wheel packaging so all third-party license notices across every directory depth under `licenses/` (including `licenses/native-regexp-NOTICES.txt` and nested Rust standard-library notices) are bundled from an explicit, deterministic `license-files` list derived from the audited native inventory instead of a non-recursive glob. Wheel inspection and release collection now enforce PEP 639 metadata (`Metadata-Version: 2.5`, single `License-Expression: LicenseRef-MITNC-1.0`, no legacy `License` header), byte-for-byte `LICENSE` and `NOTICE` checks, full notice and `THIRD-PARTY.json` digest verification, and manifest reference integrity.
 
 ## [3.3.0] - 2026-12-23
 

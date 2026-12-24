@@ -10,7 +10,7 @@
 
 ### 修复
 
-- 修复 PyPI Wheel 打包模板使用非递归通配符导致漏包多层第三方许可文件（包括 `licenses/native-regexp-NOTICES.txt` 与 Rust 标准库深层许可文件）的问题，改为从原生文件清单生成精确有序的 `license-files` 列表。同步加固 Wheel 验收与候选聚合校验，严格核对 PEP 639 元数据（`Metadata-Version: 2.5`、单值 `License-Expression: LicenseRef-MITNC-1.0`、拒绝旧 `License` 头）、`LICENSE` 与 `NOTICE` 逐字节一致性、全部第三方许可文件哈希及 `THIRD-PARTY.json` 引用完整性。
+- 修复 PyPI Wheel 打包因非递归通配符漏包 `licenses/` 下多层第三方许可文件（包括 `licenses/native-regexp-NOTICES.txt` 与 Rust 标准库深层许可文件）的问题，改为从经审计的原生文件清单生成精确有序的 `license-files` 列表。Wheel 验收与候选聚合同步校验 PEP 639 元数据（`Metadata-Version: 2.5`、单值 `License-Expression: LicenseRef-MITNC-1.0`、拒绝旧 `License` 头）、`LICENSE` 与 `NOTICE` 逐字节一致性、全部许可文件与 `THIRD-PARTY.json` 摘要及清单引用完整性。
 
 ## [3.3.0] - 2026-12-23
 

@@ -13,6 +13,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_METADATA_VERSION = "2.5"
 EXPECTED_LICENSE_EXPRESSION = "LicenseRef-MITNC-1.0"
+EXPECTED_RUST_STDLIB_NOTICE = "licenses/rust-standard-library/COPYRIGHT-library.html"
+EXPECTED_NATIVE_REGEXP_NOTICE = "licenses/native-regexp-NOTICES.txt"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 GLOB_META_RE = re.compile(r"[*?\[\]]")
@@ -127,9 +129,12 @@ def third_party_license_paths(third_party):
     if not isinstance(third_party, dict):
         raise ValueError("Wheel THIRD-PARTY.json must be an object")
     referenced = []
-    for field in ("rustStandardLibrary", "nativeRegexp"):
+    for field, expected in (
+        ("rustStandardLibrary", EXPECTED_RUST_STDLIB_NOTICE),
+        ("nativeRegexp", EXPECTED_NATIVE_REGEXP_NOTICE),
+    ):
         rel = third_party.get(field)
-        if not isinstance(rel, str) or not rel.startswith("licenses/") or not is_valid_license_relpath(rel):
+        if rel != expected:
             raise ValueError(f"Wheel THIRD-PARTY.json has invalid {field} path")
         referenced.append(rel)
     packages = third_party.get("packages")
@@ -183,6 +188,9 @@ def inspect_wheel(path, receipt, *, source_root=ROOT):
     if path.name != expected_name or receipt["version"] != version or sha(path) != receipt["sha256"]:
         raise ValueError("Wheel identity/checksum differs")
     expected_license_files = validate_license_inventory(receipt.get("licenseFiles"))
+    expected_third_party_sha = receipt.get("thirdPartySha256")
+    if not isinstance(expected_third_party_sha, str) or not SHA256_RE.fullmatch(expected_third_party_sha):
+        raise ValueError("Wheel receipt is missing valid thirdPartySha256")
     with zipfile.ZipFile(path) as wheel:
         names = wheel.namelist()
         if len(names) != len(set(names)) or any(not is_safe_relpath(n) for n in names):
@@ -260,7 +268,10 @@ def inspect_wheel(path, receipt, *, source_root=ROOT):
             actual_digest = hashlib.sha256(wheel.read(license_prefix + rel)).hexdigest()
             if actual_digest != expected_digest:
                 raise ValueError(f"Wheel license file checksum differs: {rel}")
-        third_party = json.loads(wheel.read("prts_mcp/THIRD-PARTY.json"))
+        third_party_bytes = wheel.read("prts_mcp/THIRD-PARTY.json")
+        if hashlib.sha256(third_party_bytes).hexdigest() != expected_third_party_sha:
+            raise ValueError("Wheel THIRD-PARTY.json checksum differs")
+        third_party = json.loads(third_party_bytes)
         for rel in third_party_license_paths(third_party):
             if license_prefix + rel not in actual_license_members:
                 raise ValueError(f"Wheel THIRD-PARTY.json references missing license file: {rel}")
