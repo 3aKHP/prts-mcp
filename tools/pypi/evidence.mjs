@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { run, zipMemberPattern } from '../release/common.mjs';
 
 export const requiredChecks = ['pip-command','module','empty-transport','invalid-transport','uvx','pipx','http-parent-exit','management-cli','first-sync-offline-cache','empty-offline','legacy-upgrade','missing-native','uninstall'];
 export function parseNativePypiInventory(nativeSums, os) {
@@ -26,6 +27,13 @@ export function parseNativePypiInventory(nativeSums, os) {
   );
   assert(Object.keys(licenseFiles).length > 0, 'Expected native license inventory is required');
   return { nativeSha256, managementSha256, thirdPartySha256, licenseFiles };
+}
+export function readNativeArchivePypiInventory(archive, os, zipEntries = null) {
+  const entries = zipEntries ?? (archive.endsWith('.zip') ? run('unzip', ['-Z1', archive]).trim().split(/\r?\n/) : null);
+  const nativeSums = entries
+    ? run('unzip', ['-p', archive, zipMemberPattern(entries, 'SHA256SUMS')])
+    : run('tar', ['-xOzf', archive, './SHA256SUMS']);
+  return parseNativePypiInventory(nativeSums, os);
 }
 export function verifyPypi(directory, id, version, commit, nativeSha256, managementSha256, expectedLicenseFiles, expectedThirdPartySha256) {
   const receipt = JSON.parse(readFileSync(join(directory,'package.json')));

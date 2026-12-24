@@ -43,7 +43,7 @@ def pack(platform, native_dir, output):
     (stage / "pyproject.toml").write_text(
         pyproject_template
         .replace("@VERSION@", pyversion)
-        .replace("@LICENSE_FILES@", json.dumps(list(license_files), indent=2)),
+        .replace("@LICENSE_FILES@", json.dumps(list(license_files), indent=2, ensure_ascii=False)),
         encoding="utf-8",
     )
     (stage / "README.md").write_text(

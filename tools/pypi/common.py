@@ -221,6 +221,8 @@ def inspect_wheel(path, receipt, *, source_root=ROOT):
         if "prtsctl = prts_mcp.server:management_main" not in entrypoints or "prts-mcp = prts_mcp.server:main" not in entrypoints:
             raise ValueError("Wheel entry points differ")
         meta = Parser().parsestr(wheel.read(dist + "/METADATA").decode("utf-8"))
+        if meta.defects:
+            raise ValueError(f"Wheel METADATA is malformed: {meta.defects[0]}")
         if meta.get_all("Metadata-Version") != [EXPECTED_METADATA_VERSION]:
             raise ValueError("Wheel Metadata-Version differs")
         if (meta.get_all("Name") != ["prts-mcp"] or meta.get_all("Version") != [version]

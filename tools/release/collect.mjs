@@ -3,7 +3,7 @@ import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { root, version, targets, packageNames, verifyVersion, verifyBundle, verifyNpmEvidence, verifyDockerEvidence, zipMemberPattern, readJson, json, sha, run } from './common.mjs';
-import { parseNativePypiInventory, verifyPypi } from '../pypi/evidence.mjs';
+import { readNativeArchivePypiInventory, verifyPypi } from '../pypi/evidence.mjs';
 import { prepareGithubAssets } from './github-assets.mjs';
 verifyVersion();
 const input = resolve(process.argv[2] ?? join(root,'artifacts/incoming'));
@@ -34,9 +34,7 @@ for(const [id,target]of Object.entries(targets)){
   retain(archive,candidate.filename,'native-candidate');retain(archive+'.sha256',candidate.filename+'.sha256','checksum');
   retain(join(dir,'candidate.json'),`${id}-candidate.json`,'evidence');retain(join(dir,'candidate-evidence.json'),`${id}-candidate-evidence.json`,'evidence');
   platforms.push({platform:id,sha256:candidate.sha256,checks:evidence.checks});
-  const nativeSums = zipEntries ? run('unzip',['-p',archive,zipMemberPattern(zipEntries,'SHA256SUMS')])
-    : run('tar',['-xOzf',archive,'./SHA256SUMS']);
-  const nativePypi = parseNativePypiInventory(nativeSums, target.os);
+  const nativePypi = readNativeArchivePypiInventory(archive, target.os, zipEntries);
   const pypiDir = join(input,`pypi-${id}`);
   const wheel = verifyPypi(
     pypiDir,id,version,commit,

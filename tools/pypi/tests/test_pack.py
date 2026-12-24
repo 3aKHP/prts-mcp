@@ -30,7 +30,7 @@ from common import (
 import pack
 
 
-def build_native_fixture(native, platform, targets, *, executable_text=None):
+def build_native_fixture(native, platform, targets, *, executable_text=None, version=None, commit="abc", extra_licenses=None):
     native.mkdir(parents=True, exist_ok=True)
     (native / "bin").mkdir(exist_ok=True)
     for path in (native / "bin").iterdir():
@@ -43,6 +43,8 @@ def build_native_fixture(native, platform, targets, *, executable_text=None):
         "licenses/rust-standard-library/COPYRIGHT-library.html": "<html>Rust stdlib copyright</html>\n",
         "licenses/rust-standard-library/licenses/MIT.txt": "Rust stdlib MIT notice\n",
     }
+    if extra_licenses:
+        license_entries.update(extra_licenses)
     for rel, body in license_entries.items():
         target_path = native / rel
         target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -69,7 +71,7 @@ def build_native_fixture(native, platform, targets, *, executable_text=None):
     else:
         executable.write_bytes(b"synthetic native fixture")
     shutil.copy2(executable, native / "bin" / ("prtsctl.exe" if platform == "windows-x64" else "prtsctl"))
-    write(native / "BUILD.json", dict(version=product_version(), commit="abc", platform=platform, target=targets[platform]["target"], dirty=False))
+    write(native / "BUILD.json", dict(version=version or product_version(), commit=commit, platform=platform, target=targets[platform]["target"], dirty=False))
     write(native / "ABI.json", dict(platform=targets[platform]["target"]))
     (native / "SHA256SUMS").write_text(
         "".join(
@@ -209,6 +211,14 @@ class PackTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, pattern, msg=case_name):
                     inspect_wheel(mutated, mutated_receipt)
 
+            # Malformed METADATA (parser defect such as MissingHeaderBodySeparatorDefect)
+            header_block, body_block = original_meta.split("\n\n", 1)
+            malformed_meta = header_block + "\nmalformed-line-without-colon\n\n" + body_block
+            check_mutated(
+                "malformed-metadata-defect",
+                "METADATA is malformed",
+                updates={dist + "/METADATA": malformed_meta.encode("utf-8")},
+            )
             # Wrong Metadata-Version
             check_mutated(
                 "wrong-metadata-version",
@@ -431,3 +441,18 @@ class PackTests(unittest.TestCase):
             with patch.object(pack, "git", side_effect=lambda *args: "" if args[0] == "status" else "abc"):
                 with self.assertRaisesRegex(ValueError, "glob metacharacter"):
                     pack.pack("linux-x64", bad_native, directory / "bad-glob-out")
+
+            # Non-BMP Unicode license filename round-trips cleanly through TOML and Hatchling
+            unicode_rel = "licenses/unicode-1.0.0/LICENSE-\U00020000.txt"
+            unicode_native = directory / "unicode-native"
+            build_native_fixture(
+                unicode_native,
+                "linux-x64",
+                targets,
+                extra_licenses={unicode_rel: "non-BMP unicode notice\n"},
+            )
+            with patch.object(pack, "git", side_effect=lambda *args: "" if args[0] == "status" else "abc"):
+                unicode_receipt = pack.pack("linux-x64", unicode_native, directory / "unicode-out")
+            self.assertIn(unicode_rel, unicode_receipt["licenseFiles"])
+            unicode_wheel = directory / "unicode-out/wheels" / unicode_receipt["filename"]
+            inspect_wheel(unicode_wheel, unicode_receipt)
