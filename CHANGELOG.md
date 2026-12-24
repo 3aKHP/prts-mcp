@@ -12,6 +12,7 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 - PyPI wheels now include all third-party license notices across every directory depth under `licenses/`, restoring the previously omitted `licenses/native-regexp-NOTICES.txt` and nested Rust standard-library notices.
 - Release packaging and collection now verify each PyPI wheel's PEP 639 metadata (`LicenseRef-MITNC-1.0`), `LICENSE` and `NOTICE` contents, and bundled third-party notices and `THIRD-PARTY.json` manifest against the audited native archive.
+- GHCR release publication (`tools/release/publish-docker.mjs`) now performs fail-closed three-state pre-write checks for both native architectures before pushing, binds each validated `sha256` manifest digest to the audited local image identity and architecture, and applies bounded post-write readback retries (without replaying pushes or manifest creations) for transient registry lag and stale floating-tag indexes.
 
 ## [3.3.0] - 2026-12-23
 

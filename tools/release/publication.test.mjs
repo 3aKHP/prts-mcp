@@ -11,10 +11,24 @@ import { verifyExactInventory } from '../docker/inventory.mjs';
 import { readNativeArchivePypiInventory, verifyPypi, requiredChecks } from '../pypi/evidence.mjs';
 const project=fileURLToPath(new URL('../../',import.meta.url));
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
-function fixture(mode='fresh',version='3.0.0-alpha.1') {
+const IMAGE_IDS={
+  'linux-x64':'sha256:'+'1'.repeat(64),
+  'linux-arm64':'sha256:'+'2'.repeat(64),
+  wrong:'sha256:'+'9'.repeat(64),
+};
+const MANIFEST_DIGESTS={
+  amd64:'sha256:'+'a'.repeat(64),
+  arm64:'sha256:'+'b'.repeat(64),
+  staleAmd64:'sha256:'+'c'.repeat(64),
+  staleArm64:'sha256:'+'d'.repeat(64),
+  mismatch:'sha256:'+'e'.repeat(64),
+};
+const DOCKER_MANIFEST_V2='application/vnd.docker.distribution.manifest.v2+json';
+const OCI_INDEX_V1='application/vnd.oci.image.index.v1+json';
+function fixture(mode='fresh',version='3.0.0-alpha.1',dockerOptions={}) {
   const root=mkdtempSync(join(tmpdir(),'prts-publish-test-'));
   const put=(path,body)=>{mkdirSync(dirname(join(root,path)),{recursive:true});writeFileSync(join(root,path),body);};
-  for(const file of ['tools/npm/common.mjs','tools/docker/inventory.mjs','tools/release/common.mjs','tools/release/verify-snapshot.mjs','tools/release/publish-npm.mjs','tools/release/verify-npm-tags.mjs','tools/release/publish-docker.mjs','tools/release/publish-github.mjs','tools/release/release-notes.mjs','tools/release/github-assets.mjs','packaging/native/targets.json','packaging/npm/data-release.json']){
+  for(const file of ['tools/npm/common.mjs','tools/docker/inventory.mjs','tools/release/common.mjs','tools/release/verify-snapshot.mjs','tools/release/docker-publication.mjs','tools/release/publish-npm.mjs','tools/release/verify-npm-tags.mjs','tools/release/publish-docker.mjs','tools/release/publish-github.mjs','tools/release/release-notes.mjs','tools/release/github-assets.mjs','packaging/native/targets.json','packaging/npm/data-release.json']){
     mkdirSync(dirname(join(root,file)),{recursive:true});cpSync(join(project,file),join(root,file));
   }
   put('Cargo.toml',`[package]\nname = "prts-mcp"\nversion = "${version}"\n`);
@@ -33,7 +47,7 @@ function fixture(mode='fresh',version='3.0.0-alpha.1') {
     for(const suffix of ['candidate','candidate-evidence','npm-evidence'])add(`${platform}-${suffix}.json`,JSON.stringify({version,commit,platform}));
   }
   for(const id of ['linux-x64','linux-arm64']){
-    add(`${id}-image.json`,JSON.stringify({commit,image:`local:${id}`,imageId:`sha256:${id}`}));
+    add(`${id}-image.json`,JSON.stringify({commit,image:`local:${id}`,imageId:IMAGE_IDS[id]}));
     const archive=`prts-mcp-${version}-${id}.docker.tar.gz`;
     add(archive,'mock verified image','docker');
     add(archive+'.sha256',hash('mock verified image')+'  '+archive+'\n','checksum');
@@ -44,8 +58,121 @@ function fixture(mode='fresh',version='3.0.0-alpha.1') {
   put('artifacts/release/SHA256SUMS',[...files.map(f=>`${f.sha256}  ${f.filename}`),`${hash(JSON.stringify(manifest))}  RELEASE.json`].join('\n')+'\n');
   prepareGithubAssets(join(root,'artifacts/release'),manifest);
   const mock=join(root,'mock'),log=join(root,'commands.jsonl');mkdirSync(mock);
-  const program=`#!${process.execPath}\nconst fs=require('node:fs');const args=process.argv.slice(2),name=require('node:path').basename(process.argv[1]);fs.appendFileSync(process.env.TEST_COMMAND_LOG,JSON.stringify({name,args})+'\\n');const mode=process.env.TEST_MODE;\nif(name==='npm'&&args[0]==='dist-tag'&&mode==='disttag-forbidden'){console.error('HTTP 403: dist-tag permission denied');process.exit(1);}\nif(name==='npm'&&args[0]==='dist-tag'&&args[1]==='rm'&&args[3]==='latest'){console.error('HTTP 400: latest is required');process.exit(1);}\nif(name==='gh'){if(args[0]==='api'){if(mode==='partial'||mode.startsWith('github-')){const path=require('node:path'),dir=path.join(process.cwd(),'artifacts/release/github');const assets=mode==='partial'?[]:fs.readdirSync(dir).map(name=>({name,browser_download_url:'data:application/octet-stream;base64,'+(mode==='github-conflict'?Buffer.from('conflict'):fs.readFileSync(path.join(dir,name))).toString('base64')}));console.log(JSON.stringify({tag_name:process.env.GITHUB_REF.slice(10),prerelease:process.env.GITHUB_REF.includes('-'),assets}));}else{console.error('HTTP 404');process.exit(1);}}}\nif(name==='docker'){if(args[0]==='pull'){if(mode==='conflict'||mode==='wrong-index')process.exit(0);console.error('manifest unknown');process.exit(1);}if(args[0]==='image'){const id=args[2].includes('arm64')?'linux-arm64':'linux-x64';console.log(JSON.stringify([{Id:args[2].startsWith('ghcr.io')&&mode==='conflict'?'sha256:wrong':'sha256:'+id,Architecture:id==='linux-arm64'?'arm64':'amd64'}]));}if(args[0]==='buildx'&&args[2]==='inspect'){if(args.includes('--format'))console.log('sha256:'+(args[3].includes('arm64')?'arm64':'amd64'));else{const state=process.env.TEST_STATE;if(!fs.existsSync(state)&&mode!=='wrong-index'){console.error('manifest unknown');process.exit(1);}console.log(JSON.stringify({manifests:[{digest:'sha256:amd64',platform:{os:'linux',architecture:mode==='wrong-index'?'arm64':'amd64'}},{digest:'sha256:arm64',platform:{os:'linux',architecture:mode==='wrong-index'?'amd64':'arm64'}}]}));}}if(args[0]==='buildx'&&args[2]==='create')fs.writeFileSync(process.env.TEST_STATE,'yes');}\n`;
-  for(const name of ['docker','gh','npm']){put('mock/'+name,program);execFileSync('chmod',['+x',join(mock,name)]);}
+  const ghNpmProgram=`#!${process.execPath}
+const fs=require('node:fs');
+const args=process.argv.slice(2),name=require('node:path').basename(process.argv[1]);
+fs.appendFileSync(process.env.TEST_COMMAND_LOG,JSON.stringify({name,args})+'\\n');
+const mode=process.env.TEST_MODE;
+if(name==='npm'&&args[0]==='dist-tag'&&mode==='disttag-forbidden'){console.error('HTTP 403: dist-tag permission denied');process.exit(1);}
+if(name==='npm'&&args[0]==='dist-tag'&&args[1]==='rm'&&args[3]==='latest'){console.error('HTTP 400: latest is required');process.exit(1);}
+if(name==='gh'){
+  if(args[0]==='api'){
+    if(mode==='partial'||mode.startsWith('github-')){
+      const path=require('node:path'),dir=path.join(process.cwd(),'artifacts/release/github');
+      const assets=mode==='partial'?[]:fs.readdirSync(dir).map(name=>({name,browser_download_url:'data:application/octet-stream;base64,'+(mode==='github-conflict'?Buffer.from('conflict'):fs.readFileSync(path.join(dir,name))).toString('base64')}));
+      console.log(JSON.stringify({tag_name:process.env.GITHUB_REF.slice(10),prerelease:process.env.GITHUB_REF.includes('-'),assets}));
+    }else{console.error('HTTP 404');process.exit(1);}
+  }
+}
+`;
+  const dockerProgram=`#!${process.execPath}
+const fs=require('node:fs');
+const args=process.argv.slice(2);
+fs.appendFileSync(process.env.TEST_COMMAND_LOG,JSON.stringify({name:'docker',args})+'\\n');
+const mode=process.env.TEST_MODE;
+const cfg=JSON.parse(process.env.TEST_DOCKER_CONFIG||'{}');
+const statePath=process.env.TEST_STATE;
+const state=fs.existsSync(statePath)?JSON.parse(fs.readFileSync(statePath,'utf8')):{counts:{},pushed:{},created:{}};
+const save=()=>fs.writeFileSync(statePath,JSON.stringify(state));
+const bump=(op,ref)=>{const key=op+'|'+ref;state.counts[key]=(state.counts[key]||0)+1;save();return state.counts[key];};
+const IMAGE_IDS=${JSON.stringify(IMAGE_IDS)};
+const DIGESTS=${JSON.stringify(MANIFEST_DIGESTS)};
+const DOCKER_MANIFEST_V2=${JSON.stringify(DOCKER_MANIFEST_V2)};
+const fail=(msg)=>{console.error(msg);process.exit(1);};
+
+const handleScripted=(op,ref,n)=>{
+  const list=cfg.responses?.[op+'|'+ref];
+  if(!Array.isArray(list)||list.length===0)return false;
+  const spec=list[Math.min(n-1,list.length-1)];
+  if(!spec)return false;
+  if(spec.stderr!==undefined){fail(spec.stderr);}
+  if(spec.stdout!==undefined){console.log(spec.stdout);process.exit(0);}
+  if(spec.exit===0){process.exit(0);}
+  return false;
+};
+
+if(args[0]==='load'||args[0]==='tag'){process.exit(0);}
+if(args[0]==='push'){
+  const ref=args[1];
+  bump('push',ref);
+  state.pushed[ref]=true;
+  save();
+  process.exit(0);
+}
+if(args[0]==='pull'){
+  const ref=args[args.length-1];
+  const n=bump('pull',ref);
+  handleScripted('pull',ref,n);
+  if(ref.includes('@sha256:')){
+    if(ref.endsWith(DIGESTS.amd64)||ref.endsWith(DIGESTS.arm64)||ref.endsWith(DIGESTS.mismatch))process.exit(0);
+    fail('manifest unknown');
+  }
+  if(mode==='conflict'||mode==='wrong-index'||(cfg.existingArch&&cfg.existingArch.includes(ref))||state.pushed[ref])process.exit(0);
+  fail('manifest unknown');
+}
+if(args[0]==='image'&&args[1]==='inspect'){
+  const ref=args[2];
+  const n=bump('image-inspect',ref);
+  handleScripted('image-inspect',ref,n);
+  if(ref.includes('@sha256:')){
+    if(ref.endsWith(DIGESTS.mismatch)){
+      const mismatchArch=cfg.mismatchArch||'amd64';
+      const mismatchId=cfg.mismatchId||IMAGE_IDS.wrong;
+      console.log(JSON.stringify([{Id:mismatchId,Architecture:mismatchArch,Os:'linux',RepoDigests:[ref]}]));
+      process.exit(0);
+    }
+    const isArm=ref.endsWith(DIGESTS.arm64);
+    console.log(JSON.stringify([{Id:isArm?IMAGE_IDS['linux-arm64']:IMAGE_IDS['linux-x64'],Architecture:isArm?'arm64':'amd64',Os:'linux',RepoDigests:[ref]}]));
+    process.exit(0);
+  }
+  const id=ref.includes('arm64')?'linux-arm64':'linux-x64';
+  const conflictRef=mode==='conflict'||(cfg.conflictRefs&&cfg.conflictRefs.includes(ref));
+  console.log(JSON.stringify([{Id:ref.startsWith('ghcr.io')&&conflictRef?IMAGE_IDS.wrong:IMAGE_IDS[id],Architecture:id==='linux-arm64'?'arm64':'amd64',Os:'linux'}]));
+  process.exit(0);
+}
+if(args[0]==='buildx'&&args[2]==='create'){
+  const tagIndex=args.indexOf('--tag');
+  const ref=args[tagIndex+1];
+  bump('create',ref);
+  state.created[ref]=(state.created[ref]||0)+1;
+  save();
+  process.exit(0);
+}
+if(args[0]==='buildx'&&args[2]==='inspect'){
+  const ref=args[3];
+  if(args.includes('--format')){
+    const n=bump('inspect-digest',ref);
+    handleScripted('inspect-digest',ref,n);
+    const isArm=ref.includes('arm64');
+    console.log(DOCKER_MANIFEST_V2+' '+(isArm?DIGESTS.arm64:DIGESTS.amd64));
+    process.exit(0);
+  }
+  const n=bump('inspect-raw',ref);
+  handleScripted('inspect-raw',ref,n);
+  if(mode==='wrong-index'){
+    console.log(JSON.stringify({manifests:[{digest:DIGESTS.amd64,platform:{os:'linux',architecture:'arm64'}},{digest:DIGESTS.arm64,platform:{os:'linux',architecture:'amd64'}}]}));
+    process.exit(0);
+  }
+  if(!state.created[ref]){
+    fail('ERROR: '+ref+': not found');
+  }
+  console.log(JSON.stringify({manifests:[{digest:DIGESTS.amd64,platform:{os:'linux',architecture:'amd64'}},{digest:DIGESTS.arm64,platform:{os:'linux',architecture:'arm64'}}]}));
+  process.exit(0);
+}
+fail('Unexpected mock docker command: '+args.join(' '));
+`;
+  for(const name of ['gh','npm']){put('mock/'+name,ghNpmProgram);execFileSync('chmod',['+x',join(mock,name)]);}
+  put('mock/docker',dockerProgram);execFileSync('chmod',['+x',join(mock,'docker')]);
   put('mock/fetch.mjs',`import {readFileSync,existsSync} from 'node:fs';
 import {basename} from 'node:path';
 const packages=JSON.parse(readFileSync(new URL('../artifacts/release/RELEASE.json',import.meta.url))).packages;
@@ -89,7 +216,7 @@ globalThis.fetch=async url=>{
  const versions=(fresh||['bootstrap-upload','tags-delayed','tags-invisible'].includes(mode))&&!published?{}:{[pkg.version]:{dist:{integrity:mode==='conflict'?'sha512-conflict':pkg.integrity}}};
  return new Response(JSON.stringify({versions,'dist-tags':tags}));
 };`);
-  const env={...process.env,PATH:mock+':'+process.env.PATH,GITHUB_REF:'refs/tags/v'+version,GITHUB_RUN_ID:'12345',GITHUB_REPOSITORY:'3aKHP/prts-mcp',RUST_STABLE_RELEASE_ENABLED:'false',RUST_NPM_PUBLISH_ENABLED:'false',TEST_COMMAND_LOG:log,TEST_MODE:mode,TEST_STATE:join(root,'state')};
+  const env={...process.env,PATH:mock+':'+process.env.PATH,GITHUB_REF:'refs/tags/v'+version,GITHUB_RUN_ID:'12345',GITHUB_REPOSITORY:'3aKHP/prts-mcp',RUST_STABLE_RELEASE_ENABLED:'false',RUST_NPM_PUBLISH_ENABLED:'false',TEST_COMMAND_LOG:log,TEST_MODE:mode,TEST_STATE:join(root,'state.json'),TEST_DOCKER_CONFIG:JSON.stringify(dockerOptions)};
   return {root,env,manifest,run:name=>spawnSync(process.execPath,[join(root,'tools/release',name+'.mjs')],{cwd:root,env,encoding:'utf8'}),commands:()=>existsSync(log)?readFileSync(log,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[],cleanup:()=>rmSync(root,{recursive:true,force:true})};
 }
 test('npm stays disabled without account setup and executes no publishing command',()=>{
@@ -101,7 +228,7 @@ test('corrupt downloaded candidate cannot reach public write commands',()=>{
   const f=fixture();try{writeFileSync(join(f.root,'artifacts/release/pkg-0.tgz'),'corruption');const r=f.run('publish-docker');assert.notEqual(r.status,0);assert.match(r.stderr,/checksum/);}finally{f.cleanup();}
 });
 test('Docker pushes both verified native images and candidate channels only',()=>{
-  const f=fixture();try{const r=f.run('publish-docker');assert.equal(r.status,0,r.stderr);const c=f.commands();assert.equal(c.filter(x=>x.args[0]==='push').length,2);const tags=c.filter(x=>x.args[0]==='buildx'&&x.args[2]==='create').map(x=>x.args[4]);assert.deepEqual(tags,['ghcr.io/3akhp/prts-mcp:3.0.0-alpha.1','ghcr.io/3akhp/prts-mcp:next']);assert(c.filter(x=>x.args[0]==='buildx'&&x.args[2]==='create').every(x=>JSON.stringify(x.args.slice(-2))===JSON.stringify(['ghcr.io/3akhp/prts-mcp@sha256:amd64','ghcr.io/3akhp/prts-mcp@sha256:arm64'])));}finally{f.cleanup();}
+  const f=fixture();try{const r=f.run('publish-docker');assert.equal(r.status,0,r.stderr);const c=f.commands();assert.equal(c.filter(x=>x.args[0]==='push').length,2);const tags=c.filter(x=>x.args[0]==='buildx'&&x.args[2]==='create').map(x=>x.args[4]);assert.deepEqual(tags,['ghcr.io/3akhp/prts-mcp:3.0.0-alpha.1','ghcr.io/3akhp/prts-mcp:next']);assert(c.filter(x=>x.args[0]==='buildx'&&x.args[2]==='create').every(x=>JSON.stringify(x.args.slice(-2))===JSON.stringify([`ghcr.io/3akhp/prts-mcp@${MANIFEST_DIGESTS.amd64}`,`ghcr.io/3akhp/prts-mcp@${MANIFEST_DIGESTS.arm64}`])));}finally{f.cleanup();}
 });
 test('conflicting immutable Docker version is rejected before any push',()=>{
   const f=fixture('conflict');try{const r=f.run('publish-docker');assert.notEqual(r.status,0);assert.match(r.stderr,/Immutable version image differs/);assert(!f.commands().some(x=>x.args[0]==='push'));}finally{f.cleanup();}
@@ -477,4 +604,341 @@ with zipfile.ZipFile(wheel_path, 'w') as zf:
       );
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Docker pre-write fails closed with zero writes on mixed auth errors containing not found', () => {
+  const version = '3.0.0-alpha.1';
+  const amdRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-x64`;
+  const f1 = fixture('fresh', version, {
+    responses: { [`pull|${amdRef}`]: [{ stderr: 'unauthorized: denied: manifest not found' }] },
+  });
+  try {
+    const r = f1.run('publish-docker');
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /\[auth\]/);
+    assert(!f1.commands().some(c => c.args[0] === 'push' || (c.args[0] === 'buildx' && c.args[2] === 'create')));
+  } finally { f1.cleanup(); }
+
+  const verRef = `ghcr.io/3akhp/prts-mcp:${version}`;
+  const f2 = fixture('fresh', version, {
+    existingArch: [amdRef, `ghcr.io/3akhp/prts-mcp:${version}-linux-arm64`],
+    responses: { [`inspect-raw|${verRef}`]: [{ stderr: 'unauthorized: denied: manifest not found' }] },
+  });
+  try {
+    const r = f2.run('publish-docker');
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /\[auth\]/);
+    assert(!f2.commands().some(c => c.args[0] === 'push' || (c.args[0] === 'buildx' && c.args[2] === 'create')));
+  } finally { f2.cleanup(); }
+});
+
+test('Docker pre-write fails closed with zero writes on null or invalid JSON responses', () => {
+  const version = '3.0.0-alpha.1';
+  const amdRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-x64`;
+  const armRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-arm64`;
+  const verRef = `ghcr.io/3akhp/prts-mcp:${version}`;
+
+  for (const payload of ['null', '{not-json']) {
+    const fImg = fixture('fresh', version, {
+      existingArch: [amdRef],
+      responses: { [`image-inspect|${amdRef}`]: [{ stdout: payload }] },
+    });
+    try {
+      const r = fImg.run('publish-docker');
+      assert.notEqual(r.status, 0);
+      assert(!fImg.commands().some(c => c.args[0] === 'push' || (c.args[0] === 'buildx' && c.args[2] === 'create')));
+    } finally { fImg.cleanup(); }
+
+    const fIdx = fixture('fresh', version, {
+      existingArch: [amdRef, armRef],
+      responses: { [`inspect-raw|${verRef}`]: [{ stdout: payload }] },
+    });
+    try {
+      const r = fIdx.run('publish-docker');
+      assert.notEqual(r.status, 0);
+      assert(!fIdx.commands().some(c => c.args[0] === 'push' || (c.args[0] === 'buildx' && c.args[2] === 'create')));
+    } finally { fIdx.cleanup(); }
+  }
+});
+
+test('second-architecture immutable Docker conflict fails before pushing the first architecture', () => {
+  const version = '3.0.0-alpha.1';
+  const armRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-arm64`;
+  const f = fixture('fresh', version, {
+    existingArch: [armRef],
+    conflictRefs: [armRef],
+  });
+  try {
+    const r = f.run('publish-docker');
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /Immutable version image differs/);
+    assert.equal(f.commands().filter(c => c.args[0] === 'push').length, 0);
+    assert.equal(f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').length, 0);
+  } finally { f.cleanup(); }
+});
+
+test('valid sha256 remote digest whose identity mismatches audited local image is rejected without retry', () => {
+  const version = '3.0.0-alpha.1';
+  const amdRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-x64`;
+  for (const [label, extra] of [
+    ['wrong-id', { mismatchId: IMAGE_IDS.wrong, mismatchArch: 'amd64' }],
+    ['wrong-arch', { mismatchId: IMAGE_IDS['linux-x64'], mismatchArch: 'arm64' }],
+  ]) {
+    const f = fixture('fresh', version, {
+      ...extra,
+      responses: { [`inspect-digest|${amdRef}`]: [{ stdout: `${DOCKER_MANIFEST_V2} ${MANIFEST_DIGESTS.mismatch}` }] },
+    });
+    try {
+      const r = f.run('publish-docker');
+      assert.notEqual(r.status, 0, label);
+      assert.match(r.stderr, /\[identity_conflict\]/);
+      assert.equal(f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'inspect' && c.args.includes('--format')).length, 1);
+      assert.equal(f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').length, 0);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('fresh Docker push retries transient readback failures without replaying push', () => {
+  const version = '3.0.0-alpha.1';
+  const amdRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-x64`;
+  const armDigestRef = `ghcr.io/3akhp/prts-mcp@${MANIFEST_DIGESTS.arm64}`;
+  const f = fixture('fresh', version, {
+    responses: {
+      [`inspect-digest|${amdRef}`]: [
+        { stderr: 'manifest unknown' },
+        { stdout: `${DOCKER_MANIFEST_V2} ${MANIFEST_DIGESTS.amd64}` },
+      ],
+      [`pull|${armDigestRef}`]: [
+        { stderr: 'unexpected status from HEAD request: 503 Service Unavailable' },
+        { exit: 0 },
+      ],
+    },
+  });
+  try {
+    const r = f.run('publish-docker');
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /DOCKER_READBACK_RETRY:.*category=absent/);
+    assert.match(r.stderr, /DOCKER_READBACK_RETRY:.*category=transient/);
+    assert.equal(f.commands().filter(c => c.args[0] === 'push').length, 2);
+  } finally { f.cleanup(); }
+});
+
+test('immutable version tag retries transient readback failure but rejects content conflict immediately', () => {
+  const version = '3.0.0-alpha.1';
+  const verRef = `ghcr.io/3akhp/prts-mcp:${version}`;
+  const matchJson = JSON.stringify({
+    manifests: [
+      { digest: MANIFEST_DIGESTS.amd64, platform: { os: 'linux', architecture: 'amd64' } },
+      { digest: MANIFEST_DIGESTS.arm64, platform: { os: 'linux', architecture: 'arm64' } },
+    ],
+  });
+  const staleJson = JSON.stringify({
+    manifests: [
+      { digest: MANIFEST_DIGESTS.staleAmd64, platform: { os: 'linux', architecture: 'amd64' } },
+      { digest: MANIFEST_DIGESTS.staleArm64, platform: { os: 'linux', architecture: 'arm64' } },
+    ],
+  });
+
+  // 1st inspect-raw is pre-write (absent), 2nd is post-create attempt 1 (transient absent), 3rd succeeds.
+  const fTransient = fixture('fresh', version, {
+    responses: {
+      [`inspect-raw|${verRef}`]: [
+        { stderr: `ERROR: ${verRef}: not found` },
+        { stderr: `ERROR: ${verRef}: not found` },
+        { stdout: matchJson },
+      ],
+    },
+  });
+  try {
+    const r = fTransient.run('publish-docker');
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(fTransient.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create' && c.args[4] === verRef).length, 1);
+    assert.match(r.stderr, /DOCKER_READBACK_RETRY: op=immutable tag index readback/);
+  } finally { fTransient.cleanup(); }
+
+  // 1st inspect-raw is pre-write (absent), 2nd is post-create returning different digests -> immediate fail, no retry.
+  const fConflict = fixture('fresh', version, {
+    responses: {
+      [`inspect-raw|${verRef}`]: [
+        { stderr: `ERROR: ${verRef}: not found` },
+        { stdout: staleJson },
+      ],
+    },
+  });
+  try {
+    const r = fConflict.run('publish-docker');
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /\[conflict\]/);
+    assert.equal(fConflict.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'inspect' && c.args[3] === verRef).length, 2);
+    assert.equal(fConflict.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').length, 1);
+  } finally { fConflict.cleanup(); }
+});
+
+test('floating tags retry stale digests and immediately reject swapped platforms for both prerelease and stable releases', () => {
+  const matchJson = JSON.stringify({
+    manifests: [
+      { digest: MANIFEST_DIGESTS.amd64, platform: { os: 'linux', architecture: 'amd64' } },
+      { digest: MANIFEST_DIGESTS.arm64, platform: { os: 'linux', architecture: 'arm64' } },
+    ],
+  });
+  const staleJson = JSON.stringify({
+    manifests: [
+      { digest: MANIFEST_DIGESTS.staleAmd64, platform: { os: 'linux', architecture: 'amd64' } },
+      { digest: MANIFEST_DIGESTS.staleArm64, platform: { os: 'linux', architecture: 'arm64' } },
+    ],
+  });
+  const swappedJson = JSON.stringify({
+    manifests: [
+      { digest: MANIFEST_DIGESTS.arm64, platform: { os: 'linux', architecture: 'amd64' } },
+      { digest: MANIFEST_DIGESTS.amd64, platform: { os: 'linux', architecture: 'arm64' } },
+    ],
+  });
+
+  // Prerelease: next retries stale digest and succeeds with one create per tag.
+  {
+    const nextRef = 'ghcr.io/3akhp/prts-mcp:next';
+    const f = fixture('fresh', '3.0.0-alpha.1', {
+      responses: { [`inspect-raw|${nextRef}`]: [{ stdout: staleJson }, { stdout: matchJson }] },
+    });
+    try {
+      const r = f.run('publish-docker');
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stderr, /DOCKER_READBACK_RETRY: op=floating tag index readback target=ghcr\.io\/3akhp\/prts-mcp:next.*category=stale_digest/);
+      assert.deepEqual(
+        f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').map(c => c.args[4]),
+        ['ghcr.io/3akhp/prts-mcp:3.0.0-alpha.1', nextRef],
+      );
+    } finally { f.cleanup(); }
+  }
+
+  // Stable (RUST_STABLE_RELEASE_ENABLED=true): 3 and latest both retry stale digests and succeed.
+  {
+    const majorRef = 'ghcr.io/3akhp/prts-mcp:3';
+    const latestRef = 'ghcr.io/3akhp/prts-mcp:latest';
+    const f = fixture('fresh', '3.0.0', {
+      responses: {
+        [`inspect-raw|${majorRef}`]: [{ stdout: staleJson }, { stdout: matchJson }],
+        [`inspect-raw|${latestRef}`]: [{ stdout: staleJson }, { stdout: matchJson }],
+      },
+    });
+    try {
+      f.env.RUST_STABLE_RELEASE_ENABLED = 'true';
+      const r = f.run('publish-docker');
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(
+        f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').map(c => c.args[4]),
+        ['ghcr.io/3akhp/prts-mcp:3.0.0', majorRef, latestRef],
+      );
+    } finally { f.cleanup(); }
+  }
+
+  // Floating tag platform swap fails immediately without retry (both prerelease next and stable 3).
+  for (const [version, stable, targetRef] of [
+    ['3.0.0-alpha.1', false, 'ghcr.io/3akhp/prts-mcp:next'],
+    ['3.0.0', true, 'ghcr.io/3akhp/prts-mcp:3'],
+  ]) {
+    const f = fixture('fresh', version, {
+      responses: { [`inspect-raw|${targetRef}`]: [{ stdout: swappedJson }] },
+    });
+    try {
+      if (stable) f.env.RUST_STABLE_RELEASE_ENABLED = 'true';
+      const r = f.run('publish-docker');
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /\[structural\]/);
+      assert.equal(f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'inspect' && c.args[3] === targetRef).length, 1);
+      assert(!f.commands().some(c => c.args[0] === 'buildx' && c.args[2] === 'create' && c.args[4] === 'ghcr.io/3akhp/prts-mcp:latest'));
+    } finally { f.cleanup(); }
+  }
+});
+
+test('single-arch tag resolving to an index manifest or missing RepoDigests is rejected without creating indexes', () => {
+  const version = '3.0.0-alpha.1';
+  const amdRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-x64`;
+  const amdDigestRef = `ghcr.io/3akhp/prts-mcp@${MANIFEST_DIGESTS.amd64}`;
+
+  // Single-arch tag pointing to an OCI image index is rejected immediately (non-retryable structural error).
+  {
+    const f = fixture('fresh', version, {
+      responses: { [`inspect-digest|${amdRef}`]: [{ stdout: `${OCI_INDEX_V1} ${MANIFEST_DIGESTS.amd64}` }] },
+    });
+    try {
+      const r = f.run('publish-docker');
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /\[structural\].*single-architecture image manifest/);
+      assert.equal(f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'inspect' && c.args.includes('--format')).length, 1);
+      assert.equal(f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').length, 0);
+    } finally { f.cleanup(); }
+  }
+
+  // Omitted or mismatched RepoDigests on by-digest inspect fails closed immediately.
+  for (const [label, payload] of [
+    ['omitted', JSON.stringify([{ Id: IMAGE_IDS['linux-x64'], Architecture: 'amd64', Os: 'linux' }])],
+    ['mismatched', JSON.stringify([{ Id: IMAGE_IDS['linux-x64'], Architecture: 'amd64', Os: 'linux', RepoDigests: [`ghcr.io/3akhp/prts-mcp@${MANIFEST_DIGESTS.mismatch}`] }])],
+  ]) {
+    const f = fixture('fresh', version, {
+      responses: { [`image-inspect|${amdDigestRef}`]: [{ stdout: payload }] },
+    });
+    try {
+      const r = f.run('publish-docker');
+      assert.notEqual(r.status, 0, label);
+      assert.match(r.stderr, /\[identity_conflict\].*RepoDigests/);
+      assert.equal(f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').length, 0);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('idempotent Docker recovery reuses matching remote images and immutable index without redundant writes', () => {
+  const version = '3.0.0';
+  const amdRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-x64`;
+  const armRef = `ghcr.io/3akhp/prts-mcp:${version}-linux-arm64`;
+  const verRef = `ghcr.io/3akhp/prts-mcp:${version}`;
+  const matchJson = JSON.stringify({
+    manifests: [
+      { digest: MANIFEST_DIGESTS.amd64, platform: { os: 'linux', architecture: 'amd64' } },
+      { digest: MANIFEST_DIGESTS.arm64, platform: { os: 'linux', architecture: 'arm64' } },
+    ],
+  });
+
+  // Full reuse: both arch images and immutable version index already exist -> 0 pushes, only floating tags created.
+  {
+    const f = fixture('fresh', version, {
+      existingArch: [amdRef, armRef],
+      responses: { [`inspect-raw|${verRef}`]: [{ stdout: matchJson }] },
+    });
+    try {
+      f.env.RUST_STABLE_RELEASE_ENABLED = 'true';
+      const r = f.run('publish-docker');
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /DOCKER_EXISTING_VERIFIED:.*linux-x64/);
+      assert.match(r.stdout, /DOCKER_EXISTING_VERIFIED:.*linux-arm64/);
+      assert.match(r.stdout, /DOCKER_INDEX_EXISTING_VERIFIED: ghcr\.io\/3akhp\/prts-mcp:3\.0\.0/);
+      assert.equal(f.commands().filter(c => c.args[0] === 'push').length, 0);
+      assert.deepEqual(
+        f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').map(c => c.args[4]),
+        ['ghcr.io/3akhp/prts-mcp:3', 'ghcr.io/3akhp/prts-mcp:latest'],
+      );
+    } finally { f.cleanup(); }
+  }
+
+  // Partial reuse: linux-x64 already exists, linux-arm64 is absent -> only linux-arm64 pushed, all indexes created.
+  {
+    const f = fixture('fresh', version, {
+      existingArch: [amdRef],
+    });
+    try {
+      f.env.RUST_STABLE_RELEASE_ENABLED = 'true';
+      const r = f.run('publish-docker');
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /DOCKER_EXISTING_VERIFIED:.*linux-x64/);
+      assert.match(r.stdout, /DOCKER_PREFLIGHT_ABSENT:.*linux-arm64/);
+      assert.deepEqual(
+        f.commands().filter(c => c.args[0] === 'push').map(c => c.args[1]),
+        [armRef],
+      );
+      assert.deepEqual(
+        f.commands().filter(c => c.args[0] === 'buildx' && c.args[2] === 'create').map(c => c.args[4]),
+        [verRef, 'ghcr.io/3akhp/prts-mcp:3', 'ghcr.io/3akhp/prts-mcp:latest'],
+      );
+    } finally { f.cleanup(); }
+  }
 });
