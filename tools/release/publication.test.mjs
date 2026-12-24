@@ -8,6 +8,7 @@ import { execFileSync,spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { prepareGithubAssets, githubAssetNames, nativeArchives } from './github-assets.mjs';
 import { verifyExactInventory } from '../docker/inventory.mjs';
+import { verifyPypi, requiredChecks } from '../pypi/evidence.mjs';
 const project=fileURLToPath(new URL('../../',import.meta.url));
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 function fixture(mode='fresh',version='3.0.0-alpha.1') {
@@ -310,4 +311,44 @@ test('missing matching Chinese release notes cannot publish another version or U
     assert.match(result.stderr, /CHANGELOG requires one section for 3\.0\.0-rc\.1/);
     assert.deepEqual(f.commands(), []);
   } finally { f.cleanup(); }
+});
+test('verifyPypi rejects missing or mismatched native licenseFiles inventory', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'prts-pypi-evidence-test-'));
+  try {
+    const licenseFiles = {
+      LICENSE: 'a'.repeat(64),
+      NOTICE: 'b'.repeat(64),
+      'licenses/native-regexp-NOTICES.txt': 'c'.repeat(64),
+    };
+    const receipt = {
+      schema: 'prts-mcp-pypi/v1',
+      productVersion: '3.3.1-dev.0',
+      version: '3.3.1.dev0',
+      platform: 'linux-x64',
+      commit: 'abc123',
+      nativeSha256: '1'.repeat(64),
+      managementSha256: '2'.repeat(64),
+      filename: 'prts_mcp-3.3.1.dev0-py3-none-manylinux_2_28_x86_64.whl',
+      sha256: '3'.repeat(64),
+      licenseFiles,
+    };
+    const checks = [...requiredChecks];
+    checks.splice(checks.indexOf('missing-native'), 0, 'readonly-install');
+    const evidence = { ...receipt, native: true, arch: 'x64', checks };
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(receipt));
+    writeFileSync(join(dir, 'pypi-evidence.json'), JSON.stringify(evidence));
+    assert.throws(
+      () => verifyPypi(dir, 'linux-x64', '3.3.1-dev.0', 'abc123', '1'.repeat(64), '2'.repeat(64), undefined),
+      /Expected native license inventory is required/
+    );
+    assert.throws(
+      () => verifyPypi(dir, 'linux-x64', '3.3.1-dev.0', 'abc123', '1'.repeat(64), '2'.repeat(64), { ...licenseFiles, 'licenses/rust-standard-library/licenses/MIT.txt': 'd'.repeat(64) }),
+      assert.AssertionError
+    );
+    writeFileSync(join(dir, 'pypi-evidence.json'), JSON.stringify({ ...evidence, licenseFiles: { LICENSE: 'a'.repeat(64) } }));
+    assert.throws(
+      () => verifyPypi(dir, 'linux-x64', '3.3.1-dev.0', 'abc123', '1'.repeat(64), '2'.repeat(64), licenseFiles),
+      assert.AssertionError
+    );
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

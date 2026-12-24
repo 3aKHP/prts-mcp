@@ -36,14 +36,26 @@ for(const [id,target]of Object.entries(targets)){
   platforms.push({platform:id,sha256:candidate.sha256,checks:evidence.checks});
   const nativeSums = zipEntries ? run('unzip',['-p',archive,zipMemberPattern(zipEntries,'SHA256SUMS')])
     : run('tar',['-xOzf',archive,'./SHA256SUMS']);
+  const nativeEntries = new Map();
+  for (const line of nativeSums.trim().split(/\r?\n/)) {
+    const match = /^([0-9a-f]{64})  (.+)$/.exec(line);
+    assert(match, `Invalid native SHA256SUMS entry: ${line}`);
+    assert(!nativeEntries.has(match[2]), `Duplicate native SHA256SUMS entry: ${match[2]}`);
+    nativeEntries.set(match[2], match[1]);
+  }
   const binary = `bin/prts-mcp-ghcr${target.os === 'win32' ? '.exe' : ''}`;
-  const nativeHash = nativeSums.trim().split('\n').find(line => line.slice(66) === binary)?.slice(0,64);
+  const nativeHash = nativeEntries.get(binary);
   assert.match(nativeHash ?? '', /^[0-9a-f]{64}$/);
   const pypiDir = join(input,`pypi-${id}`);
   const managementBinary = `bin/prtsctl${target.os === 'win32' ? '.exe' : ''}`;
-  const managementHash = nativeSums.trim().split('\n').find(line => line.slice(66) === managementBinary)?.slice(0,64);
+  const managementHash = nativeEntries.get(managementBinary);
   assert.match(managementHash ?? '', /^[0-9a-f]{64}$/);
-  const wheel = verifyPypi(pypiDir,id,version,commit,nativeHash,managementHash);
+  const nativeLicenseFiles = Object.fromEntries(
+    [...nativeEntries.entries()]
+      .filter(([name]) => name === 'LICENSE' || name === 'NOTICE' || name.startsWith('licenses/'))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  );
+  const wheel = verifyPypi(pypiDir,id,version,commit,nativeHash,managementHash,nativeLicenseFiles);
   retain(join(pypiDir,'wheels',wheel.filename),wheel.filename,'pypi');
   retain(join(pypiDir,'package.json'),`${id}-pypi-package.json`,'evidence');
   retain(join(pypiDir,'pypi-evidence.json'),`${id}-pypi-evidence.json`,'evidence');

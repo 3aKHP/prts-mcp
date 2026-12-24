@@ -1,12 +1,13 @@
 """Package one audited native payload without invoking Cargo."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 
-from common import ROOT, TAGS, git, inspect_wheel, inventory, product_version, python_version, read, sha, write
+from common import ROOT, TAGS, collect_license_files, git, inspect_wheel, inventory, product_version, python_version, read, sha, write
 
 
 def pack(platform, native_dir, output):
@@ -19,7 +20,8 @@ def pack(platform, native_dir, output):
             or build["target"] != targets[platform]["target"] or build["dirty"]
             or build["commit"] != git("rev-parse", "HEAD")):
         raise ValueError("Wheel requires a clean, same-commit audited native build")
-    inventory(native_dir)
+    native_files = inventory(native_dir)
+    license_files = collect_license_files(native_files)
     abi = read(native_dir / "ABI.json")
     if abi["platform"] != targets[platform]["target"]:
         raise ValueError("ABI target differs")
@@ -33,7 +35,15 @@ def pack(platform, native_dir, output):
     for name in ("hatch_build.py",):
         shutil.copy2(template / name, stage / name)
     pyversion = python_version(version)
-    (stage / "pyproject.toml").write_text((template / "pyproject.toml.in").read_text().replace("@VERSION@", pyversion))
+    pyproject_template = (template / "pyproject.toml.in").read_text(encoding="utf-8")
+    if "@VERSION@" not in pyproject_template or "@LICENSE_FILES@" not in pyproject_template:
+        raise ValueError("pyproject.toml.in is missing required placeholders")
+    (stage / "pyproject.toml").write_text(
+        pyproject_template
+        .replace("@VERSION@", pyversion)
+        .replace("@LICENSE_FILES@", json.dumps(list(license_files), indent=2)),
+        encoding="utf-8",
+    )
     (stage / "README.md").write_text(
         "# PRTS-MCP\n\nNative Rust MCP server. This wheel provides `prts-mcp` and "
         "`python -m prts_mcp.server`, defaulting to stdio. Set `PRTS_TRANSPORT=http` for HTTP.\n\n"
@@ -68,7 +78,7 @@ def pack(platform, native_dir, output):
     subprocess.run([sys.executable, "-m", "hatchling", "build", "-t", "wheel", "-d", str(wheels.resolve())],
                    cwd=stage, env={**os.environ, "PRTS_PYPI_PLATFORM_TAG": TAGS[platform]}, check=True)
     wheel, = wheels.glob("*.whl")
-    receipt.update(filename=wheel.name, sha256=sha(wheel))
+    receipt.update(filename=wheel.name, sha256=sha(wheel), licenseFiles=license_files)
     inspect_wheel(wheel, receipt)
     write(output / "package.json", receipt)
     return receipt

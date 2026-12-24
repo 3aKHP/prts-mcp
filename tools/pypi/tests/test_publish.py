@@ -9,7 +9,19 @@ from publish import missing_files, prepare, verify, candidate
 
 class PublicationTests(unittest.TestCase):
     def setUp(self):
-        self.receipts = [dict(filename=f"wheel-{i}.whl", version="3.2.2", sha256=str(i) * 64) for i in range(5)]
+        self.receipts = [
+            dict(
+                filename=f"wheel-{i}.whl",
+                version="3.2.2",
+                sha256=str(i) * 64,
+                licenseFiles={
+                    "LICENSE": "a" * 64,
+                    "NOTICE": "b" * 64,
+                    "licenses/native-regexp-NOTICES.txt": "c" * 64,
+                },
+            )
+            for i in range(5)
+        ]
 
     def remote(self, receipts):
         return dict(info=dict(version="3.2.2", requires_python=">=3.11", requires_dist=None), urls=[dict(filename=r["filename"], digests=dict(sha256=r["sha256"]), yanked=False) for r in receipts])
