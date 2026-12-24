@@ -1,4 +1,4 @@
-//! Resolve only verified, local edges. Paths use the source entry's season.
+//! Resolve only verified, local edges. Paths use the source entry's view root.
 use super::super::{ModeLink, ModeLinkTarget};
 use super::{DataView, Entry, ModeEntry, ModeEntryDetail, ModeNodeSummary};
 use serde_json::json;

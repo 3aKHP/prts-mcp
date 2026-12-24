@@ -2661,6 +2661,49 @@ async fn stronghold_multiversion_views_keep_single_version_and_2_to_1_stability(
         assert_eq!(v_items[0]["subtitle"], "规程初版 · Unix 100–200");
         assert_eq!(v_items[1]["subtitle"], "默认 · 规程修订 · Unix 201–300");
 
+        // Listing explicit version directory and its category subdirectory
+        let v3_1_cats = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1"}),
+        )
+        .await;
+        let v3_1_cat_items = structured(&v3_1_cats)["items"].as_array().unwrap();
+        assert_eq!(
+            paths(&structured(&v3_1_cats)["items"]),
+            [
+                "/stronghold_protocol/act3autochess/versions/V3_1/bands",
+                "/stronghold_protocol/act3autochess/versions/V3_1/bonds",
+                "/stronghold_protocol/act3autochess/versions/V3_1/effects",
+                "/stronghold_protocol/act3autochess/versions/V3_1/garrisons",
+                "/stronghold_protocol/act3autochess/versions/V3_1/modes",
+                "/stronghold_protocol/act3autochess/versions/V3_1/operators",
+                "/stronghold_protocol/act3autochess/versions/V3_1/stages",
+                "/stronghold_protocol/act3autochess/versions/V3_1/traps",
+            ]
+        );
+        for item in v3_1_cat_items {
+            assert_eq!(item["type"], "dir");
+            assert!(item["count"].as_u64().unwrap() >= 1);
+        }
+
+        let v3_1_stages = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1/stages"}),
+        )
+        .await;
+        let v3_1_stage_items = structured(&v3_1_stages)["items"].as_array().unwrap();
+        assert_eq!(
+            paths(&structured(&v3_1_stages)["items"]),
+            ["/stronghold_protocol/act3autochess/versions/V3_1/stages/act3autochess_m01"]
+        );
+        assert_eq!(v3_1_stage_items[0]["type"], "entry");
+        assert_eq!(
+            v3_1_stage_items[0]["subtitle"],
+            "卫戍协议:规程 (act3autochess · V3_1)"
+        );
+
         // Default view and explicit latest view have identical facts, differing only in path/subtitle/internal links
         for entry_rel in [
             "stages/act3autochess_m01",
@@ -3022,6 +3065,24 @@ async fn stronghold_versions_numeric_order_prefix_isolation_dedup_and_channels()
         assert_eq!(
             paths(&structured(&max_ver)["results"]),
             ["/stronghold_protocol/act3autochess/versions/V3_1/stages/act3autochess_m01"]
+        );
+
+        // Non-first version with max_results=1 proves prefix filtering runs before truncation
+        let max_ver_second = call(
+            &app,
+            "search",
+            json!({
+                "scope": "modes",
+                "pattern": "act3autochess_m01",
+                "path_prefix": "/stronghold_protocol/act3autochess/versions/V3_2",
+                "max_results": 1
+            }),
+        )
+        .await;
+        assert_eq!(structured(&max_ver_second)["total"], 1);
+        assert_eq!(
+            paths(&structured(&max_ver_second)["results"]),
+            ["/stronghold_protocol/act3autochess/versions/V3_2/stages/act3autochess_m01"]
         );
 
         // Output channels (content, structured, both) preserve version identity

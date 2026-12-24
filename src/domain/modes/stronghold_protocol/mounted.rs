@@ -256,6 +256,7 @@ impl MountedMode for StrongholdMounted {
                 } = &season.content
                 {
                     items.push(versions_summary.clone());
+                    items.sort_by(|a, b| a.path.cmp(&b.path));
                 }
                 DirLookup::Found(items)
             }
