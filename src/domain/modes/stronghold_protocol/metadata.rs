@@ -97,17 +97,40 @@ impl Metadata {
     pub(super) fn subtitle(&self, activity: &str, version: Option<&str>) -> Option<String> {
         let id = version?;
         let mut text = id.to_owned();
-        if let Some(m) = self.version_info_dict.get(id).filter(|v| {
-            v.version_id.as_deref() == Some(id) && v.activity_id.as_deref() == Some(activity)
-        }) {
-            if let Some(name) = clean_optional(m.season_name.clone()) {
-                text.push_str(&format!(" · {name}"));
-            }
-            if let (Some(a), Some(b)) = (m.start_time, m.end_time) {
-                text.push_str(&format!(" · Unix {a}–{b}"));
-            }
+        if let Some(details) = self.version_details(activity, id) {
+            text.push_str(&format!(" · {details}"));
         }
         Some(text)
+    }
+
+    pub(super) fn version_subtitle(
+        &self,
+        activity: &str,
+        version: &str,
+        is_default: bool,
+    ) -> Option<String> {
+        let mut parts = Vec::new();
+        if is_default {
+            parts.push("默认".to_owned());
+        }
+        if let Some(details) = self.version_details(activity, version) {
+            parts.push(details);
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    fn version_details(&self, activity: &str, id: &str) -> Option<String> {
+        let m = self.version_info_dict.get(id).filter(|v| {
+            v.version_id.as_deref() == Some(id) && v.activity_id.as_deref() == Some(activity)
+        })?;
+        let mut parts = Vec::new();
+        if let Some(name) = clean_optional(m.season_name.clone()) {
+            parts.push(name);
+        }
+        if let (Some(a), Some(b)) = (m.start_time, m.end_time) {
+            parts.push(format!("Unix {a}–{b}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
     pub(super) fn mount(
         &self,

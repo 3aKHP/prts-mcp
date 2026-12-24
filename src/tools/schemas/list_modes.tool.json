@@ -1,13 +1,13 @@
 {
  "name": "list_modes",
- "description": "浏览集成战略、卫戍协议等子玩法的资料目录。 返回当前目录的子目录和条目、规范路径与分页信息。 可用 get_mode_entry 读取条目，或用 search(scope=modes) 按名称查找。",
+ "description": "浏览集成战略、卫戍协议等子玩法的资料目录，多版本赛季在默认最新版本之外提供 versions/ 子目录。 返回当前目录的子目录和条目、规范路径与分页信息。 可用 get_mode_entry 读取条目，或用 search(scope=modes) 按名称查找。",
  "inputSchema": {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
    "path": {
     "type": "string",
-    "description": "玩法目录路径，如 /integrated_strategies/rogue_3/relic，不填则列出根目录 /。"
+    "description": "玩法目录路径，如 /integrated_strategies/rogue_3/relic 或 /stronghold_protocol/act3autochess/versions，不填则列出根目录 /。"
    },
    "limit": {
     "default": 50,

@@ -3,6 +3,7 @@ use super::super::{ModeLink, ModeLinkTarget};
 use super::{DataView, Entry, ModeEntry, ModeEntryDetail, ModeNodeSummary};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(PartialEq)]
 pub(super) struct Edge {
@@ -57,7 +58,7 @@ pub(super) fn attach(entry: Entry, edges: Vec<Edge>) -> Entry {
     if edges.is_empty() {
         entry
     } else {
-        Box::new(Linked { entry, edges })
+        Arc::new(Linked { entry, edges })
     }
 }
 impl ModeEntry for Linked {
