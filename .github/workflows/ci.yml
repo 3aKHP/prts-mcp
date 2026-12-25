@@ -104,7 +104,7 @@ jobs:
       - name: Verify candidate publication and channel guards
         run: |
           node tools/release/check-version.mjs
-          node --test tools/release/policy.test.mjs tools/npm/canonical-entry.test.mjs tools/release/publication.test.mjs
+          node --test tools/release/policy.test.mjs tools/release/npm-publication.test.mjs tools/npm/canonical-entry.test.mjs tools/release/publication.test.mjs
           node --test tools/cargo/*.test.mjs
   cargo-source:
     needs: workflow-lint
