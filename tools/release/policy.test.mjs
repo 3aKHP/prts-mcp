@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { basename } from 'node:path';
 import { test } from 'node:test';
-import { releasePolicy, verifyVersion, verifyNpmEvidence, verifyDockerEvidence, zipMemberPattern } from './common.mjs';
+import { releasePolicy, targets, verifyVersion, verifyNpmEvidence, verifyDockerEvidence, zipMemberPattern } from './common.mjs';
+import { normalizeMsrvVersion, readMsrvVersion, verifyMsrvCoverage } from './collect.mjs';
 import {
   DEFAULT_READBACK_DELAYS_MS,
   DockerReadbackError,
@@ -377,5 +378,123 @@ test('publishDocker exhausts bounded readback retries without replaying push or 
     assert.deepEqual(sleeps, [1000, 2000, 4000, 8000]);
     const creates = calls.filter(c => c[1] === 'buildx' && c[3] === 'create').map(c => c[5]);
     assert.deepEqual(creates, ['ghcr.io/3akhp/prts-mcp:3.3.1', 'ghcr.io/3akhp/prts-mcp:3']);
+  }
+});
+
+test('MSRV version normalization and OS-family representative coverage enforce honest provenance', () => {
+  assert.equal(normalizeMsrvVersion('1.89'), '1.89.0');
+  assert.equal(normalizeMsrvVersion('1.89.0'), '1.89.0');
+  for (const invalid of ['', '1', '1.89.0.1', 'abc', null, undefined]) {
+    assert.throws(() => normalizeMsrvVersion(invalid), `expected failure for ${JSON.stringify(invalid)}`);
+  }
+
+  const msrv = readMsrvVersion();
+  assert.match(msrv, /^\d+\.\d+\.\d+$/);
+
+  // Repo targets.json must cover every OS family and both architectures with at least one representative.
+  const representatives = Object.entries(targets).filter(([, cfg]) => cfg.msrvCheck);
+  assert.deepEqual(
+    representatives.map(([id]) => id).sort(),
+    ['darwin-arm64', 'linux-x64', 'windows-x64'],
+  );
+  assert.deepEqual(
+    new Set(representatives.map(([, cfg]) => cfg.os)),
+    new Set(Object.values(targets).map(cfg => cfg.os)),
+  );
+  assert.deepEqual(
+    new Set(representatives.map(([, cfg]) => cfg.arch)),
+    new Set(Object.values(targets).map(cfg => cfg.arch)),
+  );
+
+  const makeValidBuilds = () => new Map(Object.entries(targets).map(([id, cfg]) => [
+    id,
+    cfg.msrvCheck
+      ? { platform: id, minimumRustChecked: msrv, msrvCoveredBy: null }
+      : { platform: id, minimumRustChecked: null, msrvCoveredBy: cfg.msrvCoveredBy },
+  ]));
+
+  const passed = verifyMsrvCoverage(makeValidBuilds(), targets, msrv);
+  assert.equal(passed.msrv, msrv);
+  assert.deepEqual(passed.verifiedRepresentatives.sort(), ['darwin-arm64', 'linux-x64', 'windows-x64']);
+
+  // Representative platform missing MSRV check (null) must fail.
+  {
+    const builds = makeValidBuilds();
+    builds.set('linux-x64', { platform: 'linux-x64', minimumRustChecked: null, msrvCoveredBy: null });
+    assert.throws(() => verifyMsrvCoverage(builds, targets, msrv), /linux-x64.*must verify MSRV/);
+  }
+
+  // Representative platform checking wrong MSRV version must fail.
+  {
+    const builds = makeValidBuilds();
+    builds.set('windows-x64', { platform: 'windows-x64', minimumRustChecked: '1.88.0', msrvCoveredBy: null });
+    assert.throws(() => verifyMsrvCoverage(builds, targets, msrv), /windows-x64.*must verify MSRV/);
+  }
+
+  // Representative platform with non-null msrvCoveredBy must fail.
+  {
+    const builds = makeValidBuilds();
+    builds.set('darwin-arm64', { platform: 'darwin-arm64', minimumRustChecked: msrv, msrvCoveredBy: 'linux-x64' });
+    assert.throws(() => verifyMsrvCoverage(builds, targets, msrv), /darwin-arm64.*msrvCoveredBy: null/);
+  }
+
+  // Non-representative platform claiming wrong msrvCoveredBy must fail.
+  {
+    const builds = makeValidBuilds();
+    builds.set('darwin-x64', { platform: 'darwin-x64', minimumRustChecked: null, msrvCoveredBy: 'linux-x64' });
+    assert.throws(() => verifyMsrvCoverage(builds, targets, msrv), /darwin-x64.*msrvCoveredBy must match/);
+  }
+
+  // Non-representative platform falsely claiming direct MSRV check instead of null must fail.
+  {
+    const builds = makeValidBuilds();
+    builds.set('linux-arm64', { platform: 'linux-arm64', minimumRustChecked: msrv, msrvCoveredBy: 'linux-x64' });
+    assert.throws(() => verifyMsrvCoverage(builds, targets, msrv), /linux-arm64.*minimumRustChecked: null/);
+  }
+
+  // Missing representative platform in snapshot must fail.
+  {
+    const builds = makeValidBuilds();
+    builds.delete('darwin-arm64');
+    assert.throws(() => verifyMsrvCoverage(builds, targets, msrv), /Missing BUILD\.json for platform darwin-arm64/);
+  }
+
+  // Cross-OS delegation in target configuration must fail.
+  {
+    const badTargets = {
+      ...targets,
+      'darwin-x64': { ...targets['darwin-x64'], msrvCoveredBy: 'linux-x64' },
+    };
+    const builds = makeValidBuilds();
+    builds.set('darwin-x64', { platform: 'darwin-x64', minimumRustChecked: null, msrvCoveredBy: 'linux-x64' });
+    assert.throws(() => verifyMsrvCoverage(builds, badTargets, msrv), /across OS families/);
+  }
+
+  // Transitive delegation to an unchecked platform must fail.
+  {
+    const chainedTargets = {
+      'linux-x64': { os: 'linux', arch: 'x64', msrvCheck: true },
+      'linux-arm64': { os: 'linux', arch: 'arm64', msrvCheck: false, msrvCoveredBy: 'linux-x64' },
+      'linux-riscv64': { os: 'linux', arch: 'riscv64', msrvCheck: false, msrvCoveredBy: 'linux-arm64' },
+    };
+    const builds = new Map([
+      ['linux-x64', { minimumRustChecked: msrv, msrvCoveredBy: null }],
+      ['linux-arm64', { minimumRustChecked: null, msrvCoveredBy: 'linux-x64' }],
+      ['linux-riscv64', { minimumRustChecked: null, msrvCoveredBy: 'linux-arm64' }],
+    ]);
+    assert.throws(() => verifyMsrvCoverage(builds, chainedTargets, msrv), /must have msrvCheck: true/);
+  }
+
+  // Missing target.os must fail rather than matching undefined === undefined.
+  {
+    const missingOsTargets = {
+      'linux-x64': { arch: 'x64', msrvCheck: true },
+      'linux-arm64': { arch: 'arm64', msrvCheck: false, msrvCoveredBy: 'linux-x64' },
+    };
+    const builds = new Map([
+      ['linux-x64', { minimumRustChecked: msrv, msrvCoveredBy: null }],
+      ['linux-arm64', { minimumRustChecked: null, msrvCoveredBy: 'linux-x64' }],
+    ]);
+    assert.throws(() => verifyMsrvCoverage(builds, missingOsTargets, msrv), /must declare non-empty os/);
   }
 });
