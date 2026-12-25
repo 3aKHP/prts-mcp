@@ -2,7 +2,11 @@
 
 [English](ROADMAP.md)
 
-当前公开稳定版为 `3.3.0`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.3.1-dev.0`）。
+当前公开稳定版为 `3.3.1`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.3.2-dev.0`）。
+
+## 3.3.1 — 卫戍协议多版本 VFS、内置备用数据归档存储与发布链路加固
+
+已交付卫戍协议版本化赛季（`AUTOCHESS`）多版本 VFS 视图（`/stronghold_protocol/<season_id>/versions/<version_id>/...`），提供视图内闭合链接与显式 `path_prefix` 检索（[ADR-0027](docs/dev/adr/ADR-0027-stronghold-multiversion-vfs.md)），上游历史赛季归档作为后续方向继续评估。同步将 npm（`@3akhp/prts-mcp-data`）、五平台原生归档与 Docker 镜像的内置只读备用数据迁移为 `prts-mcp-bundle/v2`（`layout: "archives"`，[ADR-0028](docs/dev/adr/ADR-0028-bundled-archive-data-storage.md)），将 `@3akhp/prts-mcp-data` 解压体积由 4,011 文件 / 约 522 MB 降至 8 文件 / 约 60.6 MB；补齐 PyPI 第三方许可文件完整性校验与 GHCR 写后读回重试，并通过 `main` 原生缓存预热、按操作系统族去重 MSRV 检查及 npm 两波发布与逐包遥测提速 CI/CD 流水线。
 
 ## 3.3.0 — 子玩法 VFS 架构、同步凭据隔离与 MITNC-1.0
 

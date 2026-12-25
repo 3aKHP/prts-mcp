@@ -6,8 +6,8 @@
 
 | Line / Branch | Current State |
 | --- | --- |
-| Public stable (`main`) | [`3.3.0`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.0) (native Rust), published on npm (`latest`), PyPI, crates.io, GitHub Releases, and GHCR (`:latest`, `:3`). |
-| Active development (`develop`) | `3.3.1-dev.0` (native Rust Cargo project at the repository root). |
+| Public stable (`main`) | [`3.3.1`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.1) (native Rust), published on npm (`latest`), PyPI, crates.io, GitHub Releases, and GHCR (`:latest`, `:3`). |
+| Active development (`develop`) | `3.3.2-dev.0` (native Rust Cargo project at the repository root). |
 | `lts/2.8` | Python and TypeScript 2.8.x maintenance branch (latest patch `2.8.2`, `2.8.1` feature baseline, 24 tools). |
 | `lts/1.7` | Python and TypeScript 1.7.x maintenance branch (latest patch `1.7.3`, `1.7.0` feature baseline, 32 tools). |
 | LTS End of Life | Both `lts/2.8` and `lts/1.7` are supported through **2027-07-02**. |
@@ -22,6 +22,10 @@
   - `prts-mcp-ghcr` (Docker image entrypoint, also used by the 3.2.2+ PyPI wheel bridge) preserves default `stdio`; set `PRTS_TRANSPORT=http` for HTTP mode.
   - `prtsctl` (added on the 3.2.2 line) provides management subcommands (`config`, `doctor`, `data`, `service`, `runtime`, `serve`, `completion`) without starting the server when invoked with no arguments.
 - **Repository Structure**: The root directory holds `Cargo.toml`, `src/`, `native/`, `vendor/`, `tests/`, `contracts/`, `tools/`, `packaging/`, and `Dockerfile`. Legacy Python and TypeScript implementations are maintained on `lts/2.8` and `lts/1.7` (see [LTS Policy](docs/dev/LTS.md)). Code and third-party content licensing are documented in [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## 3.3.1 — Stronghold Protocol Multi-Version VFS, Archived Bundled Data & Release Hardening
+
+Adds full per-version Stronghold Protocol (`AUTOCHESS`) VFS views under `/stronghold_protocol/<season_id>/versions/<version_id>/...` with view-scoped links and explicit `path_prefix` search ([ADR-0027](docs/dev/adr/ADR-0027-stronghold-multiversion-vfs.md)). Switches bundled read-only fallback data across npm (`@3akhp/prts-mcp-data`), native archives, and Docker images to three unextracted ZIP archives under `prts-mcp-bundle/v2` (`layout: "archives"`, [ADR-0028](docs/dev/adr/ADR-0028-bundled-archive-data-storage.md)), shrinking `@3akhp/prts-mcp-data` from 4,011 files / ~522 MB unpacked to 8 files / ~60.6 MB unpacked while keeping full build-time validation, generation-cached read-only ZIP access, and `prtsctl data verify` support. Restores nested third-party license notices in PyPI wheels with end-to-end PEP 639 verification, hardens GHCR publication with fail-closed preflight and bounded readback retries, and accelerates CI and npm release publication via `main` native cache warming, OS-family MSRV deduplication, and two-wave npm publishing.
 
 ## 3.3.0 — Gamemode VFS Architecture, Sync Hardening & MITNC-1.0
 
