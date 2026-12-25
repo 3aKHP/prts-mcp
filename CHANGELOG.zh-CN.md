@@ -6,21 +6,24 @@
 
 2.8.1 基线时的原始分语言更新日志可在 [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) 查看（[Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)），1.7.1 与 1.7.2 的维护记录来自已发布的 [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) 与 [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) 标签。
 
-## [Unreleased]
+## [3.3.1] - 2026-12-26
+
+**卫戍协议多版本 VFS、内置备用数据归档存储与发布链路加固**：为卫戍协议版本化赛季（`AUTOCHESS`）新增 `/stronghold_protocol/<season_id>/versions/<version_id>/...` 全版本视图（`ADR-0027`）；将内置只读备用数据切换为 `prts-mcp-bundle/v2` 三份原始未解压 ZIP 归档（`ADR-0028`，`@3akhp/prts-mcp-data` 由 4,011 文件 / 约 522 MB 解压体积降至 8 文件 / 约 60.6 MB）；修复 PyPI 第三方许可完整性并加固 GHCR 写后读回重试；同步优化原生构建缓存、MSRV 检查与 npm 两波发布链路。
 
 ### 新增
 
-- 卫戍协议版本化赛季（`AUTOCHESS`）现于原有默认最新版本视图之外，在 `/stronghold_protocol/<season_id>/versions/<version_id>/...` 下按数值顺序完整挂载所有可用版本（含最新版），视图内关联链接严格闭合于所属视图；默认 `search(scope="modes")` 仅检索默认视图避免重复，通过 `path_prefix` 指向 `versions/` 或指定版本即可进行跨版本或单版本检索，并新增 `ADR-0027` 记录该契约。
+- 卫戍协议版本化赛季（`AUTOCHESS`）现于原有默认最新版本视图之外，在 `/stronghold_protocol/<season_id>/versions/<version_id>/...` 下按数值顺序完整挂载所有可用版本（含最新版），视图内关联链接严格闭合于所属视图；默认 `search(scope="modes")` 仅检索默认视图避免重复，通过 `path_prefix` 指向 `versions/` 或指定版本即可进行跨版本或单版本检索，并新增 `ADR-0027` 记录该契约（#394）。
 
 ### 变更
 
-- npm（`@3akhp/prts-mcp-data`）、五平台原生发行归档与 Docker 镜像内置的只读备用数据现切换为三份原始未解压 ZIP 归档（`gamedata/zh_CN-excel.zip`、`gamedata-levels/zh_CN-levels.zip`、`storyjson/zh_CN.zip`）与 `prts-mcp-bundle/v2`（`layout: "archives"`）契约，将 `@3akhp/prts-mcp-data` 由 4,011 个文件 / 约 522 MB 解压体积缩减至 8 个文件 / 约 60.6 MB；同时保留构建期全量 JSON/CRC 校验，新增 `DirectoryStore` 代际缓存只读 ZIP 后端与 `prtsctl data verify` ZIP 校验支持，保持解压目录向后兼容，并在 `ADR-0028` 中记录该决策（#391）。
+- npm（`@3akhp/prts-mcp-data`）、五平台原生发行归档与 Docker 镜像内置的只读备用数据现切换为三份原始未解压 ZIP 归档（`gamedata/zh_CN-excel.zip`、`gamedata-levels/zh_CN-levels.zip`、`storyjson/zh_CN.zip`）与 `prts-mcp-bundle/v2`（`layout: "archives"`）契约，将 `@3akhp/prts-mcp-data` 由 4,011 个文件 / 约 522 MB 解压体积缩减至 8 个文件 / 约 60.6 MB；同时保留构建期全量 JSON/CRC 校验，新增 `DirectoryStore` 代际缓存只读 ZIP 后端与 `prtsctl data verify` ZIP 校验支持，保持解压目录向后兼容，并在 `ADR-0028` 中记录该决策（#391、#397）。
+- 发布与 CI 流水线将 npm 发布合并为两波依赖编排并启用有界退避轮询与逐包遥测回执（`npm-publication-attempt-<n>`），新增 `main` 原生缓存预热工作流并将 tag 构建限定为只读缓存恢复，按操作系统族去重原生 MSRV `1.89.0` 检查，同时收紧 CI 开发构建调试符号开销（#391、#395、#396、#398）。
 
 ### 修复
 
-- PyPI Wheel 现已完整收录 `licenses/` 下各层级的第三方许可文件，补齐此前漏包的 `licenses/native-regexp-NOTICES.txt` 及 Rust 标准库深层许可声明。
-- 发行打包与候选聚合现会对每个 PyPI Wheel 的 PEP 639 许可元数据（`LicenseRef-MITNC-1.0`）、`LICENSE` 与 `NOTICE` 正文，以及随包第三方许可文件和 `THIRD-PARTY.json` 清单与经审计的原生归档执行逐项核验。
-- GHCR 镜像发布脚本（`tools/release/publish-docker.mjs`）现会在推送前对双原生架构执行三态 fail-closed 写前预检，严格校验远端 `sha256` manifest digest 格式并核实其与已审计本地镜像及架构的身份对应关系，同时在写后读回阶段对瞬时注册表不可见或临时错误以及浮动标签陈旧索引执行有限重试（不重放 `push` 或 `create`）。
+- PyPI Wheel 现已完整收录 `licenses/` 下各层级的第三方许可文件，补齐此前漏包的 `licenses/native-regexp-NOTICES.txt` 及 Rust 标准库深层许可声明（#392）。
+- 发行打包与候选聚合现会对每个 PyPI Wheel 的 PEP 639 许可元数据（`LicenseRef-MITNC-1.0`）、`LICENSE` 与 `NOTICE` 正文，以及随包第三方许可文件和 `THIRD-PARTY.json` 清单与经审计的原生归档执行逐项核验（#392）。
+- GHCR 镜像发布脚本（`tools/release/publish-docker.mjs`）现会在推送前对双原生架构执行三态 fail-closed 写前预检，严格校验远端 `sha256` manifest digest 格式并核实其与已审计本地镜像及架构的身份对应关系，同时在写后读回阶段对瞬时注册表不可见或临时错误以及浮动标签陈旧索引执行有限重试（不重放 `push` 或 `create`）（#393）。
 
 ## [3.3.0] - 2026-12-23
 

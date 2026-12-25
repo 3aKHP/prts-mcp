@@ -2,7 +2,11 @@
 
 [简体中文](ROADMAP.zh-CN.md)
 
-The current public stable release is `3.3.0`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.1-dev.0`).
+The current public stable release is `3.3.1`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.1-dev.0`).
+
+## 3.3.1 — Stronghold Protocol Multi-Version VFS, Archived Bundled Data & Release Hardening
+
+Delivered multi-version Stronghold Protocol (`AUTOCHESS`) VFS views (`/stronghold_protocol/<season_id>/versions/<version_id>/...`) with view-scoped links and explicit `path_prefix` search ([ADR-0027](docs/dev/adr/ADR-0027-stronghold-multiversion-vfs.md)), keeping upstream historical season archival as a follow-up track. Migrated bundled read-only fallback data to `prts-mcp-bundle/v2` (`layout: "archives"`, [ADR-0028](docs/dev/adr/ADR-0028-bundled-archive-data-storage.md)) across npm (`@3akhp/prts-mcp-data`), native archives, and Docker images (reducing `@3akhp/prts-mcp-data` from 4,011 files / ~522 MB unpacked to 8 files / ~60.6 MB unpacked), hardened PyPI license notice verification and GHCR publication readback retries, and accelerated CI/CD via `main` native cache warming, OS-family MSRV deduplication, and two-wave npm publishing with per-package telemetry.
 
 ## 3.3.0 — Gamemode VFS Architecture, Sync Hardening & MITNC-1.0
 
