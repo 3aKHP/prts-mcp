@@ -58,7 +58,7 @@ gh run rerun "$release_run_id" --failed
 （也可在 GitHub Actions 网页端打开该次 run，点击右上角的 **Re-run failed jobs**。）
 
 **发布脚本的幂等恢复机制**：
-- **npm（`publish-npm.mjs`）**：按依赖顺序逐包检查。若某包在 registry 上已存在且 `dist.integrity` 与 `rust-release-candidate` 中的 tarball 完全一致，脚本会自动跳过重复上传，仅核对并修复缺失的 dist-tag（如 `next`）。
+- **npm（`publish-npm.mjs`）**：按两波顺序编排（第一波为 5 个平台包、`@3akhp/prts-mcp-data` 与 `@3akhp/prts-mcp-runtime` 共 7 个内部包，第二波为 `prts-mcp` 与 `prts-mcp-ts`）。第一波 7 个内部包未全部确认可读与目标 dist-tag 就位前，脚本不会发布公开入口包。若某包在 registry 上已存在且 `dist.integrity` 与 `rust-release-candidate` 中的 tarball 完全一致，脚本会自动跳过重复上传，仅核对并修复缺失的 dist-tag（如 `next`）。
 - **GHCR（`publish-docker.mjs`）**：若远端已存在同版本镜像且 Image ID 一致，复用该镜像；多架构 manifest 按两个原生架构的 digest 核对并补齐。若已有镜像或版本 manifest 不一致则立即报错中止，防止覆盖。
 - **GitHub Release（`publish-github.mjs`）**：核验快照中 `github/` 的 7 项公开附件，并逐项比对已上传资产的 SHA-256，仅补传缺失的附件，且绝不使用 `--clobber` 覆盖哈希不匹配的同名文件。
 - **crates.io（`tools/cargo/publish.mjs`）**：脚本会复用原始 `cargo-source-candidate`，基于同一提交与 Cargo 版本重现源码归档并在 SHA-256 一致后才允许上传；若远端已存在同版本且摘要一致则自动跳过，发现摘要冲突或版本已被 yank 时立即中止。上传后若遇到索引传播超时，直接重跑该发布任务即可，无需重新构建原生候选（详见 [Cargo 源码发行](RELEASE-CANDIDATES.md#5-cargo-源码发行)）。
@@ -69,7 +69,7 @@ gh run rerun "$release_run_id" --failed
 
 | 故障现象 | 原因判断 | 处置方式 |
 | --- | --- | --- |
-| **npm 上传返回 0，但轮询版本或 dist-tag 超时（404）** | npm 服务端异步校验与 CDN 传播延迟（首发新包有时超过 20 分钟）。 | 先用 `npm view` 观察版本是否已可读；待可读或恢复正常后，直接执行 `gh run rerun <id> --failed` 继续完成剩余包与标签核验。 |
+| **npm 上传返回 0，但轮询版本或 dist-tag 超时（404）** | npm 服务端异步校验与 CDN 传播延迟（首发新包有时超过 20 分钟）。 | 下载该次 run 的 `npm-publication-attempt-<n>` 工件（`artifacts/npm-publication.json`）定位具体卡在 `version` 或 `candidate tag` 阶段的包，并结合 `npm view` 确认远端是否已可读；待恢复后直接执行 `gh run rerun <id> --failed` 继续完成剩余包与标签核验。 |
 | **npm 版本已可读且 `integrity` 一致，但 `next` 标签未更新** | 包内容已成功落地，仅标签更新步骤中断。 | 执行 `gh run rerun <id> --failed` 让发布脚本自动补齐标签并完成校验（或由维护者手动修正目标 dist-tag）。 |
 | **报错 `integrity` / SHA-256 / Docker digest 与远端已有同版本不一致** | 发生了跨 run 重建，或远端已存在不同来源的同名版本。 | **立即停止覆盖尝试**。保留远端已有版本原状，递增版本号发布新版本。 |
 | **npm 报 `401` / `403` 或 OIDC Trusted Publisher 拒绝** | npm 包维护者权限、`rust-release` Environment 名称或工作流文件路径配置不匹配。 | 在 npm 后台核对 Trusted Publisher 绑定配置（仓库 `3aKHP/prts-mcp`、工作流 `release-rust.yml`、环境 `rust-release`），修正后重跑 `--failed`。 |

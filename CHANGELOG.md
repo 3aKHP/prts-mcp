@@ -6,6 +6,25 @@ This file records user-visible changes across PRTS-MCP implementations: Python a
 
 The original per-implementation changelogs at the 2.8.1 baseline remain available on the [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) ([Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)), and the 1.7.1/1.7.2 maintenance records come from the published [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) and [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) tags.
 
+## [3.3.1] - 2026-12-26
+
+**Stronghold Protocol Multi-Version VFS, Archived Bundled Data & Release Pipeline Hardening**: Exposes all available versions of versioned Stronghold Protocol (`AUTOCHESS`) seasons under `/stronghold_protocol/<season_id>/versions/<version_id>/...` (`ADR-0027`), packages bundled read-only fallback data as three unextracted ZIP archives under `prts-mcp-bundle/v2` (`ADR-0028`, shrinking `@3akhp/prts-mcp-data` from 4,011 files / ~522 MB unpacked to 8 files / ~60.6 MB unpacked), fixes PyPI license notice completeness and GHCR readback resilience, and speeds up CI and npm release publication.
+
+### Added
+
+- Versioned Stronghold Protocol (`AUTOCHESS`) seasons now expose every available version under `/stronghold_protocol/<season_id>/versions/<version_id>/...` (ordered numerically, including the default latest version) alongside the unchanged default season view, with view-scoped internal relation links, deduplicated default `search(scope="modes")` results, explicit version/cross-version search via `path_prefix`, and `ADR-0027` (#394).
+
+### Changed
+
+- Bundled read-only fallback data across npm (`@3akhp/prts-mcp-data`), native release archives, and Docker images is now packaged as three unextracted ZIP archives (`gamedata/zh_CN-excel.zip`, `gamedata-levels/zh_CN-levels.zip`, and `storyjson/zh_CN.zip`) under `prts-mcp-bundle/v2` (`layout: "archives"`), reducing `@3akhp/prts-mcp-data` from 4,011 files / ~522 MB unpacked to 8 files / ~60.6 MB unpacked while retaining full build-time JSON/CRC validation, generation-cached read-only ZIP reads in `DirectoryStore`, backward compatibility with unpacked directories, `prtsctl data verify` ZIP inspection, and `ADR-0028` (#391, #397).
+- Release and CI pipelines now consolidate npm publication into two dependency waves with bounded polling backoff and per-package telemetry (`npm-publication-attempt-<n>`), warm native Cargo caches on `main` while keeping tag builds restore-only, deduplicate native MSRV `1.89.0` checks by OS family, and tune CI dev-profile debug info (#391, #395, #396, #398).
+
+### Fixed
+
+- PyPI wheels now include all third-party license notices across every directory depth under `licenses/`, restoring the previously omitted `licenses/native-regexp-NOTICES.txt` and nested Rust standard-library notices (#392).
+- Release packaging and collection now verify each PyPI wheel's PEP 639 metadata (`LicenseRef-MITNC-1.0`), `LICENSE` and `NOTICE` contents, and bundled third-party notices and `THIRD-PARTY.json` manifest against the audited native archive (#392).
+- GHCR release publication (`tools/release/publish-docker.mjs`) now performs fail-closed three-state pre-write checks for both native architectures before pushing, binds each validated `sha256` manifest digest to the audited local image identity and architecture, and applies bounded post-write readback retries (without replaying pushes or manifest creations) for transient registry lag and stale floating-tag indexes (#393).
+
 ## [3.3.0] - 2026-12-23
 
 **Gamemode VFS Architecture, Sync Hardening & MITNC-1.0**: Adds a Linux VFS-style gamemode mount tree covering Integrated Strategies and Stronghold Protocol (expanding the tool surface from 24 to **26 tools**, or 25 with `IMAGES_ENABLED=false`, with zero SQLite schema changes), scopes `GITHUB_TOKEN` strictly to direct Release list requests, adds `issue-seal` encrypted diagnostic context support, and relicenses project-owned source code and documentation to `MITNC-1.0`.

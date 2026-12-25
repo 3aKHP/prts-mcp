@@ -32,6 +32,8 @@ pub struct DataView {
     pub excel_root: Option<PathBuf>,
     pub levels_root: Option<PathBuf>,
     pub story_zip: Option<PathBuf>,
+    pub(crate) excel_zip: Option<Arc<crate::storage::ZipDirectoryBackend>>,
+    pub(crate) levels_zip: Option<Arc<crate::storage::ZipDirectoryBackend>>,
     pub datasets: Arc<crate::domain::datasets::Datasets>,
     pub database: Option<Arc<crate::storage::sqlite::GameDb>>,
 }
@@ -42,6 +44,8 @@ impl DataView {
             excel_root: None,
             levels_root: None,
             story_zip: None,
+            excel_zip: None,
+            levels_zip: None,
             datasets: Arc::new(crate::domain::datasets::Datasets::new()),
             database: None,
         }
@@ -57,6 +61,8 @@ impl DataView {
             excel_root: has("excel_available")?.then_some(excel),
             levels_root: has("levels_available")?.then_some(levels),
             story_zip: has("story_available")?.then(|| db.path.clone()),
+            excel_zip: None,
+            levels_zip: None,
             datasets: Arc::new(crate::domain::datasets::Datasets::new()),
             database: Some(db),
         })
@@ -88,17 +94,33 @@ impl DataView {
 
     pub fn excel_store(&self) -> Option<crate::storage::DirectoryStore> {
         let root = self.excel_root.clone()?;
-        Some(match &self.database {
-            Some(db) => crate::storage::DirectoryStore::database(root, Arc::clone(db), "excel"),
-            None => crate::storage::DirectoryStore::new(root),
+        Some(match (&self.database, &self.excel_zip) {
+            (Some(db), _) => {
+                crate::storage::DirectoryStore::database(root, Arc::clone(db), "excel")
+            }
+            (None, Some(zip)) => crate::storage::DirectoryStore::from_zip_backend(
+                root,
+                Arc::clone(zip),
+                "zh_CN/gamedata/excel/",
+            ),
+            (None, None) => crate::storage::DirectoryStore::new(root),
         })
     }
 
     pub fn levels_store(&self) -> Option<crate::storage::DirectoryStore> {
-        let root = self.levels_root.as_ref()?.join("zh_CN/gamedata/levels");
-        Some(match &self.database {
-            Some(db) => crate::storage::DirectoryStore::database(root, Arc::clone(db), "levels"),
-            None => crate::storage::DirectoryStore::new(root),
+        let root = self.levels_root.as_ref()?;
+        Some(match (&self.database, &self.levels_zip) {
+            (Some(db), _) => crate::storage::DirectoryStore::database(
+                root.join("zh_CN/gamedata/levels"),
+                Arc::clone(db),
+                "levels",
+            ),
+            (None, Some(zip)) => crate::storage::DirectoryStore::from_zip_backend(
+                root.clone(),
+                Arc::clone(zip),
+                "zh_CN/gamedata/levels/",
+            ),
+            (None, None) => crate::storage::DirectoryStore::new(root.join("zh_CN/gamedata/levels")),
         })
     }
 }
@@ -140,13 +162,7 @@ fn resolve_database_view(config: &RuntimeConfig) -> DataView {
             )),
         }
     }
-    DataView {
-        excel_root: None,
-        levels_root: None,
-        story_zip: None,
-        datasets: Arc::new(crate::domain::datasets::Datasets::new()),
-        database: None,
-    }
+    DataView::unavailable()
 }
 
 /// File identity invalidates cached snapshots when a pointer or DB changes.

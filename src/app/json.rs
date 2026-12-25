@@ -1,14 +1,33 @@
 //! Legacy JSON/ZIP resolution, isolated from SQLite initialization.
 use super::DataView;
-use crate::config::{BundleRoots, RuntimeConfig};
+use crate::config::{BundleRoots, RuntimeConfig, REQUIRED_OPERATOR_FILES};
 use crate::storage::generation::{
     activated_pair, activated_root, excel_path_of, gamedata_pair_path_for_read,
 };
+use crate::storage::ZipDirectoryBackend;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const REQUIRED_LEVELS_ENTRY: &str = "zh_CN/gamedata/levels/enemydata/enemy_database.json";
+
 fn story_archive(path: &Path) -> Option<PathBuf> {
     (path.is_file() && !crate::storage::sqlite::is_database(path)).then(|| path.to_owned())
+}
+
+fn open_bundle_zip(path: &Path, required: &[String]) -> Option<Arc<ZipDirectoryBackend>> {
+    if !path.is_file() || crate::storage::sqlite::is_database(path) {
+        return None;
+    }
+    let backend = ZipDirectoryBackend::open(path).ok()?;
+    let refs: Vec<&str> = required.iter().map(String::as_str).collect();
+    backend.has_all(&refs).then(|| Arc::new(backend))
+}
+
+fn required_excel_archive_entries() -> Vec<String> {
+    REQUIRED_OPERATOR_FILES
+        .iter()
+        .map(|file| format!("zh_CN/gamedata/excel/{file}"))
+        .collect()
 }
 
 /// TS `loadConfig`'s data-path half: pair pointer first, extract_meta
@@ -66,11 +85,18 @@ fn resolve_view_with_legacy_story(config: &RuntimeConfig, legacy_story: &Path) -
         });
 
     // Bundled read-only fallback (TS loadConfig's BUNDLED_*_PATH half):
-    // only when the sync target is incomplete; resolution mirrors the sync
-    // path (pair pointer first, extract_meta fallback, completeness gates).
+    // only when the sync target is incomplete; prefer packaged ZIP archives
+    // (`prts-mcp-bundle/v2`) and fall back to unpacked directory layouts for
+    // backward compatibility with fixtures and existing directories.
     let bundles = config.bundle_root.as_deref().map(BundleRoots::of);
+    let mut excel_zip = None;
     let excel_root = excel_root.or_else(|| {
         let roots = bundles.as_ref()?;
+        if let Some(archive) = open_bundle_zip(&roots.excel_zip, &required_excel_archive_entries())
+        {
+            excel_zip = Some(archive);
+            return Some(roots.excel_zip.clone());
+        }
         let pair = activated_pair(&roots.gamedata, &roots.levels);
         let bundled_root = pair
             .clone()
@@ -79,8 +105,15 @@ fn resolve_view_with_legacy_story(config: &RuntimeConfig, legacy_story: &Path) -
         let bundled_excel = excel_path_of(&bundled_root);
         crate::config::files_complete(&bundled_excel).then_some(bundled_excel)
     });
+    let mut levels_zip = None;
     let levels_root = levels_root.or_else(|| {
         let roots = bundles.as_ref()?;
+        if let Some(archive) =
+            open_bundle_zip(&roots.levels_zip, &[REQUIRED_LEVELS_ENTRY.to_string()])
+        {
+            levels_zip = Some(archive);
+            return Some(roots.levels_zip.clone());
+        }
         let pair = activated_pair(&roots.gamedata, &roots.levels);
         let bundled_root = pair
             .map(|(_, levels)| levels)
@@ -96,14 +129,16 @@ fn resolve_view_with_legacy_story(config: &RuntimeConfig, legacy_story: &Path) -
         excel_root,
         levels_root,
         story_zip,
+        excel_zip,
+        levels_zip,
         datasets: Arc::new(crate::domain::datasets::Datasets::new()),
         database: None,
     }
 }
 
 /// TS `activationPathToken`: [path, ino, size, mtime, ctime] of one pointer
-/// file; a missing file is [path, null]. The signature covers the pair file
-/// and both extract_meta files — exactly the files an activation rewrites.
+/// file; a missing file is [path, null]. The signature covers the pair file,
+/// both extract_meta files, and any bundled archive paths.
 fn path_token(path: &std::path::Path) -> String {
     let token = crate::storage::identity::path_token(path).unwrap_or_else(|| "null".into());
     format!("{path:?}|{token}")
@@ -111,12 +146,20 @@ fn path_token(path: &std::path::Path) -> String {
 
 pub(super) fn activation_signature(config: &RuntimeConfig) -> String {
     let pair = gamedata_pair_path_for_read(&config.gamedata_path, &config.levels_path);
-    format!(
+    let mut signature = format!(
         "{};{};{}",
         path_token(&pair),
         path_token(&config.gamedata_path.join("archives/extract_meta.json")),
         path_token(&config.levels_path.join("archives/extract_meta.json")),
-    )
+    );
+    if let Some(bundle_root) = &config.bundle_root {
+        let roots = BundleRoots::of(bundle_root);
+        signature.push(';');
+        signature.push_str(&path_token(&roots.excel_zip));
+        signature.push(';');
+        signature.push_str(&path_token(&roots.levels_zip));
+    }
+    signature
 }
 
 #[cfg(test)]
@@ -316,6 +359,130 @@ mod tests {
         });
         let state = DataState::new(Arc::new(config));
         assert_eq!(state.snapshot().story_zip.as_deref(), Some(zip.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_zip_archives_resolve_cache_handles_and_yield_to_user_directory() {
+        use crate::storage::{write_zip_entries, JsonStore};
+
+        let root = temp_root("bundle-zips");
+        let bundle = root.join("bundle");
+        let excel_zip = bundle.join("gamedata/zh_CN-excel.zip");
+        let levels_zip = bundle.join("gamedata-levels/zh_CN-levels.zip");
+        let story_zip = bundle.join("storyjson/zh_CN.zip");
+        write_zip_entries(
+            &excel_zip,
+            &[
+                (
+                    "zh_CN/gamedata/excel/character_table.json",
+                    r#"{"char_002_amiya":{"name":"内置阿米娅"}}"#.as_bytes(),
+                ),
+                ("zh_CN/gamedata/excel/handbook_info_table.json", b"{}"),
+                ("zh_CN/gamedata/excel/charword_table.json", b"{}"),
+                ("zh_CN/gamedata/excel/story_review_table.json", b"{}"),
+            ],
+        )
+        .unwrap();
+        write_zip_entries(
+            &levels_zip,
+            &[
+                (
+                    "zh_CN/gamedata/levels/enemydata/enemy_database.json",
+                    br#"{"enemies":[]}"#,
+                ),
+                (
+                    "zh_CN/gamedata/levels/obt/main/level_main_00-01.json",
+                    br#"{"waves":[]}"#,
+                ),
+            ],
+        )
+        .unwrap();
+        write_zip_entries(
+            &story_zip,
+            &[
+                ("zh_CN/gamedata/excel/story_review_table.json", b"{}"),
+                ("zh_CN/storyinfo.json", b"{}"),
+            ],
+        )
+        .unwrap();
+
+        let mut config = config_for(&root);
+        config.bundle_root = Some(bundle.clone());
+        let state = DataState::new(Arc::new(config.clone()));
+        let view1 = state.snapshot();
+        let view2 = state.snapshot();
+        assert!(Arc::ptr_eq(&view1, &view2));
+        assert_eq!(view1.excel_root.as_deref(), Some(excel_zip.as_path()));
+        assert_eq!(view1.levels_root.as_deref(), Some(levels_zip.as_path()));
+        assert_eq!(view1.story_zip.as_deref(), Some(story_zip.as_path()));
+        assert!(view1.excel_zip.is_some());
+        assert!(view1.levels_zip.is_some());
+        assert_eq!(
+            view1
+                .excel_store()
+                .unwrap()
+                .read_json("character_table.json")
+                .unwrap()["char_002_amiya"]["name"],
+            "内置阿米娅"
+        );
+        assert!(view1
+            .levels_store()
+            .unwrap()
+            .exists("obt/main/level_main_00-01.json")
+            .unwrap());
+        assert_eq!(
+            view1
+                .levels_store()
+                .unwrap()
+                .read_json("enemydata/enemy_database.json")
+                .unwrap()["enemies"],
+            serde_json::json!([])
+        );
+
+        // User directory data takes precedence over bundled ZIP archives.
+        for (file, body) in [
+            (
+                "character_table.json",
+                r#"{"char_002_amiya":{"name":"用户阿米娅"}}"#,
+            ),
+            ("handbook_info_table.json", "{}"),
+            ("charword_table.json", "{}"),
+            ("story_review_table.json", "{}"),
+        ] {
+            write(&config.excel_path.join(file), body);
+        }
+        state.invalidate();
+        let overridden = state.snapshot();
+        assert_eq!(
+            overridden.excel_root.as_deref(),
+            Some(config.excel_path.as_path())
+        );
+        assert!(overridden.excel_zip.is_none());
+        assert_eq!(
+            overridden
+                .excel_store()
+                .unwrap()
+                .read_json("character_table.json")
+                .unwrap()["char_002_amiya"]["name"],
+            "用户阿米娅"
+        );
+        // Levels still falls back to bundled ZIP independently.
+        assert_eq!(
+            overridden.levels_root.as_deref(),
+            Some(levels_zip.as_path())
+        );
+        assert!(overridden.levels_zip.is_some());
+
+        // A SQLite file disguised as a bundled ZIP must be ignored.
+        let fake_bundle = root.join("fake-bundle");
+        let fake_excel = fake_bundle.join("gamedata/zh_CN-excel.zip");
+        std::fs::create_dir_all(fake_excel.parent().unwrap()).unwrap();
+        let _conn = rusqlite::Connection::open(&fake_excel).unwrap();
+        let mut fake_cfg = config_for(&root.join("empty-user"));
+        fake_cfg.bundle_root = Some(fake_bundle);
+        assert!(resolve_view(&fake_cfg).excel_root.is_none());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

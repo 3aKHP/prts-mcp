@@ -34,6 +34,8 @@ fn pointers(cfg: &RuntimeConfig) -> Vec<PathBuf> {
             crate::storage::gamedata_pair_path_for_read(&b.gamedata, &b.levels),
             b.gamedata.join("archives/extract_meta.json"),
             b.levels.join("archives/extract_meta.json"),
+            b.excel_zip,
+            b.levels_zip,
             b.storyjson_zip,
         ]);
     }
@@ -153,10 +155,11 @@ pub fn data(cfg: &RuntimeConfig, full: bool) -> (Value, i32) {
     if full && json_allowed && !database_available {
         let excel = crate::sync::datasets::gamedata_excel();
         let levels = crate::sync::datasets::gamedata_levels();
-        for (name, root, required) in [
+        for (name, root, is_zip, tree_required, archive_required) in [
             (
                 "excel",
                 view.excel_root.as_deref(),
+                view.excel_zip.is_some(),
                 excel
                     .required_files
                     .iter()
@@ -166,12 +169,23 @@ pub fn data(cfg: &RuntimeConfig, full: bool) -> (Value, i32) {
                             .to_owned()
                     })
                     .collect::<Vec<_>>(),
+                excel.required_files,
             ),
-            ("levels", view.levels_root.as_deref(), levels.required_files),
+            (
+                "levels",
+                view.levels_root.as_deref(),
+                view.levels_zip.is_some(),
+                levels.required_files.clone(),
+                levels.required_files,
+            ),
         ] {
-            let result = root
-                .ok_or_else(|| "数据不可用".to_string())
-                .and_then(|p| crate::storage::inspection::json_tree(p, &required));
+            let result = root.ok_or_else(|| "数据不可用".to_string()).and_then(|p| {
+                if is_zip || p.is_file() {
+                    crate::storage::inspection::json_archive(p, &archive_required)
+                } else {
+                    crate::storage::inspection::json_tree(p, &tree_required)
+                }
+            });
             checks.push(check(
                 name,
                 if result.is_ok() { "ok" } else { "error" },

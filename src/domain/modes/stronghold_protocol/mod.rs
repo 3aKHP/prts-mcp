@@ -2,6 +2,7 @@
 
 mod categories;
 mod metadata;
+mod mounted;
 mod operators;
 mod relations;
 mod stages;
@@ -15,10 +16,14 @@ use serde_json::json;
 use crate::app::DataView;
 use crate::text::sanitizer::strip_html_tags;
 
-use super::tree::{ModeDirectory, ModeEntry, ModeTree};
+use super::tree::ModeEntry;
 use super::{
-    deserialize_null_default, read_mode_table, ModeEntryDetail, ModeNodeSummary, ModeProvider,
-    ModeSearchRecord, MountedMode,
+    deserialize_null_default, read_mode_table, valid_segment, ModeEntryDetail, ModeNodeSummary,
+    ModeNodeType, ModeProvider, ModeSearchRecord, MountedMode,
+};
+
+use self::mounted::{
+    MountedCategory, MountedSeason, MountedVersion, SeasonContent, StrongholdMounted, VersionEntry,
 };
 
 const MOUNT_NAME: &str = "卫戍协议";
@@ -42,35 +47,152 @@ impl ModeProvider for StrongholdProtocol {
             return Ok(None);
         };
         let metadata = table.auto_chess_data.unwrap_or_default();
-        let mut seasons = activity.into_seasons();
-        seasons.remove("act1vautochess");
-        if seasons.is_empty() {
+        let mut sources = activity.into_sources();
+        sources.remove("act1vautochess");
+        if sources.is_empty() {
             return Ok(None);
         }
 
-        let mut tree = ModeTree::new(self.mount_id(), self.display_name());
+        let mut mounted_seasons = BTreeMap::new();
+        let mut default_records = Vec::new();
+        let mut version_records = BTreeMap::new();
         let mut operator_names = BTreeMap::new();
-        for (season_id, season) in seasons {
-            let name = table
+
+        for (season_id, source) in sources {
+            if !valid_segment(&season_id) {
+                return Err(format!(
+                    "玩法数据 /stronghold_protocol 包含无效 ID：{season_id:?}。"
+                ));
+            }
+            let base_name = table
                 .basic_info
                 .get(&season_id)
                 .and_then(|info| nonempty(info.name.as_deref()))
                 .unwrap_or(MOUNT_NAME);
-            let season_name = format!("{name} ({season_id})");
-            let mut mount = SeasonMount {
-                relations: relations::Relations::default(),
-                dir: tree.root.add_dir(
-                    &season_id,
-                    &season_name,
-                    metadata.subtitle(&season_id, season.version_id.as_deref()),
-                )?,
-                name: &season_name,
-                records: &mut tree.records,
+            let default_topic = format!("{base_name} ({season_id})");
+            let season_path = format!("/stronghold_protocol/{season_id}");
+
+            let season = match source {
+                SeasonSource::Unversioned(season) => {
+                    let mut mounted = MountedVersion::default();
+                    let mut mount = SeasonMount {
+                        relations: relations::Relations::default(),
+                        version: &mut mounted,
+                        default_path: &season_path,
+                        default_topic: &default_topic,
+                        explicit: None,
+                        is_default: true,
+                        default_records: &mut default_records,
+                        version_records: None,
+                    };
+                    (*season).mount(&mut mount, view, &mut operator_names, &metadata)?;
+                    MountedSeason {
+                        summary: ModeNodeSummary {
+                            path: season_path,
+                            kind: ModeNodeType::Dir,
+                            name: default_topic.clone(),
+                            subtitle: None,
+                            count: Some(mounted.category_count()),
+                        },
+                        default_topic,
+                        content: SeasonContent::Unversioned(mounted),
+                    }
+                }
+                SeasonSource::Versioned(versions) => {
+                    let mut ordered: Vec<_> = versions.into_iter().collect();
+                    ordered.sort_by(|(a, _), (b, _)| compare_version_keys(a, b));
+                    let latest = ordered.len() - 1;
+                    let latest_id = ordered[latest].0.clone();
+                    let versions_path = format!("{season_path}/versions");
+
+                    let mut season_version_records = Vec::new();
+                    let mut mounted_versions = Vec::with_capacity(ordered.len());
+                    let mut by_id = BTreeMap::new();
+
+                    for (index, (version_id, season)) in ordered.into_iter().enumerate() {
+                        if !valid_segment(&version_id) {
+                            return Err(format!(
+                                "玩法数据 {versions_path} 包含无效 ID：{version_id:?}。"
+                            ));
+                        }
+                        let is_default = index == latest;
+                        let version_path = format!("{versions_path}/{version_id}");
+                        let version_topic = format!("{base_name} ({season_id} · {version_id})");
+                        let mut mounted = MountedVersion::default();
+                        let mut records = Vec::new();
+                        let mut mount = SeasonMount {
+                            relations: relations::Relations::default(),
+                            version: &mut mounted,
+                            default_path: &season_path,
+                            default_topic: &default_topic,
+                            explicit: Some((&version_path, &version_topic)),
+                            is_default,
+                            default_records: &mut default_records,
+                            version_records: Some(&mut records),
+                        };
+                        season.mount(&mut mount, view, &mut operator_names, &metadata)?;
+                        records.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                        season_version_records.extend(records);
+
+                        let summary = ModeNodeSummary {
+                            path: version_path,
+                            kind: ModeNodeType::Dir,
+                            name: version_id.clone(),
+                            subtitle: metadata.version_subtitle(
+                                &season_id,
+                                &version_id,
+                                is_default,
+                            ),
+                            count: Some(mounted.category_count()),
+                        };
+                        by_id.insert(version_id, index);
+                        mounted_versions.push(VersionEntry {
+                            summary,
+                            topic: version_topic,
+                            version: mounted,
+                        });
+                    }
+
+                    let default_count = mounted_versions[latest].version.category_count() + 1;
+                    let versions_subtitle = format!(
+                        "共 {} 个版本，默认 {latest_id}。将本目录路径作为 search 的 path_prefix 可跨版本搜索。",
+                        mounted_versions.len()
+                    );
+                    let versions_summary = ModeNodeSummary {
+                        path: versions_path,
+                        kind: ModeNodeType::Dir,
+                        name: "版本".to_owned(),
+                        subtitle: Some(versions_subtitle),
+                        count: Some(mounted_versions.len()),
+                    };
+                    version_records.insert(season_id.clone(), season_version_records);
+                    MountedSeason {
+                        summary: ModeNodeSummary {
+                            path: season_path,
+                            kind: ModeNodeType::Dir,
+                            name: default_topic.clone(),
+                            subtitle: metadata.subtitle(&season_id, Some(&latest_id)),
+                            count: Some(default_count),
+                        },
+                        default_topic,
+                        content: SeasonContent::Versioned {
+                            versions_summary,
+                            versions: mounted_versions,
+                            latest,
+                            by_id,
+                        },
+                    }
+                }
             };
-            season.mount(&mut mount, view, &mut operator_names, &metadata)?;
+            mounted_seasons.insert(season_id, season);
         }
-        tree.records.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        Ok(Some(Arc::new(tree)))
+
+        default_records.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(Some(Arc::new(StrongholdMounted::new(
+            mounted_seasons,
+            default_records,
+            version_records,
+        ))))
     }
 }
 
@@ -96,17 +218,23 @@ struct ActivityBlocks {
     versioned_seasons: Option<BTreeMap<String, BTreeMap<String, Season>>>,
 }
 
+enum SeasonSource {
+    Unversioned(Box<Season>),
+    Versioned(BTreeMap<String, Season>),
+}
+
 impl ActivityBlocks {
-    fn into_seasons(self) -> BTreeMap<String, Season> {
-        let mut merged = self.seasons.unwrap_or_default();
+    fn into_sources(self) -> BTreeMap<String, SeasonSource> {
+        let mut merged: BTreeMap<String, SeasonSource> = self
+            .seasons
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, season)| (id, SeasonSource::Unversioned(Box::new(season))))
+            .collect();
         if let Some(versioned) = self.versioned_seasons {
             for (season_id, versions) in versioned {
-                if let Some((version, mut season)) = versions
-                    .into_iter()
-                    .max_by(|(a, _), (b, _)| compare_version_keys(a, b))
-                {
-                    season.version_id = Some(version);
-                    merged.insert(season_id, season);
+                if !versions.is_empty() {
+                    merged.insert(season_id, SeasonSource::Versioned(versions));
                 }
             }
         }
@@ -132,8 +260,6 @@ fn parse_version_key(key: &str) -> Vec<u32> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Season {
-    #[serde(skip)]
-    version_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     effect_desc_param_data_dict: BTreeMap<String, categories::Parameters>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -205,13 +331,7 @@ impl From<SourceList> for StringList {
     }
 }
 
-type Entry = Box<dyn ModeEntry>;
-
-impl ModeEntry for Entry {
-    fn detail(&self, view: &DataView, summary: &ModeNodeSummary) -> ModeEntryDetail {
-        self.as_ref().detail(view, summary)
-    }
-}
+type Entry = Arc<dyn ModeEntry>;
 
 struct TextEntry<T> {
     fields: T,
@@ -231,9 +351,13 @@ impl<T: Serialize + Send + Sync> ModeEntry for TextEntry<T> {
 
 struct SeasonMount<'a> {
     relations: relations::Relations,
-    dir: &'a mut ModeDirectory<Entry>,
-    name: &'a str,
-    records: &'a mut Vec<ModeSearchRecord>,
+    version: &'a mut MountedVersion,
+    default_path: &'a str,
+    default_topic: &'a str,
+    explicit: Option<(&'a str, &'a str)>,
+    is_default: bool,
+    default_records: &'a mut Vec<ModeSearchRecord>,
+    version_records: Option<&'a mut Vec<ModeSearchRecord>>,
 }
 
 impl SeasonMount<'_> {
@@ -243,14 +367,22 @@ impl SeasonMount<'_> {
         label: &'static str,
         english: &'static str,
     ) -> Result<CategoryMount<'_>, String> {
+        let error_parent = self.explicit.map_or(self.default_path, |(path, _)| path);
+        let category = self
+            .version
+            .add_category(error_parent, id, label, english)?;
         Ok(CategoryMount {
             relations: self.relations.take(id),
-            dir: self.dir.add_dir(id, label, Some(english.into()))?,
+            category,
             id,
             label,
             english,
-            season: self.name,
-            records: self.records,
+            default_path: self.default_path,
+            default_topic: self.default_topic,
+            explicit: self.explicit,
+            is_default: self.is_default,
+            default_records: self.default_records,
+            version_records: self.version_records.as_deref_mut(),
         })
     }
 
@@ -275,12 +407,16 @@ impl SeasonMount<'_> {
 
 struct CategoryMount<'a> {
     relations: relations::CategoryRelations,
-    dir: &'a mut ModeDirectory<Entry>,
+    category: &'a mut MountedCategory,
     id: &'static str,
     label: &'static str,
     english: &'static str,
-    season: &'a str,
-    records: &'a mut Vec<ModeSearchRecord>,
+    default_path: &'a str,
+    default_topic: &'a str,
+    explicit: Option<(&'a str, &'a str)>,
+    is_default: bool,
+    default_records: &'a mut Vec<ModeSearchRecord>,
+    version_records: Option<&'a mut Vec<ModeSearchRecord>>,
 }
 
 impl CategoryMount<'_> {
@@ -302,32 +438,54 @@ impl CategoryMount<'_> {
         terms: Option<&str>,
         entry: impl ModeEntry + 'static,
     ) -> Result<(), String> {
-        let Self {
-            season,
-            label,
-            english,
-            ..
-        } = *self;
         let entry_terms = if name == id {
             name.clone()
         } else {
             format!("{name} {id}")
         };
         let indexed = terms.unwrap_or(&text);
-        let search_text = format!(
-            "{MOUNT_NAME} {season} {label} {entry_terms} {indexed} {season} {MOUNT_NAME} {english}"
+        let label = self.label;
+        let english = self.english;
+        let cat_id = self.id;
+
+        if let (Some((version_path, version_topic)), Some(records)) =
+            (self.explicit, self.version_records.as_deref_mut())
+        {
+            let search_text = format!(
+                "{MOUNT_NAME} {version_topic} {label} {entry_terms} {indexed} {version_topic} {MOUNT_NAME} {english}"
+            );
+            records.push(ModeSearchRecord {
+                path: format!("{version_path}/{cat_id}/{id}"),
+                name: name.clone(),
+                topic: version_topic.to_owned(),
+                category: cat_id,
+                search_text,
+                text: text.clone(),
+            });
+        }
+
+        if self.is_default {
+            let default_topic = self.default_topic;
+            let search_text = format!(
+                "{MOUNT_NAME} {default_topic} {label} {entry_terms} {indexed} {default_topic} {MOUNT_NAME} {english}"
+            );
+            self.default_records.push(ModeSearchRecord {
+                path: format!("{}/{cat_id}/{id}", self.default_path),
+                name: name.clone(),
+                topic: default_topic.to_owned(),
+                category: cat_id,
+                search_text,
+                text,
+            });
+        }
+
+        let error_cat_path = format!(
+            "{}/{cat_id}",
+            self.explicit.map_or(self.default_path, |(path, _)| path)
         );
-        self.records.push(ModeSearchRecord {
-            path: self.dir.child_path(id),
-            name: name.clone(),
-            topic: season.into(),
-            category: self.id,
-            search_text,
-            text,
-        });
-        let entry: Entry = Box::new(entry);
+        let entry: Entry = Arc::new(entry);
         let entry = relations::attach(entry, self.relations.remove(id).unwrap_or_default());
-        self.dir.add_entry(id, name, season.into(), entry)
+        self.category.insert(&error_cat_path, id, name, entry)
     }
 }
 

@@ -698,6 +698,8 @@ mod projection_tests {
             ),
             levels_root: None,
             story_zip: None,
+            excel_zip: None,
+            levels_zip: None,
             datasets,
             database: None,
         }

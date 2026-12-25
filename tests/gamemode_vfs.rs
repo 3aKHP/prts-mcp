@@ -2464,3 +2464,956 @@ async fn notes_and_members_find_their_parent_even_without_story_data() {
         }
     }
 }
+
+fn stronghold_version_fixture(versions: Value, metadata: Value) -> Value {
+    let mut source = stronghold();
+    source["basicInfo"]["act3autochess"] = json!({"name": "卫戍协议:规程"});
+    source["autoChessData"] = metadata;
+    source["activity"]["AUTOCHESS"] = json!({"act3autochess": versions});
+    source
+}
+
+fn version_payload(
+    stage_weight: i64,
+    mode_name: &str,
+    bond_desc: &str,
+    band_hp: i64,
+    extra_trap: bool,
+) -> Value {
+    let mut traps = json!({
+        "equip_a": {
+            "effectId": "equip",
+            "giveBondId": "yanShip",
+            "upgradeChessId": "equip_b",
+            "canFuse": true,
+            "fuseWith": "equip_b",
+            "fuseResult": "equip_c"
+        },
+        "equip_b": {
+            "effectId": "equip",
+            "isGolden": true
+        }
+    });
+    if extra_trap {
+        traps["equip_c"] = json!({"effectId": "equip", "isGolden": true});
+    }
+    json!({
+        "stageDatasDict": {
+            "act3autochess_m01": {"weight": stage_weight, "mode": ["mode_single_1"]}
+        },
+        "modeDataDict": {
+            "mode_single_1": {"name": mode_name}
+        },
+        "bondInfoDict": {
+            "yanShip": {
+                "name": "炎",
+                "desc": bond_desc,
+                "activeCount": 3,
+                "effectId": "bondeffect_yan",
+                "chessIdList": ["shop_a"]
+            }
+        },
+        "bandDataListDict": {
+            "band_bldsk": {"effectId": "strategy", "bandDesc": "策略说明", "totalHp": band_hp}
+        },
+        "effectInfoDataDict": {
+            "strategy": {"effectName": "重点监护"},
+            "equip": {"effectName": "炎国匕首", "effectDesc": "攻击力提升"},
+            "bondeffect_yan": {"effectName": "炎盟约效果", "effectDesc": bond_desc}
+        },
+        "trapChessDataDict": traps,
+        "charShopChessDatas": {
+            "shop_a": {"charId": "char_test", "goldenChessId": "shop_b", "chessLevel": 2}
+        },
+        "charChessDataDict": {
+            "shop_a": {"bondIds": ["yanShip"], "garrisonIds": ["garrison_a"]},
+            "shop_b": {"garrisonIds": ["garrison_a"]}
+        },
+        "garrisonDataDict": {
+            "garrison_a": {"garrisonDesc": format!("{mode_name}驻防效果"), "eventTypeDesc": "作战能力"}
+        }
+    })
+}
+
+#[test]
+fn mode_tool_declarations_document_multiversion_browse_and_search() {
+    let tools = registry();
+    let list_modes = tools.iter().find(|t| t.name == "list_modes").unwrap();
+    assert!(list_modes.declaration["description"]
+        .as_str()
+        .unwrap()
+        .contains("versions/"));
+    let list_path_desc = list_modes.declaration["inputSchema"]["properties"]["path"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(list_path_desc.contains("/versions"));
+
+    let search = tools.iter().find(|t| t.name == "search").unwrap();
+    let search_desc = search.declaration["description"].as_str().unwrap();
+    assert!(search_desc.contains("最新版本"));
+    assert!(search_desc.contains("path_prefix"));
+    let prefix_desc = search.declaration["inputSchema"]["properties"]["path_prefix"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(prefix_desc.contains("最新视图"));
+    assert!(prefix_desc.contains("versions"));
+}
+
+#[tokio::test]
+async fn stronghold_multiversion_views_keep_single_version_and_2_to_1_stability() {
+    let v3_1 = version_payload(40, "初版模式", "炎初版描述", 25, false);
+    let v3_1_1 = version_payload(50, "规程模式", "炎新版描述", 30, true);
+    let meta = json!({
+        "versionInfoDict": {
+            "V3_1": {"versionId": "V3_1", "activityId": "act3autochess", "seasonName": "规程初版", "startTime": 100, "endTime": 200},
+            "V3_1_1": {"versionId": "V3_1_1", "activityId": "act3autochess", "seasonName": "规程修订", "startTime": 201, "endTime": 300}
+        }
+    });
+
+    // Two-version snapshot (V3_1 + V3_1_1)
+    let two_versions =
+        stronghold_version_fixture(json!({"V3_1": v3_1, "V3_1_1": v3_1_1}), meta.clone());
+    let fixture_two = Fixture::new(
+        &[
+            (ACTIVITY_TABLE, &two_versions.to_string()),
+            (CHARACTER_TABLE, r#"{"char_test":{"name":"见行者"}}"#),
+            (
+                STAGE_TABLE,
+                r#"{"stages":{"act3autochess_m01":{"name":"规程一关"}}}"#,
+            ),
+        ],
+        &[],
+    );
+
+    // One-version snapshot after 2 -> 1 reduction (V3_1 removed, V3_1_1 remains)
+    let one_version = stronghold_version_fixture(json!({"V3_1_1": v3_1_1}), meta);
+    let fixture_one = Fixture::new(
+        &[
+            (ACTIVITY_TABLE, &one_version.to_string()),
+            (CHARACTER_TABLE, r#"{"char_test":{"name":"见行者"}}"#),
+        ],
+        &[],
+    );
+
+    for backend in BACKENDS {
+        let app = fixture_two.app(backend);
+
+        // Unversioned AUTOCHESS_SEASON mounts no versions/
+        let act1_dirs = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act1autochess"}),
+        )
+        .await;
+        assert!(!paths(&structured(&act1_dirs)["items"])
+            .contains(&"/stronghold_protocol/act1autochess/versions"));
+        let missing_versions = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act1autochess/versions"}),
+        )
+        .await;
+        assert!(content(&missing_versions).contains("未找到玩法路径"));
+        let unversioned_search = call(
+            &app,
+            "search",
+            json!({"scope": "modes", "pattern": ".", "path_prefix": "/stronghold_protocol/act1autochess/versions"}),
+        )
+        .await;
+        assert_eq!(structured(&unversioned_search)["total"], 0);
+
+        // Two-version season exposes both default categories and versions/
+        let act3_dirs = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess"}),
+        )
+        .await;
+        let act3_items = structured(&act3_dirs)["items"].as_array().unwrap();
+        let versions_dir = act3_items.last().unwrap();
+        assert_eq!(
+            versions_dir["path"],
+            "/stronghold_protocol/act3autochess/versions"
+        );
+        assert_eq!(versions_dir["type"], "dir");
+        assert_eq!(versions_dir["name"], "版本");
+        assert_eq!(versions_dir["count"], 2);
+        assert_eq!(
+            versions_dir["subtitle"],
+            "共 2 个版本，默认 V3_1_1。将本目录路径作为 search 的 path_prefix 可跨版本搜索。"
+        );
+
+        // Listing versions/ with and without trailing slash
+        let versions_list = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/"}),
+        )
+        .await;
+        let v_items = structured(&versions_list)["items"].as_array().unwrap();
+        assert_eq!(
+            paths(&structured(&versions_list)["items"]),
+            [
+                "/stronghold_protocol/act3autochess/versions/V3_1",
+                "/stronghold_protocol/act3autochess/versions/V3_1_1",
+            ]
+        );
+        assert_eq!(v_items[0]["subtitle"], "规程初版 · Unix 100–200");
+        assert_eq!(v_items[1]["subtitle"], "默认 · 规程修订 · Unix 201–300");
+
+        // Listing explicit version directory and its category subdirectory
+        let v3_1_cats = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1"}),
+        )
+        .await;
+        let v3_1_cat_items = structured(&v3_1_cats)["items"].as_array().unwrap();
+        assert_eq!(
+            paths(&structured(&v3_1_cats)["items"]),
+            [
+                "/stronghold_protocol/act3autochess/versions/V3_1/bands",
+                "/stronghold_protocol/act3autochess/versions/V3_1/bonds",
+                "/stronghold_protocol/act3autochess/versions/V3_1/effects",
+                "/stronghold_protocol/act3autochess/versions/V3_1/garrisons",
+                "/stronghold_protocol/act3autochess/versions/V3_1/modes",
+                "/stronghold_protocol/act3autochess/versions/V3_1/operators",
+                "/stronghold_protocol/act3autochess/versions/V3_1/stages",
+                "/stronghold_protocol/act3autochess/versions/V3_1/traps",
+            ]
+        );
+        for item in v3_1_cat_items {
+            assert_eq!(item["type"], "dir");
+            assert!(item["count"].as_u64().unwrap() >= 1);
+        }
+
+        let v3_1_stages = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1/stages"}),
+        )
+        .await;
+        let v3_1_stage_items = structured(&v3_1_stages)["items"].as_array().unwrap();
+        assert_eq!(
+            paths(&structured(&v3_1_stages)["items"]),
+            ["/stronghold_protocol/act3autochess/versions/V3_1/stages/act3autochess_m01"]
+        );
+        assert_eq!(v3_1_stage_items[0]["type"], "entry");
+        assert_eq!(
+            v3_1_stage_items[0]["subtitle"],
+            "卫戍协议:规程 (act3autochess · V3_1)"
+        );
+
+        // Default view and explicit latest view have identical facts, differing only in path/subtitle/internal links
+        for entry_rel in [
+            "stages/act3autochess_m01",
+            "bonds/yanShip",
+            "bands/band_bldsk",
+            "operators/shop_a",
+            "garrisons/garrison_a",
+            "traps/equip_a",
+        ] {
+            let def_path = format!("/stronghold_protocol/act3autochess/{entry_rel}");
+            let exp_path =
+                format!("/stronghold_protocol/act3autochess/versions/V3_1_1/{entry_rel}");
+            let def = call(&app, "get_mode_entry", json!({"path": def_path})).await;
+            let exp = call(&app, "get_mode_entry", json!({"path": exp_path})).await;
+            let def_s = structured(&def);
+            let exp_s = structured(&exp);
+            assert_eq!(def_s["path"], def_path);
+            assert_eq!(exp_s["path"], exp_path);
+            assert_eq!(def_s["subtitle"], "卫戍协议:规程 (act3autochess)");
+            assert_eq!(exp_s["subtitle"], "卫戍协议:规程 (act3autochess · V3_1_1)");
+            assert_eq!(def_s["name"], exp_s["name"]);
+            if entry_rel == "stages/act3autochess_m01" {
+                assert_eq!(def_s["weight"], 50);
+                assert_eq!(exp_s["weight"], 50);
+            } else if entry_rel == "bands/band_bldsk" {
+                assert_eq!(def_s["total_hp"], 30);
+                assert_eq!(exp_s["total_hp"], 30);
+            } else if entry_rel == "bonds/yanShip" {
+                assert_eq!(def_s["desc"], "炎新版描述");
+                assert_eq!(exp_s["desc"], "炎新版描述");
+            }
+        }
+
+        // Cross-version differences & strict relation isolation (V3_1 lacks equip_c; V3_1_1 resolves equip_c)
+        let v1_stage = call(
+            &app,
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1/stages/act3autochess_m01"}),
+        )
+        .await;
+        assert_eq!(structured(&v1_stage)["weight"], 40);
+        assert_eq!(structured(&v1_stage)["modes"][0]["name"], "初版模式");
+        assert_eq!(
+            structured(&v1_stage)["subtitle"],
+            "卫戍协议:规程 (act3autochess · V3_1)"
+        );
+
+        let v1_band = call(
+            &app,
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1/bands/band_bldsk"}),
+        )
+        .await;
+        assert_eq!(structured(&v1_band)["total_hp"], 25);
+
+        let v1_trap = call(
+            &app,
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1/traps/equip_a"}),
+        )
+        .await;
+        let v1_fuse = structured(&v1_trap)["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["relation"] == "fuse_result")
+            .unwrap();
+        assert_eq!(v1_fuse["target_id"], "equip_c");
+        assert!(
+            v1_fuse.get("target").is_none(),
+            "V3_1 must not resolve V3_1_1-only equip_c"
+        );
+
+        let v2_trap = call(
+            &app,
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1_1/traps/equip_a"}),
+        )
+        .await;
+        let v2_fuse = structured(&v2_trap)["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["relation"] == "fuse_result")
+            .unwrap();
+        assert_eq!(
+            v2_fuse["target"]["args"]["path"],
+            "/stronghold_protocol/act3autochess/versions/V3_1_1/traps/equip_c"
+        );
+
+        // Bidirectional links stay closed inside their own view (default, V3_1, V3_1_1)
+        for (base_prefix, should_contain_versions) in [
+            ("/stronghold_protocol/act3autochess", false),
+            ("/stronghold_protocol/act3autochess/versions/V3_1", true),
+            ("/stronghold_protocol/act3autochess/versions/V3_1_1", true),
+        ] {
+            for rel in [
+                "operators/shop_a",
+                "bonds/yanShip",
+                "garrisons/garrison_a",
+                "traps/equip_a",
+            ] {
+                let entry_path = format!("{base_prefix}/{rel}");
+                let res = call(&app, "get_mode_entry", json!({"path": entry_path})).await;
+                let links = structured(&res)["links"].as_array().unwrap();
+                let internal: Vec<_> = links
+                    .iter()
+                    .filter(|l| l["target"]["tool"] == "get_mode_entry")
+                    .collect();
+                assert!(
+                    !internal.is_empty(),
+                    "{entry_path} should have internal mode links"
+                );
+                for link in internal {
+                    let target_path = link["target"]["args"]["path"].as_str().unwrap();
+                    assert!(
+                        target_path.starts_with(&format!("{base_prefix}/")),
+                        "{entry_path} leaked link to {target_path}"
+                    );
+                    assert_eq!(target_path.contains("/versions/"), should_contain_versions);
+                    let target = call(&app, "get_mode_entry", json!({"path": target_path})).await;
+                    assert_eq!(structured(&target)["path"], target_path);
+                }
+            }
+        }
+
+        // Single-version / 2 -> 1 reduction keeps versions/V3_1_1 intact!
+        let app_one = fixture_one.app(backend);
+        let one_dirs = call(
+            &app_one,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess"}),
+        )
+        .await;
+        let one_versions_dir = structured(&one_dirs)["items"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        assert_eq!(
+            one_versions_dir["path"],
+            "/stronghold_protocol/act3autochess/versions"
+        );
+        assert_eq!(one_versions_dir["count"], 1);
+        assert_eq!(
+            one_versions_dir["subtitle"],
+            "共 1 个版本，默认 V3_1_1。将本目录路径作为 search 的 path_prefix 可跨版本搜索。"
+        );
+        let kept = call(
+            &app_one,
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1_1/stages/act3autochess_m01"}),
+        )
+        .await;
+        assert_eq!(structured(&kept)["weight"], 50);
+        let dropped = call(
+            &app_one,
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1/stages/act3autochess_m01"}),
+        )
+        .await;
+        assert!(content(&dropped).contains("未找到玩法路径"));
+    }
+}
+
+#[tokio::test]
+async fn stronghold_versions_numeric_order_prefix_isolation_dedup_and_channels() {
+    let v3_1 = version_payload(10, "一版模式", "炎一版", 21, false);
+    let v3_2 = version_payload(20, "二版模式", "炎二版", 22, false);
+    let v3_10 = version_payload(100, "十版模式", "炎十版", 30, true);
+    let source = stronghold_version_fixture(
+        json!({
+            "V3_10": v3_10,
+            "V3_2": v3_2,
+            "V3_1": v3_1
+        }),
+        json!({}),
+    );
+    let fixture = Fixture::new(
+        &[
+            (ROGUE_TABLE, &roguelike().to_string()),
+            (ACTIVITY_TABLE, &source.to_string()),
+        ],
+        &[],
+    );
+
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+
+        // Numeric ascending order in versions/ (V3_1 < V3_2 < V3_10, NOT lexicographic V3_10 before V3_2)
+        let listed = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess/versions"}),
+        )
+        .await;
+        assert_eq!(
+            paths(&structured(&listed)["items"]),
+            [
+                "/stronghold_protocol/act3autochess/versions/V3_1",
+                "/stronghold_protocol/act3autochess/versions/V3_2",
+                "/stronghold_protocol/act3autochess/versions/V3_10",
+            ]
+        );
+        // Pagination preserves numeric order
+        let page1 = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess/versions", "limit": 2, "offset": 0}),
+        )
+        .await;
+        assert_eq!(structured(&page1)["has_more"], true);
+        assert_eq!(
+            paths(&structured(&page1)["items"]),
+            [
+                "/stronghold_protocol/act3autochess/versions/V3_1",
+                "/stronghold_protocol/act3autochess/versions/V3_2",
+            ]
+        );
+        let page2 = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess/versions", "limit": 2, "offset": 2}),
+        )
+        .await;
+        assert_eq!(structured(&page2)["has_more"], false);
+        assert_eq!(
+            paths(&structured(&page2)["items"]),
+            ["/stronghold_protocol/act3autochess/versions/V3_10"]
+        );
+
+        // Default view follows highest semantic version (V3_10)
+        let def_stage = call(
+            &app,
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act3autochess/stages/act3autochess_m01"}),
+        )
+        .await;
+        assert_eq!(structured(&def_stage)["weight"], 100);
+
+        // Default searches are deduplicated (zero duplicates across all default prefixes)
+        for prefix in [
+            None,
+            Some(""),
+            Some("/"),
+            Some("/stronghold_protocol"),
+            Some("/stronghold_protocol/act3autochess"),
+            Some("/stronghold_protocol/act3autochess/"),
+            Some("/stronghold_protocol/act3autochess/stages"),
+        ] {
+            let mut args = json!({"scope": "modes", "pattern": "act3autochess_m01"});
+            if let Some(p) = prefix {
+                args["path_prefix"] = json!(p);
+            }
+            let res = call(&app, "search", args).await;
+            let data = structured(&res);
+            assert_eq!(data["total"], 1, "{backend}: prefix={prefix:?}");
+            assert_eq!(
+                paths(&data["results"]),
+                ["/stronghold_protocol/act3autochess/stages/act3autochess_m01"]
+            );
+            assert_eq!(data["results"][0]["topic"], "卫戍协议:规程 (act3autochess)");
+        }
+
+        // Old-version-only text does NOT appear in default search
+        let old_in_default = call(
+            &app,
+            "search",
+            json!({"scope": "modes", "pattern": "一版模式", "path_prefix": "/stronghold_protocol/act3autochess"}),
+        )
+        .await;
+        assert_eq!(structured(&old_in_default)["total"], 0);
+
+        // Explicit versions/ prefix searches ALL versions (including latest) in numeric order
+        for prefix in [
+            "/stronghold_protocol/act3autochess/versions",
+            "/stronghold_protocol/act3autochess/versions/",
+            "stronghold_protocol/act3autochess/versions/",
+        ] {
+            let all_v = call(
+                &app,
+                "search",
+                json!({"scope": "modes", "pattern": "act3autochess_m01", "path_prefix": prefix}),
+            )
+            .await;
+            let data = structured(&all_v);
+            assert_eq!(data["total"], 3, "{backend}: prefix={prefix}");
+            assert_eq!(
+                paths(&data["results"]),
+                [
+                    "/stronghold_protocol/act3autochess/versions/V3_1/stages/act3autochess_m01",
+                    "/stronghold_protocol/act3autochess/versions/V3_2/stages/act3autochess_m01",
+                    "/stronghold_protocol/act3autochess/versions/V3_10/stages/act3autochess_m01",
+                ]
+            );
+            assert_eq!(
+                data["results"][0]["topic"],
+                "卫戍协议:规程 (act3autochess · V3_1)"
+            );
+            assert_eq!(
+                data["results"][1]["topic"],
+                "卫戍协议:规程 (act3autochess · V3_2)"
+            );
+            assert_eq!(
+                data["results"][2]["topic"],
+                "卫戍协议:规程 (act3autochess · V3_10)"
+            );
+        }
+
+        // Prefix isolation: V3_1 must NOT match V3_10!
+        for prefix in [
+            "/stronghold_protocol/act3autochess/versions/V3_1",
+            "/stronghold_protocol/act3autochess/versions/V3_1/",
+            "/stronghold_protocol/act3autochess/versions/V3_1/stages",
+        ] {
+            let only_v1 = call(
+                &app,
+                "search",
+                json!({"scope": "modes", "pattern": "act3autochess_m01", "path_prefix": prefix}),
+            )
+            .await;
+            assert_eq!(structured(&only_v1)["total"], 1);
+            assert_eq!(
+                paths(&structured(&only_v1)["results"]),
+                ["/stronghold_protocol/act3autochess/versions/V3_1/stages/act3autochess_m01"]
+            );
+        }
+
+        // max_results=1 filters before truncation on both default and explicit version searches
+        let max_def = call(
+            &app,
+            "search",
+            json!({
+                "scope": "modes",
+                "pattern": "act3autochess_m01",
+                "path_prefix": "/stronghold_protocol/act3autochess",
+                "max_results": 1
+            }),
+        )
+        .await;
+        assert_eq!(structured(&max_def)["total"], 1);
+        assert_eq!(
+            paths(&structured(&max_def)["results"]),
+            ["/stronghold_protocol/act3autochess/stages/act3autochess_m01"]
+        );
+
+        let max_ver = call(
+            &app,
+            "search",
+            json!({
+                "scope": "modes",
+                "pattern": "act3autochess_m01",
+                "path_prefix": "/stronghold_protocol/act3autochess/versions",
+                "max_results": 1
+            }),
+        )
+        .await;
+        assert_eq!(structured(&max_ver)["total"], 1);
+        assert_eq!(
+            paths(&structured(&max_ver)["results"]),
+            ["/stronghold_protocol/act3autochess/versions/V3_1/stages/act3autochess_m01"]
+        );
+
+        // Non-first version with max_results=1 proves prefix filtering runs before truncation
+        let max_ver_second = call(
+            &app,
+            "search",
+            json!({
+                "scope": "modes",
+                "pattern": "act3autochess_m01",
+                "path_prefix": "/stronghold_protocol/act3autochess/versions/V3_2",
+                "max_results": 1
+            }),
+        )
+        .await;
+        assert_eq!(structured(&max_ver_second)["total"], 1);
+        assert_eq!(
+            paths(&structured(&max_ver_second)["results"]),
+            ["/stronghold_protocol/act3autochess/versions/V3_2/stages/act3autochess_m01"]
+        );
+
+        // Output channels (content, structured, both) preserve version identity
+        let list_outcome = dispatch(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess/versions"}),
+        )
+        .await;
+        let lc = list_outcome.render(OutputChannel::Content);
+        assert!(lc.get("structuredContent").is_none());
+        assert!(content(&lc).contains("V3_10"));
+        let ls = list_outcome.render(OutputChannel::Structured);
+        assert_eq!(
+            content(&ls),
+            "（结构化结果共 3 条，详见 structuredContent）"
+        );
+        assert_eq!(
+            paths(&structured(&ls)["items"]),
+            [
+                "/stronghold_protocol/act3autochess/versions/V3_1",
+                "/stronghold_protocol/act3autochess/versions/V3_2",
+                "/stronghold_protocol/act3autochess/versions/V3_10",
+            ]
+        );
+        let lb = list_outcome.render(OutputChannel::Both);
+        assert!(content(&lb).contains("V3_10"));
+        assert_eq!(structured(&lb)["total"], 3);
+
+        let entry_outcome = dispatch(
+            &app,
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_2/stages/act3autochess_m01"}),
+        )
+        .await;
+        let c_only = entry_outcome.render(OutputChannel::Content);
+        assert!(c_only.get("structuredContent").is_none());
+        assert!(content(&c_only).contains("卫戍协议:规程 (act3autochess · V3_2)"));
+        let s_only = entry_outcome.render(OutputChannel::Structured);
+        assert!(content(&s_only).contains("详见 structuredContent"));
+        assert_eq!(
+            structured(&s_only)["subtitle"],
+            "卫戍协议:规程 (act3autochess · V3_2)"
+        );
+        let both = entry_outcome.render(OutputChannel::Both);
+        assert!(content(&both).contains("卫戍协议:规程 (act3autochess · V3_2)"));
+        assert_eq!(
+            structured(&both)["subtitle"],
+            "卫戍协议:规程 (act3autochess · V3_2)"
+        );
+
+        let search_outcome = dispatch(
+            &app,
+            "search",
+            json!({
+                "scope": "modes",
+                "pattern": "V3_2.*act3autochess_m01",
+                "path_prefix": "/stronghold_protocol/act3autochess/versions"
+            }),
+        )
+        .await;
+        let sc = search_outcome.render(OutputChannel::Content);
+        assert!(sc.get("structuredContent").is_none());
+        assert!(content(&sc).contains("卫戍协议:规程 (act3autochess · V3_2)"));
+        let ss = search_outcome.render(OutputChannel::Structured);
+        assert_eq!(
+            content(&ss),
+            "（结构化结果共 1 条，详见 structuredContent）"
+        );
+        assert_eq!(
+            structured(&ss)["results"][0]["topic"],
+            "卫戍协议:规程 (act3autochess · V3_2)"
+        );
+        let sb = search_outcome.render(OutputChannel::Both);
+        assert!(content(&sb).contains("卫戍协议:规程 (act3autochess · V3_2)"));
+        assert_eq!(
+            structured(&sb)["results"][0]["topic"],
+            "卫戍协议:规程 (act3autochess · V3_2)"
+        );
+
+        // Dir vs entry and invalid path errors under versions/
+        for dir_path in [
+            "/stronghold_protocol/act3autochess/versions",
+            "/stronghold_protocol/act3autochess/versions/V3_1",
+            "/stronghold_protocol/act3autochess/versions/V3_1/stages",
+        ] {
+            let as_entry = call(&app, "get_mode_entry", json!({"path": dir_path})).await;
+            assert!(
+                content(&as_entry).contains("请使用 list_modes"),
+                "{dir_path}"
+            );
+        }
+        let leaf_as_dir = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1/stages/act3autochess_m01"}),
+        )
+        .await;
+        assert!(content(&leaf_as_dir).contains("请使用 get_mode_entry"));
+        for bad_path in [
+            "/stronghold_protocol/act3autochess/versions/../stages",
+            "/stronghold_protocol/act3autochess/versions//V3_1",
+            "/stronghold_protocol/act3autochess/versions/V3_1/stages/act3autochess_m01/extra",
+            "/stronghold_protocol/act3autochess/versions/V9_9",
+        ] {
+            let res = call(&app, "list_modes", json!({"path": bad_path})).await;
+            assert!(
+                content(&res).contains("玩法路径无效") || content(&res).contains("未找到玩法路径"),
+                "{bad_path}: {}",
+                content(&res)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stronghold_override_empty_collections_and_mismatched_version_metadata() {
+    let table = json!({
+        "basicInfo": {
+            "act_override": {"name": "卫戍协议:覆盖"},
+            "act_keep_legacy": {"name": "卫戍协议:旧版"},
+            "act_empty_version": {"name": "卫戍协议:空版本"}
+        },
+        "autoChessData": {
+            "versionInfoDict": {
+                "V3_1": {"versionId": "V3_1", "activityId": "wrong_act", "seasonName": "错误活动", "startTime": 1, "endTime": 2},
+                "V3_2": {"versionId": "V3_9", "activityId": "act_override", "seasonName": "错误版本", "startTime": 3, "endTime": 4},
+                "custom-beta": {"versionId": null, "activityId": "act_override", "seasonName": "空版本字段", "startTime": 5, "endTime": 6}
+            }
+        },
+        "activity": {
+            "AUTOCHESS_SEASON": {
+                "act_override": {
+                    "stageDatasDict": {"legacy_m01": {"weight": 1, "mode": []}}
+                },
+                "act_keep_legacy": {
+                    "stageDatasDict": {"keep_m01": {"weight": 2, "mode": []}}
+                }
+            },
+            "AUTOCHESS": {
+                "act_override": {
+                    "V3_1": {"stageDatasDict": {"v1_m01": {"weight": 11, "mode": []}}},
+                    "V3_2": {"stageDatasDict": {"v2_m01": {"weight": 22, "mode": []}}},
+                    "custom-beta": {}
+                },
+                "act_keep_legacy": {},
+                "act_empty_map": {},
+                "act_empty_version": {
+                    "V1_0": {}
+                }
+            }
+        }
+    });
+    let fixture = Fixture::new(&[(ACTIVITY_TABLE, &table.to_string())], &[]);
+
+    for backend in BACKENDS {
+        let app = fixture.app(backend);
+        let seasons = call(&app, "list_modes", json!({"path": "/stronghold_protocol"})).await;
+        // act_empty_map is silently omitted (never fabricates a version)
+        assert_eq!(
+            paths(&structured(&seasons)["items"]),
+            [
+                "/stronghold_protocol/act_empty_version",
+                "/stronghold_protocol/act_keep_legacy",
+                "/stronghold_protocol/act_override",
+            ]
+        );
+
+        // Non-empty AUTOCHESS overrides AUTOCHESS_SEASON for act_override
+        let overridden = call(
+            &app,
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act_override/stages/v2_m01"}),
+        )
+        .await;
+        assert_eq!(structured(&overridden)["weight"], 22);
+        let legacy_gone = call(
+            &app,
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act_override/stages/legacy_m01"}),
+        )
+        .await;
+        assert!(content(&legacy_gone).contains("未找到玩法路径"));
+
+        // Mismatched versionInfoDict metadata is ignored (no leaked seasonName or Unix timestamps)
+        let override_summary = structured(&seasons)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["path"] == "/stronghold_protocol/act_override")
+            .unwrap();
+        assert_eq!(override_summary["subtitle"], "V3_2");
+        let override_versions = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act_override/versions"}),
+        )
+        .await;
+        let v_items = structured(&override_versions)["items"].as_array().unwrap();
+        // Valid non-standard key `custom-beta` is accepted and has empty categories
+        assert_eq!(v_items.len(), 3);
+        let beta = v_items.iter().find(|i| i["name"] == "custom-beta").unwrap();
+        assert!(beta.get("subtitle").is_none());
+        assert_eq!(beta["count"], 0);
+        let v1 = v_items.iter().find(|i| i["name"] == "V3_1").unwrap();
+        assert!(v1.get("subtitle").is_none());
+        let v2 = v_items.iter().find(|i| i["name"] == "V3_2").unwrap();
+        assert_eq!(v2["subtitle"], "默认");
+
+        // Empty AUTOCHESS[act_keep_legacy] does NOT overwrite AUTOCHESS_SEASON[act_keep_legacy]
+        let kept = call(
+            &app,
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act_keep_legacy/stages/keep_m01"}),
+        )
+        .await;
+        assert_eq!(structured(&kept)["weight"], 2);
+        let no_versions = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act_keep_legacy/versions"}),
+        )
+        .await;
+        assert!(content(&no_versions).contains("未找到玩法路径"));
+
+        // Valid empty version skips all empty categories and keeps only versions/
+        let empty_season = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act_empty_version"}),
+        )
+        .await;
+        assert_eq!(
+            paths(&structured(&empty_season)["items"]),
+            ["/stronghold_protocol/act_empty_version/versions"]
+        );
+        let empty_v1 = call(
+            &app,
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act_empty_version/versions/V1_0"}),
+        )
+        .await;
+        assert_eq!(structured(&empty_v1)["items"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn stronghold_corrupt_or_invalid_version_isolates_fault_from_healthy_provider() {
+    let corrupt_payload = json!({
+        "activity": {
+            "AUTOCHESS": {
+                "act3autochess": {
+                    "V3_1": {"stageDatasDict": []},
+                    "V3_1_1": {"stageDatasDict": {"m01": {"weight": 50, "mode": []}}}
+                }
+            }
+        }
+    });
+    let invalid_version_id = json!({
+        "activity": {
+            "AUTOCHESS": {
+                "act3autochess": {
+                    "../evil": {"stageDatasDict": {"m01": {"weight": 10, "mode": []}}},
+                    "V3_1_1": {"stageDatasDict": {"m01": {"weight": 50, "mode": []}}}
+                }
+            }
+        }
+    });
+
+    for (source, expected_err) in [
+        (corrupt_payload, "JSON parse failure"),
+        (invalid_version_id, "包含无效 ID"),
+    ] {
+        let fixture = Fixture::new(
+            &[
+                (ROGUE_TABLE, &roguelike().to_string()),
+                (ACTIVITY_TABLE, &source.to_string()),
+            ],
+            &[],
+        );
+        for backend in BACKENDS {
+            let app = fixture.app(backend);
+            // Root listing keeps healthy Integrated Strategies provider and exposes warning
+            let root = call(&app, "list_modes", json!({})).await;
+            assert!(content(&root).contains("警告"));
+            assert_eq!(
+                paths(&structured(&root)["items"]),
+                ["/integrated_strategies"]
+            );
+            let errors = structured(&root)["errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0]["path"], "/stronghold_protocol");
+            assert!(errors[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected_err));
+
+            // Global search still returns healthy provider results + warning
+            let global_search = call(
+                &app,
+                "search",
+                json!({"scope": "modes", "pattern": "残破合影"}),
+            )
+            .await;
+            assert_eq!(structured(&global_search)["total"], 2);
+            assert_eq!(structured(&global_search)["errors"], json!(errors));
+
+            // Direct access to broken stronghold mount or its versions returns explicit error
+            for (tool, args) in [
+                ("list_modes", json!({"path": "/stronghold_protocol"})),
+                (
+                    "list_modes",
+                    json!({"path": "/stronghold_protocol/act3autochess/versions"}),
+                ),
+                (
+                    "get_mode_entry",
+                    json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1_1/stages/m01"}),
+                ),
+                (
+                    "search",
+                    json!({"scope": "modes", "path_prefix": "/stronghold_protocol/act3autochess/versions", "pattern": "m01"}),
+                ),
+            ] {
+                let direct = call(&app, tool, args).await;
+                assert!(direct.get("structuredContent").is_none());
+                assert!(
+                    content(&direct).contains(expected_err),
+                    "{tool}: {}",
+                    content(&direct)
+                );
+            }
+        }
+    }
+}

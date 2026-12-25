@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use prts_mcp_rust::sync::{activation, datasets, validation};
+use prts_mcp_rust::sync::{datasets, validation};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -135,14 +135,16 @@ fn prepare(pin_path: &Path, downloads: &Path, dest: &Path) -> Result<()> {
         "levels": check_json_entries(&levels)?,
         "story": check_json_entries(&story)?,
     });
-    fs::create_dir_all(dest)?;
-    activation::safe_extract_zip(&excel, &dest.join("gamedata"))?;
-    activation::safe_extract_zip(&levels, &dest.join("gamedata-levels"))?;
+    fs::create_dir_all(dest.join("gamedata"))?;
+    fs::create_dir_all(dest.join("gamedata-levels"))?;
     fs::create_dir_all(dest.join("storyjson"))?;
-    fs::copy(story, dest.join("storyjson/zh_CN.zip"))?;
+    fs::copy(&excel, dest.join("gamedata/zh_CN-excel.zip"))?;
+    fs::copy(&levels, dest.join("gamedata-levels/zh_CN-levels.zip"))?;
+    fs::copy(&story, dest.join("storyjson/zh_CN.zip"))?;
     fs::copy(downloads.join("manifest.json"), dest.join("manifest.json"))?;
     let receipt = json!({
-        "schema": "prts-mcp-bundle/v1",
+        "schema": "prts-mcp-bundle/v2",
+        "layout": "archives",
         "productVersion": prts_mcp_rust::SERVER_VERSION,
         "repo": text(&pin, "repo")?,
         "releaseTag": text(&pin, "release_tag")?,
@@ -231,6 +233,139 @@ mod tests {
             Ok(())
         })();
         fs::remove_file(path)?;
+        result
+    }
+
+    #[test]
+    fn prepare_packages_unextracted_archives_with_v2_bundle_and_five_line_checksums() -> Result<()>
+    {
+        let root = std::env::temp_dir().join(format!("prts-pkg-{}", uuid::Uuid::new_v4()));
+        let downloads = root.join("downloads");
+        let dest = root.join("bundle");
+        fs::create_dir_all(&downloads)?;
+
+        let result = (|| -> Result<()> {
+            let write_zip = |path: &Path, entries: &[(&str, &[u8])]| -> Result<()> {
+                let mut zip = zip::ZipWriter::new(fs::File::create(path)?);
+                let options = SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                for (name, bytes) in entries {
+                    zip.start_file(*name, options)?;
+                    zip.write_all(bytes)?;
+                }
+                zip.finish()?;
+                Ok(())
+            };
+
+            let excel_req = datasets::gamedata_excel().required_files;
+            let excel_entries: Vec<(&str, &[u8])> =
+                excel_req.iter().map(|f| (f.as_str(), &b"{}"[..])).collect();
+            let excel_path = downloads.join("zh_CN-excel.zip");
+            write_zip(&excel_path, &excel_entries)?;
+
+            let levels_req = datasets::gamedata_levels().required_files;
+            let levels_entries: Vec<(&str, &[u8])> = levels_req
+                .iter()
+                .map(|f| (f.as_str(), &b"{}"[..]))
+                .collect();
+            let levels_path = downloads.join("zh_CN-levels.zip");
+            write_zip(&levels_path, &levels_entries)?;
+
+            let story_path = downloads.join("zh_CN.zip");
+            write_zip(
+                &story_path,
+                &[
+                    (
+                        "zh_CN/gamedata/excel/story_review_table.json",
+                        br#"{"ev1":{"infoUnlockDatas":[{"storyTxt":"ev1_1"}]}}"#,
+                    ),
+                    ("zh_CN/storyinfo.json", b"{}"),
+                    ("zh_CN/gamedata/story/ev1_1.json", b"{}"),
+                ],
+            )?;
+
+            let asset_meta = |name: &str| -> Result<(u64, String)> {
+                let p = downloads.join(name);
+                Ok((fs::metadata(&p)?.len(), hash(&p)?))
+            };
+            let (excel_len, excel_sha) = asset_meta("zh_CN-excel.zip")?;
+            let (levels_len, levels_sha) = asset_meta("zh_CN-levels.zip")?;
+            let (story_len, story_sha) = asset_meta("zh_CN.zip")?;
+
+            let manifest = json!({
+                "contractVersion": "prts-mcp-data/v1",
+                "source": { "versionId": "test-ver-1" },
+                "assets": {
+                    "zh_CN-excel.zip": { "size": excel_len, "sha256": excel_sha },
+                    "zh_CN-levels.zip": { "size": levels_len, "sha256": levels_sha },
+                    "zh_CN.zip": { "size": story_len, "sha256": story_sha },
+                }
+            });
+            let manifest_path = downloads.join("manifest.json");
+            fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+            let (manifest_len, manifest_sha) = asset_meta("manifest.json")?;
+
+            let pin = json!({
+                "repo": "3aKHP/arknights-data-pipeline",
+                "release_tag": "datarev-test",
+                "source_version": "test-ver-1",
+                "assets": [
+                    { "name": "manifest.json", "bytes": manifest_len, "sha256": manifest_sha },
+                    { "name": "zh_CN-excel.zip", "bytes": excel_len, "sha256": excel_sha },
+                    { "name": "zh_CN-levels.zip", "bytes": levels_len, "sha256": levels_sha },
+                    { "name": "zh_CN.zip", "bytes": story_len, "sha256": story_sha },
+                ]
+            });
+            let pin_path = root.join("data-release.json");
+            fs::write(&pin_path, serde_json::to_string_pretty(&pin)?)?;
+
+            prepare(&pin_path, &downloads, &dest)?;
+
+            // Archives copied verbatim, no extracted JSON files under gamedata/ or gamedata-levels/.
+            assert_eq!(
+                fs::read(dest.join("gamedata/zh_CN-excel.zip"))?,
+                fs::read(&excel_path)?
+            );
+            assert_eq!(
+                fs::read(dest.join("gamedata-levels/zh_CN-levels.zip"))?,
+                fs::read(&levels_path)?
+            );
+            assert_eq!(
+                fs::read(dest.join("storyjson/zh_CN.zip"))?,
+                fs::read(&story_path)?
+            );
+            assert_eq!(fs::read_dir(dest.join("gamedata"))?.count(), 1);
+            assert_eq!(fs::read_dir(dest.join("gamedata-levels"))?.count(), 1);
+
+            let bundle: Value = serde_json::from_slice(&fs::read(dest.join("BUNDLE.json"))?)?;
+            assert_eq!(bundle["schema"], "prts-mcp-bundle/v2");
+            assert_eq!(bundle["layout"], "archives");
+            assert_eq!(bundle["productVersion"], prts_mcp_rust::SERVER_VERSION);
+            assert_eq!(bundle["repo"], "3aKHP/arknights-data-pipeline");
+            assert_eq!(bundle["releaseTag"], "datarev-test");
+            assert_eq!(bundle["sourceVersion"], "test-ver-1");
+            assert_eq!(bundle["validatedJsonEntries"]["excel"], excel_req.len());
+            assert_eq!(bundle["validatedJsonEntries"]["levels"], levels_req.len());
+            assert_eq!(bundle["validatedJsonEntries"]["story"], 3);
+
+            let sums = fs::read_to_string(dest.join("SHA256SUMS"))?;
+            let lines: Vec<_> = sums.lines().collect();
+            assert_eq!(lines.len(), 5, "expected 5 SHA256SUMS entries: {sums}");
+            let expected_paths = [
+                "BUNDLE.json",
+                "gamedata-levels/zh_CN-levels.zip",
+                "gamedata/zh_CN-excel.zip",
+                "manifest.json",
+                "storyjson/zh_CN.zip",
+            ];
+            for (line, expected_rel) in lines.iter().zip(expected_paths.iter()) {
+                let (digest, rel) = line.split_once("  ").expect("sha256sum format");
+                assert_eq!(rel, *expected_rel);
+                assert_eq!(digest, hash(&dest.join(rel))?);
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&root);
         result
     }
 }

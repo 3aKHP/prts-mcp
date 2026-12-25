@@ -31,4 +31,6 @@ const native = process.argv[2] ? await import('../native/common.mjs') : null;
 rmSync(output, { recursive: true, force: true });
 if (native) run(join(native.release, 'examples', `package_data${native.suffix}`), args, { stdio: 'inherit' });
 else run('cargo', ['run', '--locked', '--release', '--example', 'package_data', '--', ...args], { stdio: 'inherit' });
-if (readJson(join(output, 'BUNDLE.json')).productVersion !== version) throw new Error('Bundle product version mismatch');
+const bundle = readJson(join(output, 'BUNDLE.json'));
+if (bundle.schema !== 'prts-mcp-bundle/v2' || bundle.layout !== 'archives') throw new Error('Bundle schema/layout mismatch');
+if (bundle.productVersion !== version) throw new Error('Bundle product version mismatch');
