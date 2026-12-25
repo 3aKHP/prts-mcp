@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { basename } from 'node:path';
 import { test } from 'node:test';
-import { releasePolicy, verifyVersion, verifyNpmEvidence, verifyDockerEvidence, zipMemberPattern } from './common.mjs';
+import { pin, releasePolicy, verifyBundle, verifyVersion, verifyNpmEvidence, verifyDockerEvidence, zipMemberPattern } from './common.mjs';
 import {
   DEFAULT_READBACK_DELAYS_MS,
   DockerReadbackError,
@@ -27,6 +27,20 @@ test('ZIP metadata lookup handles Windows separators and rejects missing or dupl
   assert.throws(()=>zipMemberPattern(['data/BUNDLE.json','data\\BUNDLE.json'],'data/BUNDLE.json'));
 });
 test('Cargo product version stays locked',()=>verifyVersion());
+test('bundle verification enforces prts-mcp-bundle/v2 archives layout',()=>{
+  const valid = {
+    schema: 'prts-mcp-bundle/v2',
+    layout: 'archives',
+    productVersion: '3.3.1-dev.0',
+    repo: pin.repo,
+    releaseTag: pin.release_tag,
+    sourceVersion: pin.source_version,
+    assets: pin.assets,
+  };
+  verifyBundle(valid, '3.3.1-dev.0');
+  assert.throws(()=>verifyBundle({ ...valid, schema: 'prts-mcp-bundle/v1' }, '3.3.1-dev.0'));
+  assert.throws(()=>verifyBundle({ ...valid, layout: 'extracted' }, '3.3.1-dev.0'));
+});
 test('candidate releases cannot advance stable channels',()=>{
   const p=releasePolicy('3.0.0-alpha.1','refs/tags/v3.0.0-alpha.1');
   assert.equal(p.npmTag,'next');assert.equal(p.githubLatest,false);assert.deepEqual(p.dockerTags,['3.0.0-alpha.1','next']);

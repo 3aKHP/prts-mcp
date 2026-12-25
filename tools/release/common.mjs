@@ -30,7 +30,8 @@ export function releasePolicy(product, ref, { repository: repo = repository, sta
     dockerTags: prerelease ? [product, 'next'] : [product, '3', 'latest'], githubLatest: !prerelease };
 }
 export function verifyBundle(bundle, product = version) {
-  assert.equal(bundle.schema, 'prts-mcp-bundle/v1');
+  assert.equal(bundle.schema, 'prts-mcp-bundle/v2');
+  assert.equal(bundle.layout, 'archives');
   assert.equal(bundle.productVersion, product);assert.equal(bundle.repo, pin.repo);
   assert.equal(bundle.releaseTag, pin.release_tag);assert.equal(bundle.sourceVersion, pin.source_version);
   assert.deepEqual(bundle.assets, pin.assets, 'Candidate data pin mismatch');

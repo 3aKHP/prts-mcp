@@ -5,6 +5,7 @@
 //! entry wins; a primary entry that exists but fails to parse is an error and
 //! never silently falls back).
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -53,16 +54,186 @@ fn normalize_path(path: &str) -> Result<String, StoreError> {
     Ok(parts.join("/"))
 }
 
+/// Upper bound for a single decompressed JSON entry read from a ZIP archive.
+/// Generously exceeds the full unpacked gamedata excel table set (~104 MB)
+/// while bounding memory against malformed archives or ZIP bombs.
+pub(crate) const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+
+fn normalize_zip_member_name(name: &str) -> Result<String, StoreError> {
+    if name.contains('\0') {
+        return Err(StoreError::UnsafePath(name.to_string()));
+    }
+    let normalized = name.replace('\\', "/");
+    if normalized.is_empty() || normalized.starts_with('/') {
+        return Err(StoreError::UnsafePath(name.to_string()));
+    }
+    let mut parts = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(StoreError::UnsafePath(name.to_string()));
+        }
+        parts.push(part);
+    }
+    Ok(parts.join("/"))
+}
+
+fn normalize_zip_prefix(prefix: &str) -> String {
+    let trimmed = prefix.replace('\\', "/");
+    let trimmed = trimmed.trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+fn zip_entry_key(prefix: &str, normalized_rel: &str) -> String {
+    if prefix.is_empty() {
+        normalized_rel.to_string()
+    } else if normalized_rel.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}{normalized_rel}")
+    }
+}
+
+/// Shared read-only ZIP archive backend cached at generation (`DataView`) scope.
+///
+/// The central directory is parsed once on `open()` into an immutable entry-index
+/// map so `exists()` / `has_all()` are lock-free O(1) lookups and repeated
+/// `DirectoryStore` handles share a single opened archive without reparsing the
+/// central directory or writing any sidecar/temp files.
+pub struct ZipDirectoryBackend {
+    path: PathBuf,
+    entries: HashMap<String, usize>,
+    archive: Mutex<ZipArchive<std::fs::File>>,
+}
+
+impl ZipDirectoryBackend {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let path = path.into();
+        let file = std::fs::File::open(&path).map_err(StoreError::Io)?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        if !archive.is_empty() {
+            // Probe index 0 with header consistency enabled so `zip`'s own
+            // `has_duplicate_names` flag rejects raw exact duplicate central
+            // directory entries before IndexMap deduplication hides them.
+            archive
+                .by_index_with_options(
+                    0,
+                    zip::read::ZipReadOptions::new().enforce_header_consistency(true),
+                )
+                .map_err(|e| {
+                    StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        e.to_string(),
+                    ))
+                })?;
+        }
+        let mut entries = HashMap::with_capacity(archive.len());
+        for index in 0..archive.len() {
+            let entry = archive
+                .by_index_data(index)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry
+                .name()
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            let normalized = normalize_zip_member_name(&name)?;
+            if entries.insert(normalized, index).is_some() {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Duplicate ZIP entry: {name}"),
+                )));
+            }
+        }
+        Ok(Self {
+            path,
+            entries,
+            archive: Mutex::new(archive),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn exists(&self, entry_name: &str) -> bool {
+        self.entries.contains_key(entry_name)
+    }
+
+    pub fn has_all(&self, required: &[&str]) -> bool {
+        required.iter().all(|name| self.entries.contains_key(*name))
+    }
+
+    pub fn read_to_string(
+        &self,
+        entry_name: &str,
+        display_path: &str,
+    ) -> Result<String, StoreError> {
+        self.read_to_string_with_limit(entry_name, display_path, MAX_ZIP_ENTRY_BYTES)
+    }
+
+    fn read_to_string_with_limit(
+        &self,
+        entry_name: &str,
+        display_path: &str,
+        max_bytes: u64,
+    ) -> Result<String, StoreError> {
+        let &index = self
+            .entries
+            .get(entry_name)
+            .ok_or_else(|| StoreError::NotFound(display_path.to_string()))?;
+        let mut bytes = Vec::new();
+        {
+            let mut archive = self.archive.lock().map_err(|_| {
+                StoreError::Io(std::io::Error::other("ZipDirectoryBackend lock poisoned"))
+            })?;
+            let entry = archive
+                .by_index_with_options(
+                    index,
+                    zip::read::ZipReadOptions::new().enforce_header_consistency(true),
+                )
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            bytes.reserve(entry.size().min(max_bytes).min(16 * 1024 * 1024) as usize);
+            let mut limited = entry.take(max_bytes.saturating_add(1));
+            limited.read_to_end(&mut bytes).map_err(StoreError::Io)?;
+        }
+        if bytes.len() as u64 > max_bytes {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Dataset zip entry exceeds {max_bytes}-byte limit: {display_path}"),
+            )));
+        }
+        String::from_utf8(bytes).map_err(|e| StoreError::Io(std::io::Error::other(e)))
+    }
+}
+
+enum DirectoryBackend {
+    Fs,
+    Database {
+        database: Arc<super::sqlite::GameDb>,
+        namespace: &'static str,
+    },
+    Zip {
+        archive: Arc<ZipDirectoryBackend>,
+        prefix: String,
+    },
+}
+
 pub struct DirectoryStore {
     root: PathBuf,
-    database: Option<(Arc<super::sqlite::GameDb>, &'static str)>,
+    backend: DirectoryBackend,
 }
 
 impl DirectoryStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            database: None,
+            backend: DirectoryBackend::Fs,
         }
     }
 
@@ -73,12 +244,62 @@ impl DirectoryStore {
     ) -> Self {
         Self {
             root,
-            database: Some((database, namespace)),
+            backend: DirectoryBackend::Database {
+                database,
+                namespace,
+            },
         }
+    }
+
+    pub fn from_zip_backend(
+        root: PathBuf,
+        archive: Arc<ZipDirectoryBackend>,
+        prefix: &str,
+    ) -> Self {
+        Self {
+            root,
+            backend: DirectoryBackend::Zip {
+                archive,
+                prefix: normalize_zip_prefix(prefix),
+            },
+        }
+    }
+
+    pub fn zip_archive(path: impl Into<PathBuf>, prefix: &str) -> Result<Self, StoreError> {
+        let path = path.into();
+        let archive = Arc::new(ZipDirectoryBackend::open(&path)?);
+        Ok(Self::from_zip_backend(path, archive, prefix))
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn read_text(&self, path: &str) -> Result<String, StoreError> {
+        match &self.backend {
+            DirectoryBackend::Fs => {
+                let target = self.resolve(path)?;
+                std::fs::read_to_string(&target).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => StoreError::NotFound(path.to_string()),
+                    _ => StoreError::Io(e),
+                })
+            }
+            DirectoryBackend::Database {
+                database,
+                namespace,
+            } => {
+                let normalized = normalize_path(path)?;
+                let bytes = database
+                    .raw(namespace, &normalized)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
+                String::from_utf8(bytes).map_err(|e| StoreError::Io(std::io::Error::other(e)))
+            }
+            DirectoryBackend::Zip { archive, prefix } => {
+                let normalized = normalize_path(path)?;
+                let key = zip_entry_key(prefix, &normalized);
+                archive.read_to_string(&key, path)
+            }
+        }
     }
 
     /// Deserialize domain-owned data without first retaining a complete Value tree.
@@ -86,18 +307,7 @@ impl DirectoryStore {
         &self,
         path: &str,
     ) -> Result<T, StoreError> {
-        if let Some(result) = self.sqlite_read(path) {
-            let text = result?;
-            return serde_json::from_str(&text).map_err(|e| StoreError::BadJson {
-                path: path.into(),
-                message: e.to_string(),
-            });
-        }
-        let target = self.resolve(path)?;
-        let text = std::fs::read_to_string(&target).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => StoreError::NotFound(path.to_string()),
-            _ => StoreError::Io(e),
-        })?;
+        let text = self.read_text(path)?;
         serde_json::from_str(&text).map_err(|e| StoreError::BadJson {
             path: path.to_string(),
             message: e.to_string(),
@@ -110,20 +320,7 @@ impl DirectoryStore {
         path: &str,
         projection: super::projection::Projection,
     ) -> Result<Value, StoreError> {
-        if let Some(result) = self.sqlite_read(path) {
-            let text = result?;
-            return super::projection::from_str(&text, projection).map_err(|e| {
-                StoreError::BadJson {
-                    path: path.into(),
-                    message: e.to_string(),
-                }
-            });
-        }
-        let target = self.resolve(path)?;
-        let text = std::fs::read_to_string(&target).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => StoreError::NotFound(path.to_string()),
-            _ => StoreError::Io(e),
-        })?;
+        let text = self.read_text(path)?;
         super::projection::from_str(&text, projection).map_err(|e| StoreError::BadJson {
             path: path.to_string(),
             message: e.to_string(),
@@ -136,33 +333,11 @@ impl DirectoryStore {
         path: &str,
         projection: super::projection::Projection,
     ) -> Result<super::frozen::FrozenValue, StoreError> {
-        if let Some(result) = self.sqlite_read(path) {
-            let text = result?;
-            return super::frozen::from_str(&text, projection).map_err(|e| StoreError::BadJson {
-                path: path.into(),
-                message: e.to_string(),
-            });
-        }
-        let target = self.resolve(path)?;
-        let text = std::fs::read_to_string(&target).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => StoreError::NotFound(path.to_string()),
-            _ => StoreError::Io(e),
-        })?;
+        let text = self.read_text(path)?;
         super::frozen::from_str(&text, projection).map_err(|e| StoreError::BadJson {
             path: path.to_string(),
             message: e.to_string(),
         })
-    }
-
-    fn sqlite_read(&self, path: &str) -> Option<Result<String, StoreError>> {
-        let (db, namespace) = self.database.as_ref()?;
-        Some((|| {
-            let path = normalize_path(path)?;
-            let bytes = db
-                .raw(namespace, &path)
-                .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
-            String::from_utf8(bytes).map_err(|e| StoreError::Io(std::io::Error::other(e)))
-        })())
     }
 
     /// Resolve a dataset path (TS `resolvePath`): normalize, join under the
@@ -188,28 +363,30 @@ impl DirectoryStore {
 
 impl JsonStore for DirectoryStore {
     fn exists(&self, path: &str) -> Result<bool, StoreError> {
-        if let Some((db, namespace)) = self.database.as_ref() {
-            let path = normalize_path(path)?;
-            return db
-                .exists(namespace, &path)
-                .map_err(|e| StoreError::Io(std::io::Error::other(e)));
+        match &self.backend {
+            DirectoryBackend::Fs => {
+                // Unsafe paths propagate (TS throws); the `?` keeps that error.
+                Ok(self.resolve(path)?.is_file())
+            }
+            DirectoryBackend::Database {
+                database,
+                namespace,
+            } => {
+                let normalized = normalize_path(path)?;
+                database
+                    .exists(namespace, &normalized)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e)))
+            }
+            DirectoryBackend::Zip { archive, prefix } => {
+                let normalized = normalize_path(path)?;
+                let key = zip_entry_key(prefix, &normalized);
+                Ok(archive.exists(&key))
+            }
         }
-        // Unsafe paths propagate (TS throws); the `?` keeps that error.
-        Ok(self.resolve(path)?.is_file())
     }
 
     fn read_json(&self, path: &str) -> Result<Value, StoreError> {
-        if let Some(result) = self.sqlite_read(path) {
-            return serde_json::from_str(&result?).map_err(|e| StoreError::BadJson {
-                path: path.into(),
-                message: e.to_string(),
-            });
-        }
-        let target = self.resolve(path)?;
-        let text = std::fs::read_to_string(&target).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => StoreError::NotFound(path.to_string()),
-            _ => StoreError::Io(e),
-        })?;
+        let text = self.read_text(path)?;
         serde_json::from_str(&text).map_err(|e| StoreError::BadJson {
             path: path.to_string(),
             message: e.to_string(),
@@ -541,6 +718,246 @@ mod tests {
             store.read_json("zh_CN/none.json"),
             Err(StoreError::FallbackNotFound(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_store_zip_backend_supports_all_five_methods_and_prefixes() {
+        use crate::storage::projection::Projection;
+
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Entry {
+            name: String,
+            rarity: u32,
+        }
+
+        let dir = std::env::temp_dir().join(format!("prts-dirzip-{}", uuid::Uuid::new_v4()));
+        let zip_path = dir.join("excel.zip");
+        write_zip_entries(
+            &zip_path,
+            &[
+                (
+                    "zh_CN/gamedata/excel/sample.json",
+                    r#"{"name":"阿米娅","rarity":5,"extra":"drop"}"#.as_bytes(),
+                ),
+                ("zh_CN/gamedata/excel/broken.json", b"{bad"),
+                ("root_only.json", br#"{"ok":true}"#),
+                ("custom/sub/item.json", br#"{"id":"i1"}"#),
+            ],
+        )
+        .unwrap();
+
+        let backend = Arc::new(ZipDirectoryBackend::open(&zip_path).unwrap());
+        let prefixed = DirectoryStore::from_zip_backend(
+            zip_path.clone(),
+            Arc::clone(&backend),
+            "zh_CN/gamedata/excel/",
+        );
+        assert!(prefixed.exists("sample.json").unwrap());
+        assert!(!prefixed.exists("missing.json").unwrap());
+        assert!(matches!(
+            prefixed.exists("../escape.json"),
+            Err(StoreError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            prefixed.read_json("missing.json"),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            prefixed.read_json("broken.json"),
+            Err(StoreError::BadJson { .. })
+        ));
+
+        let full = prefixed.read_json("sample.json").unwrap();
+        assert_eq!(full["name"], "阿米娅");
+        assert_eq!(full["extra"], "drop");
+
+        let typed: Entry = prefixed.read_json_as("sample.json").unwrap();
+        assert_eq!(
+            typed,
+            Entry {
+                name: "阿米娅".into(),
+                rarity: 5,
+            }
+        );
+
+        let projected = prefixed
+            .read_json_projected(
+                "sample.json",
+                Projection::Fields(&[("name", Projection::All)]),
+            )
+            .unwrap();
+        assert_eq!(projected["name"], "阿米娅");
+        assert!(projected.get("extra").is_none());
+
+        let frozen = prefixed
+            .read_json_frozen(
+                "sample.json",
+                Projection::Fields(&[("rarity", Projection::All)]),
+            )
+            .unwrap();
+        assert_eq!(frozen.to_value()["rarity"], 5);
+        assert!(frozen.get("extra").is_none());
+
+        // Empty prefix reads archive root entries directly.
+        let root_store =
+            DirectoryStore::from_zip_backend(zip_path.clone(), Arc::clone(&backend), "");
+        assert_eq!(root_store.read_json("root_only.json").unwrap()["ok"], true);
+
+        // Custom prefix without trailing slash + backslash path normalization.
+        let custom_store = DirectoryStore::zip_archive(&zip_path, "custom").unwrap();
+        assert_eq!(
+            custom_store.read_json(r"sub\item.json").unwrap()["id"],
+            "i1"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_store_zip_backend_supports_concurrent_shared_reads() {
+        let dir = std::env::temp_dir().join(format!("prts-dirzip-mt-{}", uuid::Uuid::new_v4()));
+        let zip_path = dir.join("levels.zip");
+        let entries_owned: Vec<(String, Vec<u8>)> = (0..16)
+            .map(|i| {
+                (
+                    format!("zh_CN/gamedata/levels/stage_{i}.json"),
+                    format!(r#"{{"index":{i}}}"#).into_bytes(),
+                )
+            })
+            .collect();
+        let entry_refs: Vec<(&str, &[u8])> = entries_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        write_zip_entries(&zip_path, &entry_refs).unwrap();
+
+        let backend = Arc::new(ZipDirectoryBackend::open(&zip_path).unwrap());
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let backend = Arc::clone(&backend);
+                let zip_path = zip_path.clone();
+                std::thread::spawn(move || {
+                    let store = DirectoryStore::from_zip_backend(
+                        zip_path,
+                        backend,
+                        "zh_CN/gamedata/levels/",
+                    );
+                    for round in 0..32 {
+                        let idx = (t + round) % 16;
+                        let name = format!("stage_{idx}.json");
+                        assert!(store.exists(&name).unwrap());
+                        let val = store.read_json(&name).unwrap();
+                        assert_eq!(val["index"], idx);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_directory_backend_rejects_unsafe_and_duplicate_member_names() {
+        let dir = std::env::temp_dir().join(format!("prts-dirzip-sec-{}", uuid::Uuid::new_v4()));
+
+        for (label, bad_name) in [
+            ("parent", "../escape.json"),
+            ("nested-parent", "zh_CN/../escape.json"),
+            ("absolute", "/zh_CN/a.json"),
+            ("backslash-abs", r"\zh_CN\a.json"),
+            ("empty-segment", "zh_CN//a.json"),
+            ("dot-segment", "zh_CN/./a.json"),
+            ("nul-byte", "zh_CN/a\0b.json"),
+        ] {
+            let zip_path = dir.join(format!("unsafe-{label}.zip"));
+            write_zip_entries(&zip_path, &[(bad_name, b"{}")]).unwrap();
+            assert!(
+                matches!(
+                    ZipDirectoryBackend::open(&zip_path),
+                    Err(StoreError::UnsafePath(_))
+                ),
+                "expected UnsafePath for {label} ({bad_name:?})"
+            );
+        }
+
+        // Exact duplicate member names (crafted by patching raw ZIP filename bytes)
+        // must be rejected fail-closed.
+        let exact_dup = dir.join("dup-exact.zip");
+        write_zip_entries(
+            &exact_dup,
+            &[
+                ("zh_CN/gamedata/excel/a.json", b"{}"),
+                ("zh_CN/gamedata/excel/b.json", b"{}"),
+            ],
+        )
+        .unwrap();
+        let mut raw = std::fs::read(&exact_dup).unwrap();
+        let needle = b"zh_CN/gamedata/excel/b.json";
+        let repl = b"zh_CN/gamedata/excel/a.json";
+        let mut patched = 0;
+        let mut pos = 0;
+        while let Some(rel) = raw[pos..].windows(needle.len()).position(|w| w == needle) {
+            let at = pos + rel;
+            raw[at..at + needle.len()].copy_from_slice(repl);
+            pos = at + needle.len();
+            patched += 1;
+        }
+        assert!(patched >= 2, "expected local + central directory headers");
+        std::fs::write(&exact_dup, raw).unwrap();
+        assert!(
+            ZipDirectoryBackend::open(&exact_dup).is_err(),
+            "exact duplicate ZIP entry must fail"
+        );
+
+        // Slash vs backslash collision must also be rejected fail-closed.
+        let slash_dup = dir.join("dup-slash.zip");
+        write_zip_entries(
+            &slash_dup,
+            &[
+                ("zh_CN/gamedata/excel/a.json", b"{}"),
+                (r"zh_CN\gamedata\excel\a.json", b"{}"),
+            ],
+        )
+        .unwrap();
+        let err = ZipDirectoryBackend::open(&slash_dup)
+            .err()
+            .expect("slash/backslash duplicate ZIP entry must fail");
+        assert!(err.to_string().contains("Duplicate ZIP entry"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_directory_backend_enforces_entry_byte_limit() {
+        let dir = std::env::temp_dir().join(format!("prts-dirzip-cap-{}", uuid::Uuid::new_v4()));
+        let zip_path = dir.join("cap.zip");
+        let exact = format!(r#"{{"s":"{}"}}"#, "a".repeat(56)); // 64 bytes
+        let over = format!(r#"{{"s":"{}"}}"#, "a".repeat(57)); // 65 bytes
+        assert_eq!(exact.len(), 64);
+        assert_eq!(over.len(), 65);
+        write_zip_entries(
+            &zip_path,
+            &[
+                ("exact.json", exact.as_bytes()),
+                ("over.json", over.as_bytes()),
+            ],
+        )
+        .unwrap();
+
+        let backend = ZipDirectoryBackend::open(&zip_path).unwrap();
+        assert_eq!(
+            backend
+                .read_to_string_with_limit("exact.json", "exact.json", 64)
+                .unwrap(),
+            exact
+        );
+        let err = backend
+            .read_to_string_with_limit("over.json", "over.json", 64)
+            .unwrap_err();
+        assert!(err.to_string().contains("64-byte limit"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
