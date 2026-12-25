@@ -26,16 +26,26 @@ export function expandHome(inputPath, home = homedir()) {
   return inputPath;
 }
 
-export function discoverIntegrationTestStems(rootDir = process.cwd()) {
-  const testsDir = join(rootDir, 'tests');
-  if (!existsSync(testsDir)) return [];
+function discoverRsStems(dirPath) {
+  if (!existsSync(dirPath)) return [];
   const stems = [];
-  for (const entry of readdirSync(testsDir, { withFileTypes: true })) {
+  for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
     if (entry.isFile() && entry.name.endsWith('.rs')) {
       stems.push(entry.name.slice(0, -3).replaceAll('-', '_'));
     }
   }
   return stems;
+}
+
+export function discoverIntegrationTestStems(rootDir = process.cwd()) {
+  return discoverRsStems(join(rootDir, 'tests'));
+}
+
+export function discoverLocalTargetStems(rootDir = process.cwd()) {
+  return [...new Set([
+    ...discoverRsStems(join(rootDir, 'tests')),
+    ...discoverRsStems(join(rootDir, 'examples')),
+  ])];
 }
 
 function buildLocalMatcher(extraPrefixes = []) {
@@ -62,7 +72,7 @@ function pruneProfileDir(profileDir, isLocalArtifact, stats) {
   removePath(join(profileDir, 'examples'), stats);
   for (const entry of readdirSync(profileDir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
-      if (entry.name === 'deps' || entry.name === '.fingerprint') {
+      if (entry.name === 'deps' || entry.name === '.fingerprint' || entry.name === 'build') {
         const subDir = join(profileDir, entry.name);
         for (const item of readdirSync(subDir)) {
           if (isLocalArtifact(item)) removePath(join(subDir, item), stats);
@@ -74,12 +84,13 @@ function pruneProfileDir(profileDir, isLocalArtifact, stats) {
   }
 }
 
-export function pruneTargetDir(targetDir, { extraPrefixes = discoverIntegrationTestStems() } = {}) {
+export function pruneTargetDir(targetDir, { extraPrefixes = discoverLocalTargetStems() } = {}) {
   const stats = { removed: 0 };
   if (!existsSync(targetDir)) return stats;
   const isLocalArtifact = buildLocalMatcher(extraPrefixes);
   removePath(join(targetDir, 'package'), stats);
   removePath(join(targetDir, 'doc'), stats);
+  removePath(join(targetDir, 'tmp'), stats);
   for (const entry of readdirSync(targetDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const full = join(targetDir, entry.name);

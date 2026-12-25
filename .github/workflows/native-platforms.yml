@@ -52,17 +52,22 @@ jobs:
       - name: Prepare desktop Rust compiler
         if: runner.os != 'Linux'
         run: rustup show
-      - uses: actions/cache@v6
+      - name: Restore native Cargo cache
+        id: native-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            .native-cache
+            .native-cache/cargo/registry
+            .native-cache/cargo/git
+            .native-cache/msrv-target
             target
-          # Start clean after isolating MSRV target and pruning local build artifacts.
+          # Start clean after excluding toolchains, pruning local build artifacts,
+          # and dropping local C/build.rs inputs from the cache key.
           # Keep fallback restores within this generation to avoid carrying oversized layouts.
-          key: native-v3-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs', 'native/**', 'vendor/**', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
-          restore-keys: native-v3-${{ matrix.platform }}-
+          key: native-v4-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
+          restore-keys: native-v4-${{ matrix.platform }}-
       - name: Install Unix shell verification dependencies
         if: runner.os == 'Linux'
         run: |
@@ -71,6 +76,7 @@ jobs:
             sudo apt-get install -y zsh
           fi
       - name: Native build, minimum Rust check and native corpus
+        id: native-build
         run: node tools/native/build.mjs ${{ matrix.platform }}
       - name: Package binaries, notices and audited ABI
         run: node tools/native/pack.mjs ${{ matrix.platform }}
@@ -191,8 +197,23 @@ jobs:
           compression-level: 0
           retention-days: 14
       - name: Prune local Cargo artifacts before saving cache
-        if: always()
+        id: prune-cache
+        if: always() && !cancelled() && github.ref_type != 'tag' && steps.native-cache.outputs.cache-hit != 'true' && steps.native-build.outcome == 'success'
+        continue-on-error: true
         run: node tools/ci/prune-cargo-cache.mjs --target target --target .native-cache/msrv-target --cargo-home ~/.cargo --cargo-home .native-cache/cargo
+      - name: Save pruned Cargo cache
+        if: always() && !cancelled() && github.ref_type != 'tag' && steps.native-cache.outputs.cache-hit != 'true' && steps.native-build.outcome == 'success' && steps.prune-cache.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .native-cache/cargo/registry
+            .native-cache/cargo/git
+            .native-cache/msrv-target
+            target
+          key: native-v4-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
 
   collect:
     name: Complete Rust candidate snapshot
