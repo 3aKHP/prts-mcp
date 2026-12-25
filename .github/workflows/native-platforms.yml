@@ -31,6 +31,9 @@ jobs:
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -63,11 +66,11 @@ jobs:
             .native-cache/cargo/git
             .native-cache/msrv-target
             target
-          # Start clean after excluding toolchains, pruning local build artifacts,
-          # and dropping local C/build.rs inputs from the cache key.
-          # Keep fallback restores within this generation to avoid carrying oversized layouts.
-          key: native-v4-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
-          restore-keys: native-v4-${{ matrix.platform }}-
+          # Start clean after switching to CARGO_PROFILE_DEV_DEBUG=0 and removing
+          # .native-cache/msrv-target on non-representative platforms (linux-arm64, darwin-x64),
+          # so native-v4- fallback restores cannot drag back old debuginfo or obsolete MSRV outputs.
+          key: native-v5-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
+          restore-keys: native-v5-${{ matrix.platform }}-
       - name: Install Unix shell verification dependencies
         if: runner.os == 'Linux'
         run: |
@@ -213,7 +216,7 @@ jobs:
             .native-cache/cargo/git
             .native-cache/msrv-target
             target
-          key: native-v4-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
+          key: native-v5-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
 
   collect:
     name: Complete Rust candidate snapshot

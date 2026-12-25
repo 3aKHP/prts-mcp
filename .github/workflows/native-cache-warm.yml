@@ -44,6 +44,9 @@ jobs:
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -73,18 +76,21 @@ jobs:
             .native-cache/cargo/git
             .native-cache/msrv-target
             target
-          key: native-v4-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
-          restore-keys: native-v4-${{ matrix.platform }}-
+          # Start clean after switching to CARGO_PROFILE_DEV_DEBUG=0 and removing
+          # .native-cache/msrv-target on non-representative platforms (linux-arm64, darwin-x64),
+          # so native-v4- fallback restores cannot drag back old debuginfo or obsolete MSRV outputs.
+          key: native-v5-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
+          restore-keys: native-v5-${{ matrix.platform }}-
       - name: Warm native Cargo dependency cache
         id: warm-build
         if: steps.native-cache.outputs.cache-hit != 'true'
         run: node tools/native/build.mjs ${{ matrix.platform }} --warm-cache
       - name: Prune local Cargo artifacts before saving cache
         id: prune-cache
-        if: steps.native-cache.outputs.cache-hit != 'true' && steps.warm-build.outcome == 'success'
+        if: github.ref_type != 'tag' && steps.native-cache.outputs.cache-hit != 'true' && steps.warm-build.outcome == 'success'
         run: node tools/ci/prune-cargo-cache.mjs --target target --target .native-cache/msrv-target --cargo-home ~/.cargo --cargo-home .native-cache/cargo
       - name: Save pruned Cargo cache
-        if: steps.native-cache.outputs.cache-hit != 'true' && steps.warm-build.outcome == 'success' && steps.prune-cache.outcome == 'success'
+        if: github.ref_type != 'tag' && steps.native-cache.outputs.cache-hit != 'true' && steps.warm-build.outcome == 'success' && steps.prune-cache.outcome == 'success'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -94,4 +100,4 @@ jobs:
             .native-cache/cargo/git
             .native-cache/msrv-target
             target
-          key: native-v4-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
+          key: native-v5-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
