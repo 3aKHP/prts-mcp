@@ -1,6 +1,7 @@
+import assert from 'node:assert/strict';
 import { cpSync, mkdirSync, readdirSync, rmSync, chmodSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { root, out, stage, release, bins, suffix, config, id, version, flags, run, sha, json, psLiteral } from './common.mjs';
+import { root, out, stage, release, bins, suffix, config, id, version, rustToolchain, msrvVersion, flags, run, sha, json, psLiteral } from './common.mjs';
 import { collectNotices } from './legal.mjs';
 
 rmSync(stage, { recursive: true, force: true });
@@ -19,14 +20,30 @@ writeFileSync(join(stage, 'README.txt'), `PRTS-MCP ${version} (${id})\n\n` +
   'No Node/Bun/Python, compiler or extra native library installation is required.\n' +
   'Game data is synchronized on first startup; use GAMEDATA_PATH/STORYJSON_PATH for existing data.\n' +
   `${version.includes('-') ? 'This development artifact is not a public stable release.' : 'Stable release.'} Support/evidence: BUILD.json and ABI.json.\n`);
+const expectedMsrvCheck = config.msrvCheck ? msrvVersion : null;
+const expectedMsrvCoveredBy = config.msrvCoveredBy ?? null;
+let compilerEvidence;
+if (config.os === 'linux') {
+  compilerEvidence = readFileSync(join(out, 'compiler.txt'), 'utf8');
+  const expectedMsrvLine = expectedMsrvCheck
+    ? `msrvCheck: ${expectedMsrvCheck}`
+    : (expectedMsrvCoveredBy ? `msrvCheck: null (covered by ${expectedMsrvCoveredBy})` : 'msrvCheck: null');
+  assert.ok(compilerEvidence.split(/\r?\n/).includes(expectedMsrvLine),
+    `compiler.txt missing expected MSRV evidence line for ${id}: ${expectedMsrvLine}`);
+} else {
+  compilerEvidence = JSON.parse(readFileSync(join(out, 'compiler.json'), 'utf8'));
+  assert.equal(compilerEvidence.msrvCheck, expectedMsrvCheck,
+    `compiler.json msrvCheck mismatch for ${id}`);
+  assert.equal(compilerEvidence.msrvCoveredBy ?? null, expectedMsrvCoveredBy,
+    `compiler.json msrvCoveredBy mismatch for ${id}`);
+}
 json(join(stage, 'BUILD.json'), {
   product: 'prts-mcp', version, platform: id, target: config.target,
   commit: run('git', ['rev-parse', 'HEAD']).trim(),
   dirty: !!run('git', ['status', '--porcelain', '--untracked-files=normal']).trim(),
   nativeHost: { os: process.platform, arch: process.arch },
-  rustToolchain: '1.96.1', minimumRustChecked: '1.89.0', rustFlags: flags,
-  compilerEvidence: config.os === 'linux' ? readFileSync(join(out, 'compiler.txt'), 'utf8')
-    : JSON.parse(readFileSync(join(out, 'compiler.json'))),
+  rustToolchain, minimumRustChecked: expectedMsrvCheck, msrvCoveredBy: expectedMsrvCoveredBy, rustFlags: flags,
+  compilerEvidence,
   builder: config.builder ?? config.runner,
   declaredBaseline: { glibc: config.glibc, crt: config.crt, cpu: config.cpu,
     macosDeploymentTarget: config.deploymentTarget, windowsMinimum: config.minimumOs },
