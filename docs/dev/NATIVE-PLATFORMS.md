@@ -46,6 +46,13 @@ node tools/native/probe.mjs linux-x64
 
 In CI, [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) calls [`.github/workflows/native-platforms.yml`](../../.github/workflows/native-platforms.yml) for PRs targeting `main` or carrying the `ci:full` label. The native workflow executes all five platform builds and probes without requiring publishing credentials, and remains available for manual runs and release workflow calls. Other PRs use the ordinary Linux checks described in [WORKFLOW.md](WORKFLOW.md).
 
+### Dependency Cache Warming and Pruning
+
+A standalone, non-blocking workflow ([`.github/workflows/native-cache-warm.yml`](../../.github/workflows/native-cache-warm.yml)) runs `node tools/native/build.mjs <platform> --warm-cache` across all five platforms on relevant `main` pushes, on a twice-weekly schedule, and on manual dispatch to keep compiled dependency caches ready.
+
+- **Third-party dependency outputs only**: both `native-platforms.yml` and `native-cache-warm.yml` share the same Cargo cache key, exclude toolchain directories (`.native-cache/rustup` and `.native-cache/cargo/bin`), and run [`tools/ci/prune-cargo-cache.mjs`](../../tools/ci/prune-cargo-cache.mjs) before saving so local crate artifacts are stripped while compiled third-party dependencies remain cached.
+- **Read-only cache on tags**: tag-triggered release builds restore from the shared cache but skip pruning and saving (`github.ref_type != 'tag'`), avoiding redundant tag-scoped writes against the repository cache quota.
+
 ### What the Build and Probe Scripts Verify
 
 1. **MSRV & Integration Tests (`build.mjs`)**: checks compilation against Rust `1.89.0` (including the `package_data` and `data_compiler` examples) and runs the native library, regex corpus, text normalization, story-index, CLI/control (`cli`, `cli_inspection`, `cli_process`, `runtime_control`, `runtime_jobs`, `service_systemd`, `cli_sync`), and SQLite backend (`data_backends`, `database_sync`) test suites.
