@@ -6,6 +6,8 @@ This file records user-visible changes across PRTS-MCP implementations: Python a
 
 The original per-implementation changelogs at the 2.8.1 baseline remain available on the [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) ([Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)), and the 1.7.1/1.7.2 maintenance records come from the published [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) and [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) tags.
 
+## [Unreleased]
+
 ## [3.3.1] - 2026-12-26
 
 **Stronghold Protocol Multi-Version VFS, Archived Bundled Data & Release Pipeline Hardening**: Exposes all available versions of versioned Stronghold Protocol (`AUTOCHESS`) seasons under `/stronghold_protocol/<season_id>/versions/<version_id>/...` (`ADR-0027`), packages bundled read-only fallback data as three unextracted ZIP archives under `prts-mcp-bundle/v2` (`ADR-0028`, shrinking `@3akhp/prts-mcp-data` from 4,011 files / ~522 MB unpacked to 8 files / ~60.6 MB unpacked), fixes PyPI license notice completeness and GHCR readback resilience, and speeds up CI and npm release publication.

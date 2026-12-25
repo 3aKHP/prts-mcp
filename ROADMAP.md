@@ -2,7 +2,7 @@
 
 [简体中文](ROADMAP.zh-CN.md)
 
-The current public stable release is `3.3.1`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.1-dev.0`).
+The current public stable release is `3.3.1`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.2-dev.0`).
 
 ## 3.3.1 — Stronghold Protocol Multi-Version VFS, Archived Bundled Data & Release Hardening
 

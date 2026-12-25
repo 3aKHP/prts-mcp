@@ -6,6 +6,8 @@
 
 2.8.1 基线时的原始分语言更新日志可在 [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) 查看（[Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)），1.7.1 与 1.7.2 的维护记录来自已发布的 [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) 与 [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) 标签。
 
+## [Unreleased]
+
 ## [3.3.1] - 2026-12-26
 
 **卫戍协议多版本 VFS、内置备用数据归档存储与发布链路加固**：为卫戍协议版本化赛季（`AUTOCHESS`）新增 `/stronghold_protocol/<season_id>/versions/<version_id>/...` 全版本视图（`ADR-0027`）；将内置只读备用数据切换为 `prts-mcp-bundle/v2` 三份原始未解压 ZIP 归档（`ADR-0028`，`@3akhp/prts-mcp-data` 由 4,011 文件 / 约 522 MB 解压体积降至 8 文件 / 约 60.6 MB）；修复 PyPI 第三方许可完整性并加固 GHCR 写后读回重试；同步优化原生构建缓存、MSRV 检查与 npm 两波发布链路。
