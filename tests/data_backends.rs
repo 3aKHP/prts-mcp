@@ -443,38 +443,43 @@ async fn bundled_zip_archives_serve_readonly_fallback_and_respect_user_override(
     }
 
     // 4. Replacing zh_CN-excel.zip on disk refreshes the cached DataView via
-    // activation_signature without calling invalidate().
+    // activation_signature without calling invalidate(). On Windows an open
+    // read-only archive handle blocks in-place rename over the same path.
     #[cfg(unix)]
-    TempGuard::make_writable(&bundle);
-    let mut updated_excel_owned = excel_owned;
-    for (name, bytes) in &mut updated_excel_owned {
-        if name == "zh_CN/gamedata/excel/character_table.json" {
-            let mut updated: Value = serde_json::from_slice(bytes).unwrap();
-            updated["char_002_amiya"]["name"] = json!("热更新归档阿米娅-signature-refresh");
-            *bytes = serde_json::to_vec(&updated).unwrap();
-        }
-    }
-    let updated_refs: Vec<(&str, &[u8])> = updated_excel_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_slice()))
-        .collect();
-    let staged_zip = bundle.join("gamedata/zh_CN-excel.zip.new");
-    prts_mcp_rust::storage::write_zip_entries(&staged_zip, &updated_refs).unwrap();
-    std::fs::rename(&staged_zip, &excel_zip).unwrap();
-    match (op_tool.dispatch)(
-        &json_app,
-        &json!({"name": "热更新归档阿米娅-signature-refresh"}),
-    )
-    .await
     {
-        DispatchResult::Outcome(outcome) => {
-            assert!(outcome
-                .render(OutputChannel::Content)
-                .to_string()
-                .contains("热更新归档阿米娅-signature-refresh"));
+        TempGuard::make_writable(&bundle);
+        let mut updated_excel_owned = excel_owned;
+        for (name, bytes) in &mut updated_excel_owned {
+            if name == "zh_CN/gamedata/excel/character_table.json" {
+                let mut updated: Value = serde_json::from_slice(bytes).unwrap();
+                updated["char_002_amiya"]["name"] = json!("热更新归档阿米娅-signature-refresh");
+                *bytes = serde_json::to_vec(&updated).unwrap();
+            }
         }
-        DispatchResult::RpcError(code, error) => {
-            panic!("signature refresh: {code}: {error}")
+        let updated_refs: Vec<(&str, &[u8])> = updated_excel_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        let staged_zip = bundle.join("gamedata").join("zh_CN-excel.zip.new");
+        prts_mcp_rust::storage::write_zip_entries(&staged_zip, &updated_refs).unwrap();
+        std::fs::rename(&staged_zip, &excel_zip).unwrap();
+        match (op_tool.dispatch)(
+            &json_app,
+            &json!({"name": "热更新归档阿米娅-signature-refresh"}),
+        )
+        .await
+        {
+            DispatchResult::Outcome(outcome) => {
+                assert!(outcome
+                    .render(OutputChannel::Content)
+                    .to_string()
+                    .contains("热更新归档阿米娅-signature-refresh"));
+            }
+            DispatchResult::RpcError(code, error) => {
+                panic!("signature refresh: {code}: {error}")
+            }
         }
     }
+    #[cfg(not(unix))]
+    let _ = excel_owned;
 }

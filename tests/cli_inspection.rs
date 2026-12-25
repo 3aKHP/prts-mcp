@@ -356,9 +356,9 @@ fn bundled_zip_archives_pass_status_and_verify_and_detect_corrupt_entries() {
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
 
-    let excel_zip = bundle.join("gamedata/zh_CN-excel.zip");
-    let levels_zip = bundle.join("gamedata-levels/zh_CN-levels.zip");
-    let story_zip = bundle.join("storyjson/zh_CN.zip");
+    let excel_zip = bundle.join("gamedata").join("zh_CN-excel.zip");
+    let levels_zip = bundle.join("gamedata-levels").join("zh_CN-levels.zip");
+    let story_zip = bundle.join("storyjson").join("zh_CN.zip");
     let excel_entries: Vec<(&str, &[u8])> = excel_files
         .iter()
         .map(|p| (p.as_str(), &b"{}"[..]))
