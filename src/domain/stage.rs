@@ -805,6 +805,8 @@ mod cache_tests {
             excel_root: Some(root.clone()),
             levels_root: None,
             story_zip: None,
+            excel_zip: None,
+            levels_zip: None,
             datasets: Arc::new(crate::domain::datasets::Datasets::new()),
             database: None,
         };

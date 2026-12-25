@@ -64,7 +64,8 @@ make('@3akhp/prts-mcp-data', { description: 'Validated read-only Arknights data 
   license: 'SEE LICENSE IN NOTICE', files: ['data/','NOTICE'] }, dir => {
   const data = join(root, 'artifacts/npm-bundle/data');
   const bundle = readJson(join(data, 'BUNDLE.json'));
-  assert.equal(bundle.schema, 'prts-mcp-bundle/v1');
+  assert.equal(bundle.schema, 'prts-mcp-bundle/v2');
+  assert.equal(bundle.layout, 'archives');
   assert.equal(bundle.productVersion, version);
   cpSync(data, join(dir, 'data'), { recursive: true });
 }, [...dataFiles.map(p => `data/${p}`), 'data/SHA256SUMS', 'NOTICE']);

@@ -70,7 +70,7 @@ A standalone, non-blocking workflow ([`.github/workflows/native-cache-warm.yml`]
 `tools/native/pack.mjs` outputs stage-1 SDK archives under `artifacts/native/<platform>/`, while `tools/release/pack-native.mjs` adds the verified read-only fallback `data/` directory to produce the public candidate archives under `artifacts/candidate/<platform>/`:
 
 - **`bin/`**: the 6 production entry executables (`prtsctl`, `prts-mcp`, `prts-mcp-ts`, `prts-mcp-ts-bun`, `prts-mcp-ts-stdio`, `prts-mcp-ghcr`; the internal test harness binary `prts-mcp-rust` is excluded).
-- **`data/`** *(in public candidate archives)*: verified read-only fallback snapshot of `gamedata/`, `gamedata-levels/`, and `storyjson/` plus `data/BUNDLE.json` and `data/SHA256SUMS`.
+- **`data/`** *(in public candidate archives)*: verified read-only fallback snapshot stored as unextracted ZIP archives (`gamedata/zh_CN-excel.zip`, `gamedata-levels/zh_CN-levels.zip`, and `storyjson/zh_CN.zip`) plus `data/manifest.json`, `data/BUNDLE.json` (`prts-mcp-bundle/v2`, `layout: "archives"`), and `data/SHA256SUMS`.
 - **Legal & Provenance Metadata**:
   - `LICENSE`, `NOTICE`, and `licenses/` (upstream license files for locked Cargo dependencies, Rust standard library notices, and QuickJS regexp notices);
   - `THIRD-PARTY.json`: machine-readable dependency license inventory;

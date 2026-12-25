@@ -1,8 +1,13 @@
 //! Read-only, explicit integrity checks for administrative commands.
 use super::{
-    database::DatabaseCandidate, identity::path_token, DirectoryStore, JsonStore, ZipStore,
+    database::DatabaseCandidate, identity::path_token, store::MAX_ZIP_ENTRY_BYTES, DirectoryStore,
+    JsonStore, ZipStore,
 };
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{BufReader, Read},
+    path::Path,
+};
 
 pub(crate) fn database(
     candidate: &DatabaseCandidate,
@@ -84,6 +89,71 @@ pub(crate) fn json_tree(root: &Path, required: &[String]) -> Result<usize, Strin
     Ok(observations.len())
 }
 
+pub(crate) fn json_archive(path: &Path, required: &[String]) -> Result<usize, String> {
+    json_archive_with_limit(path, required, MAX_ZIP_ENTRY_BYTES)
+}
+
+fn validate_json_reader<R: Read>(reader: R, name: &str, max_bytes: u64) -> Result<(), String> {
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let parse_result = {
+        let mut buffered = BufReader::with_capacity(64 * 1024, &mut limited);
+        serde_json::from_reader::<_, serde_json::Value>(&mut buffered)
+    };
+    if limited.limit() == 0 {
+        return Err(format!("JSON 条目超过大小限制 ({max_bytes} 字节): {name}"));
+    }
+    parse_result.map_err(|_| format!("JSON 无效: {name}"))?;
+    // Ensure underlying ZIP reader reaches EOF (triggering CRC32 verification)
+    // and cannot hide oversized trailing data past the byte cap.
+    let mut sink = [0_u8; 4096];
+    loop {
+        let n = limited
+            .read(&mut sink)
+            .map_err(|_| format!("JSON 无效: {name}"))?;
+        if n == 0 {
+            break;
+        }
+    }
+    if limited.limit() == 0 {
+        return Err(format!("JSON 条目超过大小限制 ({max_bytes} 字节): {name}"));
+    }
+    Ok(())
+}
+
+fn json_archive_with_limit(
+    path: &Path,
+    required: &[String],
+    max_entry_bytes: u64,
+) -> Result<usize, String> {
+    let before = path_token(path).ok_or("数据 ZIP 不可读")?;
+    if super::sqlite::is_database(path) {
+        return Err("数据文件是 SQLite 数据库而非 ZIP 归档".into());
+    }
+    let missing = crate::sync::validation::validate_archive_zip(path, required)?;
+    if !missing.is_empty() {
+        return Err(format!("必需 JSON 缺失或无效: {}", missing.join(", ")));
+    }
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let mut count = 0;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        if !name.ends_with(".json") {
+            continue;
+        }
+        validate_json_reader(&mut entry, &name, max_entry_bytes)?;
+        count += 1;
+    }
+    if path_token(path).as_ref() != Some(&before) {
+        return Err("校验期间 JSON 数据发生变化，请重试".into());
+    }
+    Ok(count)
+}
+
 pub(crate) fn story(path: &Path) -> Result<usize, String> {
     let before = path_token(path).ok_or("剧情 ZIP 不可读")?;
     let missing = crate::sync::validation::validate_storyjson_zip(path)?;
@@ -149,4 +219,36 @@ pub(crate) fn artwork(root: &Path, original: bool) -> Result<usize, String> {
         return Err("校验期间立绘索引发生变化，请重试".into());
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::write_zip_entries;
+
+    #[test]
+    fn json_archive_enforces_single_entry_byte_limit() {
+        let dir = std::env::temp_dir().join(format!("prts-inspect-cap-{}", uuid::Uuid::new_v4()));
+        let ok_zip = dir.join("ok.zip");
+        let over_zip = dir.join("over.zip");
+        let exact = format!(r#"{{"s":"{}"}}"#, "x".repeat(56)); // 64 bytes
+        let over = format!(r#"{{"s":"{}"}}"#, "x".repeat(57)); // 65 bytes
+        let trailing_over = format!("{{}}{}", " ".repeat(63)); // 65 bytes of valid JSON + whitespace
+
+        write_zip_entries(&ok_zip, &[("a.json", exact.as_bytes())]).unwrap();
+        assert_eq!(
+            json_archive_with_limit(&ok_zip, &["a.json".to_string()], 64).unwrap(),
+            1
+        );
+
+        write_zip_entries(&over_zip, &[("a.json", over.as_bytes())]).unwrap();
+        let err = json_archive_with_limit(&over_zip, &["a.json".to_string()], 64).unwrap_err();
+        assert!(err.contains("超过大小限制"), "{err}");
+
+        write_zip_entries(&over_zip, &[("a.json", trailing_over.as_bytes())]).unwrap();
+        let err = json_archive_with_limit(&over_zip, &["a.json".to_string()], 64).unwrap_err();
+        assert!(err.contains("超过大小限制"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -11,7 +11,7 @@ assert.equal(build.platform,id);assert.equal(build.target,config.target);assert.
 assert.equal(build.commit,commit,'Repack current clean native source before building the image');assert.equal(build.dirty,false);
 assert.equal(run('git',['status','--porcelain']).trim(),'','Distribution images require a clean source snapshot');
 assert.equal(data.productVersion,version);
-assert.equal(data.schema,'prts-mcp-bundle/v1');assert.equal(data.repo,pin.repo);
+assert.equal(data.schema,'prts-mcp-bundle/v2');assert.equal(data.layout,'archives');assert.equal(data.repo,pin.repo);
 assert.equal(data.releaseTag,pin.release_tag);assert.equal(data.sourceVersion,pin.source_version);
 assert.deepEqual(data.assets,pin.assets,'Prepare the current production data pin before packaging');
 const nativeFiles=verifyExactInventory(native),dataFiles=verifyExactInventory(bundle),notices=verifyNotices(native);

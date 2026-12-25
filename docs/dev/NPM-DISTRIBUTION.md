@@ -17,7 +17,7 @@
 | `prts-mcp` | 3.x 新主入口包 | 提供 `prtsctl` 管理命令及 `prts-mcp` 服务器命令：默认启动 Streamable HTTP（`:3000/mcp`），设 `PRTS_TRANSPORT=stdio` 切换为 stdio。 |
 | `prts-mcp-ts` | 2.x 命令兼容入口包 | 提供 `prts-mcp-ts`、`prts-mcp-ts-bun`（固定 HTTP）与 `prts-mcp-ts-stdio`（固定 stdio），底层同样调用 Rust 二进制，无需安装 Bun。 |
 | `@3akhp/prts-mcp-runtime` | 共享启动桥 | 不含业务逻辑；负责按当前 OS/CPU 定向解析平台二进制与内置数据目录、透传标准流与退出信号。 |
-| `@3akhp/prts-mcp-data` | 共享只读备用数据包 | 打包经过校验的 `gamedata/`、`gamedata-levels/` 与 `storyjson/` 备用快照（含 `BUNDLE.json` 与 `SHA256SUMS`）。 |
+| `@3akhp/prts-mcp-data` | 共享只读备用数据包 | 打包经过校验的未解压只读归档备用快照（`gamedata/zh_CN-excel.zip`、`gamedata-levels/zh_CN-levels.zip`、`storyjson/zh_CN.zip`，附 `manifest.json`、`BUNDLE.json` 与 `SHA256SUMS`）。 |
 | `@3akhp/prts-mcp-<platform>` | 5 个平台二进制包 | 对应 `linux-x64`、`linux-arm64`、`windows-x64`、`darwin-arm64`、`darwin-x64`；携带预编译 Rust 二进制、ABI 审计记录与完整第三方许可证。 |
 
 ### 依赖关系与安装约束
@@ -32,8 +32,8 @@
 ## 2. 内置备用数据与优先级
 
 1. **独立版本固定**：[`packaging/npm/data-release.json`](../../packaging/npm/data-release.json) 固定了发行备用数据所使用的上游 `arknights-data-pipeline` Release、manifest 与三个 ZIP 的 SHA-256（与开发测试专用的 `contracts/validation-assets.json` 互不干扰）。
-2. **数据准备与校验**：`node tools/npm/prepare-data.mjs` 下载并校验三个上游归档后，调用 `cargo run --locked --release --example package_data` 执行安全解压、必需表格校验、剧情引用检查，并生成 `BUNDLE.json` 与 `SHA256SUMS`。在原生 CI 中，传入平台标识（`node tools/npm/prepare-data.mjs <platform>`）可直接复用同一次原生 release 构建生成的内部 `package_data` 可执行文件，无需重复编译；JSON 校验使用带缓冲的 ZIP 读取，完整解析每个 JSON 条目并核对归档 CRC。
-3. **运行时优先级**：启动桥通过内部参数将 `@3akhp/prts-mcp-data` 的路径传给 Rust 进程作为只读备用源。当用户数据目录已有完整数据时，服务优先读取用户数据；后台同步始终写入可写的用户数据目录，绝不修改 `node_modules` 内的备用数据包。
+2. **数据准备与校验**：`node tools/npm/prepare-data.mjs` 下载并校验三个上游归档后，调用 `cargo run --locked --release --example package_data` 执行必需表格校验、剧情引用检查以及带缓冲的全量 JSON 条目与 ZIP CRC 校验，然后将三份原始未解压 ZIP 归档原样打包至 `gamedata/zh_CN-excel.zip`、`gamedata-levels/zh_CN-levels.zip` 与 `storyjson/zh_CN.zip`，并生成 `prts-mcp-bundle/v2`（`layout: "archives"`）格式的 `BUNDLE.json` 与 5 行 `SHA256SUMS`。在原生 CI 中，传入平台标识（`node tools/npm/prepare-data.mjs <platform>`）可直接复用同一次原生 release 构建生成的内部 `package_data` 可执行文件，无需重复编译。
+3. **运行时优先级**：启动桥通过内部参数将 `@3akhp/prts-mcp-data` 的路径传给 Rust 进程作为只读备用源，运行时通过代际缓存的共享只读 ZIP 后端直接读取归档内容（同时兼容解压目录布局）。当用户数据目录已有完整数据时，服务优先读取用户数据；后台同步始终写入可写的用户数据目录，绝不修改 `node_modules` 内的备用数据包。
 
 ---
 

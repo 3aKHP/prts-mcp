@@ -12,6 +12,10 @@
 
 - 卫戍协议版本化赛季（`AUTOCHESS`）现于原有默认最新版本视图之外，在 `/stronghold_protocol/<season_id>/versions/<version_id>/...` 下按数值顺序完整挂载所有可用版本（含最新版），视图内关联链接严格闭合于所属视图；默认 `search(scope="modes")` 仅检索默认视图避免重复，通过 `path_prefix` 指向 `versions/` 或指定版本即可进行跨版本或单版本检索，并新增 `ADR-0027` 记录该契约。
 
+### 变更
+
+- npm（`@3akhp/prts-mcp-data`）、五平台原生发行归档与 Docker 镜像内置的只读备用数据现切换为三份原始未解压 ZIP 归档（`gamedata/zh_CN-excel.zip`、`gamedata-levels/zh_CN-levels.zip`、`storyjson/zh_CN.zip`）与 `prts-mcp-bundle/v2`（`layout: "archives"`）契约，将 `@3akhp/prts-mcp-data` 由 4,011 个文件 / 约 522 MB 解压体积缩减至 8 个文件 / 约 60.6 MB；同时保留构建期全量 JSON/CRC 校验，新增 `DirectoryStore` 代际缓存只读 ZIP 后端与 `prtsctl data verify` ZIP 校验支持，保持解压目录向后兼容，并在 `ADR-0028` 中记录该决策（#391）。
+
 ### 修复
 
 - PyPI Wheel 现已完整收录 `licenses/` 下各层级的第三方许可文件，补齐此前漏包的 `licenses/native-regexp-NOTICES.txt` 及 Rust 标准库深层许可声明。

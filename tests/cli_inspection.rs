@@ -335,3 +335,153 @@ fn doctor_reports_disk_space_without_mutating_directories() {
     assert!(checks.iter().any(|c| c["name"] == "disk_space"));
     assert_eq!(snapshot(&f.0), before);
 }
+
+#[test]
+fn bundled_zip_archives_pass_status_and_verify_and_detect_corrupt_entries() {
+    let f = Fixture::new();
+    let bundle = f.0.join("bundle");
+    let declarations: serde_json::Value =
+        serde_json::from_str(include_str!("../contracts/data-declarations.json")).unwrap();
+    let datasets = declarations["datasets"].as_array().unwrap();
+    let excel_files: Vec<String> = datasets[0]["requiredFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let levels_files: Vec<String> = datasets[1]["requiredFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+
+    let excel_zip = bundle.join("gamedata").join("zh_CN-excel.zip");
+    let levels_zip = bundle.join("gamedata-levels").join("zh_CN-levels.zip");
+    let story_zip = bundle.join("storyjson").join("zh_CN.zip");
+    let excel_entries: Vec<(&str, &[u8])> = excel_files
+        .iter()
+        .map(|p| (p.as_str(), &b"{}"[..]))
+        .collect();
+    let levels_entries: Vec<(&str, &[u8])> = levels_files
+        .iter()
+        .map(|p| (p.as_str(), &b"{}"[..]))
+        .collect();
+    prts_mcp_rust::storage::write_zip_entries(&excel_zip, &excel_entries).unwrap();
+    prts_mcp_rust::storage::write_zip_entries(&levels_zip, &levels_entries).unwrap();
+    prts_mcp_rust::storage::write_zip_entries(
+        &story_zip,
+        &[
+            ("zh_CN/gamedata/excel/story_review_table.json", b"{}"),
+            ("zh_CN/storyinfo.json", b"{}"),
+        ],
+    )
+    .unwrap();
+
+    // Status reports json backend and points json_paths at the ZIP archives.
+    let before = snapshot(&f.0);
+    let status_out = f
+        .command()
+        .arg("--bundle-root")
+        .arg(&bundle)
+        .args(["data", "status", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success(), "{status_out:?}");
+    let status = json(&status_out);
+    assert_eq!(status["available_backend"], "json");
+    assert_eq!(
+        status["json_paths"]["excel"],
+        excel_zip.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        status["json_paths"]["levels"],
+        levels_zip.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        status["json_paths"]["story"],
+        story_zip.to_string_lossy().as_ref()
+    );
+    assert_eq!(snapshot(&f.0), before);
+
+    // Full verify validates all three ZIP archives without writing anything.
+    let verify_out = f
+        .command()
+        .arg("--bundle-root")
+        .arg(&bundle)
+        .args(["data", "verify", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(verify_out.status.success(), "{verify_out:?}");
+    let verify = json(&verify_out);
+    assert_eq!(verify["ok"], true);
+    assert_eq!(verify["available_backend"], "json");
+    let checks = verify["checks"].as_array().unwrap();
+    for name in ["excel", "levels", "story"] {
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == name && c["status"] == "ok"),
+            "missing ok check for {name}: {checks:?}"
+        );
+    }
+    assert_eq!(snapshot(&f.0), before);
+
+    // Read-only bundle (0555 dirs / 0444 files on Unix) passes verify cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in [&excel_zip, &levels_zip, &story_zip] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        for dir in [
+            bundle.join("gamedata"),
+            bundle.join("gamedata-levels"),
+            bundle.join("storyjson"),
+            bundle.clone(),
+        ] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let ro_out = f
+            .command()
+            .arg("--bundle-root")
+            .arg(&bundle)
+            .args(["data", "verify", "-o", "json"])
+            .output()
+            .unwrap();
+        // Restore write bits before assertions so Fixture::drop can clean up.
+        for dir in [
+            bundle.clone(),
+            bundle.join("gamedata"),
+            bundle.join("gamedata-levels"),
+            bundle.join("storyjson"),
+        ] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for file in [&excel_zip, &levels_zip, &story_zip] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert!(ro_out.status.success(), "{ro_out:?}");
+        assert_eq!(json(&ro_out)["ok"], true);
+    }
+
+    // A corrupt JSON entry inside zh_CN-levels.zip is caught by `data verify`.
+    let mut bad_levels = levels_entries;
+    bad_levels.push(("zh_CN/gamedata/levels/bad_stage.json", b"{broken"));
+    prts_mcp_rust::storage::write_zip_entries(&levels_zip, &bad_levels).unwrap();
+    let bad_out = f
+        .command()
+        .arg("--bundle-root")
+        .arg(&bundle)
+        .args(["data", "verify", "-o", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(1), "{bad_out:?}");
+    let bad = json(&bad_out);
+    assert_eq!(bad["ok"], false);
+    assert!(bad["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "levels" && c["status"] == "error"));
+}

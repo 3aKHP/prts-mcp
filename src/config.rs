@@ -27,7 +27,7 @@ use crate::tools::output::OutputChannel;
 
 /// Files whose presence marks an excel dataset "complete" (config.ts
 /// REQUIRED_OPERATOR_FILES). Existence only — content checks belong to readers.
-const REQUIRED_OPERATOR_FILES: [&str; 4] = [
+pub(crate) const REQUIRED_OPERATOR_FILES: [&str; 4] = [
     "character_table.json",
     "handbook_info_table.json",
     "charword_table.json",
@@ -146,15 +146,21 @@ pub struct RuntimeConfig {
 #[derive(Debug, Clone)]
 pub struct BundleRoots {
     pub gamedata: PathBuf,
+    pub excel_zip: PathBuf,
     pub levels: PathBuf,
+    pub levels_zip: PathBuf,
     pub storyjson_zip: PathBuf,
 }
 
 impl BundleRoots {
     pub fn of(root: &Path) -> Self {
+        let gamedata = root.join("gamedata");
+        let levels = root.join("gamedata-levels");
         Self {
-            gamedata: root.join("gamedata"),
-            levels: root.join("gamedata-levels"),
+            excel_zip: gamedata.join("zh_CN-excel.zip"),
+            levels_zip: levels.join("zh_CN-levels.zip"),
+            gamedata,
+            levels,
             storyjson_zip: root.join("storyjson").join("zh_CN.zip"),
         }
     }

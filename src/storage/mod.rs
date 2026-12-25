@@ -15,7 +15,8 @@ pub(crate) mod validation;
 
 pub use generation::{activated_pair, activated_root, excel_path_of, gamedata_pair_path_for_read};
 pub use store::{
-    write_zip_entries, DirectoryStore, FallbackStore, JsonStore, StoreError, ZipStore,
+    write_zip_entries, DirectoryStore, FallbackStore, JsonStore, StoreError, ZipDirectoryBackend,
+    ZipStore,
 };
 
 pub(crate) mod digest;

@@ -100,3 +100,4 @@
 | [ADR-0025](ADR-0025-issue-seal-encrypted-diagnostics.md) | 公开 Issue 的后量子加密诊断块机制（`issue-seal`） | Accepted | 2026-12-07 |
 | [ADR-0026](ADR-0026-mitnc-source-license.md) | 源码许可协议由 MIT 变更为 MITNC-1.0 | Accepted | 2026-12-20 |
 | [ADR-0027](ADR-0027-stronghold-multiversion-vfs.md) | 卫戍协议多版本 VFS 双视图与前缀检索契约 | Accepted | 2026-12-24 |
+| [ADR-0028](ADR-0028-bundled-archive-data-storage.md) | 内置只读备用数据的未解压归档存储契约（`prts-mcp-bundle/v2`） | Accepted | 2026-12-25 |
