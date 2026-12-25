@@ -28,7 +28,7 @@ const OCI_INDEX_V1='application/vnd.oci.image.index.v1+json';
 function fixture(mode='fresh',version='3.0.0-alpha.1',dockerOptions={}) {
   const root=mkdtempSync(join(tmpdir(),'prts-publish-test-'));
   const put=(path,body)=>{mkdirSync(dirname(join(root,path)),{recursive:true});writeFileSync(join(root,path),body);};
-  for(const file of ['tools/npm/common.mjs','tools/docker/inventory.mjs','tools/release/common.mjs','tools/release/verify-snapshot.mjs','tools/release/docker-publication.mjs','tools/release/publish-npm.mjs','tools/release/verify-npm-tags.mjs','tools/release/publish-docker.mjs','tools/release/publish-github.mjs','tools/release/release-notes.mjs','tools/release/github-assets.mjs','packaging/native/targets.json','packaging/npm/data-release.json']){
+  for(const file of ['tools/npm/common.mjs','tools/docker/inventory.mjs','tools/release/common.mjs','tools/release/verify-snapshot.mjs','tools/release/docker-publication.mjs','tools/release/npm-publication.mjs','tools/release/publish-npm.mjs','tools/release/verify-npm-tags.mjs','tools/release/publish-docker.mjs','tools/release/publish-github.mjs','tools/release/release-notes.mjs','tools/release/github-assets.mjs','packaging/native/targets.json','packaging/npm/data-release.json']){
     mkdirSync(dirname(join(root,file)),{recursive:true});cpSync(join(project,file),join(root,file));
   }
   put('Cargo.toml',`[package]\nname = "prts-mcp"\nversion = "${version}"\n`);
@@ -290,6 +290,13 @@ test('npm publishes nine dependencies in snapshot order under next',()=>{
     assert.equal(publishes.length,9);assert.deepEqual(publishes.map(c=>c.args[1]),f.manifest.packages.map(p=>join(f.root,'artifacts/release',p.filename)));
     assert(publishes.every(c=>c.args[c.args.indexOf('--tag')+1]==='next'&&c.args.includes('--ignore-scripts')));
     assert(!calls.some(c=>c.args[0]==='dist-tag'));
+    assert.equal(r.stdout.match(/NPM_PACKAGE_VISIBLE:/g)?.length,9);
+    const receipt=JSON.parse(readFileSync(join(f.root,'artifacts/npm-publication.json'),'utf8'));
+    assert.equal(receipt.schema,'prts-mcp-npm-publication/v1');
+    assert.equal(receipt.status,'passed');
+    assert.equal(receipt.waves.length,2);
+    assert.deepEqual(receipt.waves.map(w=>[w.name,w.packageCount]),[['dependencies',7],['entries',2]]);
+    assert.equal(receipt.packages.length,9);
   }finally{f.cleanup();}
 });
 test('npm rejects existing version with different integrity before any publish',()=>{
@@ -340,9 +347,14 @@ test('an upload that never becomes public stops before advancing to dependent wa
     f.env.RUST_NPM_PUBLISH_ENABLED='true';f.env.TEST_NPM_MODE='invisible';f.env.NODE_OPTIONS='--import='+join(f.root,'mock/fetch.mjs');
     const r=f.run('publish-npm');assert.notEqual(r.status,0);assert.match(r.stderr,/within thirty minutes/);
     const published=f.commands().filter(c=>c.args[0]==='publish').map(c=>c.args[1]);
-    assert.equal(published.length,6);
-    assert.deepEqual(published,f.manifest.packages.slice(0,6).map(p=>join(f.root,'artifacts/release',p.filename)));
+    assert.equal(published.length,7);
+    assert.deepEqual(published,f.manifest.packages.slice(0,7).map(p=>join(f.root,'artifacts/release',p.filename)));
     assert(!f.commands().some(c=>c.args[0]==='dist-tag'));
+    const receipt=JSON.parse(readFileSync(join(f.root,'artifacts/npm-publication.json'),'utf8'));
+    assert.equal(receipt.status,'failed');
+    assert.match(receipt.error,/within thirty minutes/);
+    assert.equal(receipt.waves.length,1);
+    assert.equal(receipt.waves[0].name,'dependencies');
   }finally{f.cleanup();}
 });
 
@@ -381,8 +393,13 @@ for(const mode of ['tags-delayed','tags-invisible'])test(`public version with ${
     }else{
       assert.notEqual(r.status,0);assert.match(r.stderr,/within thirty minutes/);
       const published=f.commands().filter(c=>c.args[0]==='publish').map(c=>c.args[1]);
-      assert.equal(published.length,6);
-      assert.deepEqual(published,f.manifest.packages.slice(0,6).map(p=>join(f.root,'artifacts/release',p.filename)));
+      assert.equal(published.length,7);
+      assert.deepEqual(published,f.manifest.packages.slice(0,7).map(p=>join(f.root,'artifacts/release',p.filename)));
+      const receipt=JSON.parse(readFileSync(join(f.root,'artifacts/npm-publication.json'),'utf8'));
+      assert.equal(receipt.status,'failed');
+      assert.match(receipt.error,/within thirty minutes/);
+      assert.equal(receipt.waves.length,1);
+      assert.equal(receipt.waves[0].name,'dependencies');
     }
     assert(!f.commands().some(c=>c.args[0]==='dist-tag'),'Tag visibility waits must not write or repair labels');
   }finally{f.cleanup();}

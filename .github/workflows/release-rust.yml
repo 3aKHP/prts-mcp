@@ -23,7 +23,7 @@ jobs:
           RUST_STABLE_RELEASE_ENABLED: ${{ vars.RUST_STABLE_RELEASE_ENABLED }}
         run: |
           node tools/release/check-version.mjs
-          node --test tools/release/policy.test.mjs tools/npm/canonical-entry.test.mjs tools/release/publication.test.mjs
+          node --test tools/release/policy.test.mjs tools/release/npm-publication.test.mjs tools/npm/canonical-entry.test.mjs tools/release/publication.test.mjs
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             node tools/release/check-version.mjs --release
           fi
@@ -92,6 +92,14 @@ jobs:
         run: |
           node tools/release/check-version.mjs --release
           node tools/release/publish-npm.mjs
+      - name: Retain publication receipt
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: npm-publication-attempt-${{ github.run_attempt }}
+          path: artifacts/npm-publication.json
+          retention-days: 14
+          if-no-files-found: ignore
   publish-pypi:
     needs: [native, cargo-source]
     if: github.event_name == 'push' && github.ref_type == 'tag' && vars.RUST_PYPI_PUBLISH_ENABLED == 'true'

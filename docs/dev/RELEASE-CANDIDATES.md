@@ -80,10 +80,10 @@ node tools/release/probe-native.mjs linux-x64
 
 ## 4. 各渠道发布顺序与标签保护
 
-1. **npm（9 包有序发布）**：
-   - 使用 Node 24 与 `npm >= 11.21.0` 通过 OIDC provenance 签名按依赖顺序发布：`5 个平台包 → @3akhp/prts-mcp-data → @3akhp/prts-mcp-runtime → prts-mcp & prts-mcp-ts`。
-   - 预发布版本显式使用 `--tag next` 发布，并在 30 分钟传播窗口内轮询确认 registry 上的版本 `integrity` 与 `next` 标签均已就位，同时核验 `prts-mcp-ts` 的 `latest` / `lts-2.8` / `lts-1.7` 等既有标签未被改动。
-   - 正式版以 `--tag latest` 发布并确认 `latest` 就位，其余既有标签（包括 `next`）保持不变；安装预发布候选时请显式指定 `@next` 或精确版本号。
+1. **npm（9 包两波有序发布）**：
+   - 使用 Node 24 与 `npm >= 11.21.0` 通过 OIDC provenance 签名分两波发布：第一波（`dependencies`）包含 5 个平台包、`@3akhp/prts-mcp-data` 与 `@3akhp/prts-mcp-runtime`，第二波（`entries`）包含公开入口包 `prts-mcp` 与 `prts-mcp-ts`。
+   - 每波先并发核对本地 SHA-256 与远端已有版本，再串行执行 `npm publish`（或缺失 dist-tag 修复），最后在 30 分钟上限内按有界退避策略并发轮询该波全部包的 version `integrity` 与目标 dist-tag；第一波 7 个内部包全部就位后，才进入第二波发布公开入口包。
+   - 预发布版本显式使用 `--tag next` 发布，并核验既有 `latest`、`lts-2.8` 与 `lts-1.7` 等标签未被改动；正式版以 `--tag latest` 发布并确认 `latest` 就位，其余既有标签（包括 `next`）保持不变。无论成功或失败，`publish-npm` 任务都会保留 `npm-publication-attempt-<n>` 工件（`artifacts/npm-publication.json`），记录逐波与逐包的发布及可见性耗时。
 2. **GHCR（双架构容器镜像）**：
    - 加载经过验证的 `linux-x64` 与 `linux-arm64` 镜像归档，校验 Image ID 与架构后推送单架构标签，并合成多架构 manifest（预发布为 `:3.x.y-...` 与 `:next`；正式版为 `:3.x.y`、`:3` 与 `:latest`，不更新 `:next`）。
 3. **GitHub Releases**：
