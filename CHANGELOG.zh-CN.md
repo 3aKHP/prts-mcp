@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+### 修复
+
+- 旧版 Streamable HTTP 每 15 秒发送一次 SSE 保活注释，不延长会话空闲期限。客户端断开时释放流，会话删除或淘汰时关闭全部关联流并结束空闲计时任务。旧版 HTTP 与 stdio 的 `ping` 请求现返回原 ID 和空结果对象（#401）。
+
 ## [3.3.1] - 2026-12-26
 
 **卫戍协议多版本 VFS、内置备用数据归档存储与发布链路加固**：为卫戍协议版本化赛季（`AUTOCHESS`）新增 `/stronghold_protocol/<season_id>/versions/<version_id>/...` 全版本视图（`ADR-0027`）；将内置只读备用数据切换为 `prts-mcp-bundle/v2` 三份原始未解压 ZIP 归档（`ADR-0028`，`@3akhp/prts-mcp-data` 由 4,011 文件 / 约 522 MB 解压体积降至 8 文件 / 约 60.6 MB）；修复 PyPI 第三方许可完整性并加固 GHCR 写后读回重试；同步优化原生构建缓存、MSRV 检查与 npm 两波发布链路。
