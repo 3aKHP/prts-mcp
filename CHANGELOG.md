@@ -8,6 +8,10 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+### Fixed
+
+- Legacy Streamable HTTP now sends SSE keepalive comments every 15 seconds without extending idle sessions, releases disconnected streams, and closes all streams and the idle timer on session deletion or eviction. Legacy HTTP and stdio `ping` requests now return the original ID and an empty result (#401).
+
 ## [3.3.1] - 2026-12-26
 
 **Stronghold Protocol Multi-Version VFS, Archived Bundled Data & Release Pipeline Hardening**: Exposes all available versions of versioned Stronghold Protocol (`AUTOCHESS`) seasons under `/stronghold_protocol/<season_id>/versions/<version_id>/...` (`ADR-0027`), packages bundled read-only fallback data as three unextracted ZIP archives under `prts-mcp-bundle/v2` (`ADR-0028`, shrinking `@3akhp/prts-mcp-data` from 4,011 files / ~522 MB unpacked to 8 files / ~60.6 MB unpacked), fixes PyPI license notice completeness and GHCR readback resilience, and speeds up CI and npm release publication.

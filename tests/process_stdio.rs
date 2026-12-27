@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 fn spawn_stdio(extra_env: &[(&str, &str)]) -> Child {
     spawn_stdio_profile(
@@ -102,6 +102,28 @@ fn product_and_compatibility_stdio_profiles() {
 }
 
 #[test]
+fn stdio_ping_follows_the_protocol_revision() {
+    for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+        let mut child = spawn_stdio(&[]);
+        let mut init: Value = serde_json::from_str(INIT).unwrap();
+        init["params"]["protocolVersion"] = json!(version);
+        send(&mut child, &init);
+        assert_eq!(recv(&mut child, 1)["result"]["protocolVersion"], version);
+        send(
+            &mut child,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        );
+        send(&mut child, &json!({"jsonrpc":"2.0","method":"ping","id":7}));
+        assert_eq!(
+            recv(&mut child, 7),
+            json!({"jsonrpc":"2.0","id":7,"result":{}})
+        );
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+#[test]
 fn stdio_handshake_and_tools_call() {
     let mut child = spawn_stdio(&[]);
     send(&mut child, &serde_json::from_str(INIT).unwrap());
@@ -169,6 +191,20 @@ fn stdio_modern_then_legacy_initialize_rejected() {
     ).unwrap());
     let discover = recv(&mut child, 10);
     assert_eq!(discover["result"]["supportedVersions"][0], "2026-07-28");
+    send(
+        &mut child,
+        &json!({"jsonrpc":"2.0","method":"ping","id":11,"params":{"_meta":{
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientInfo":{"name":"t","version":"0"},
+            "io.modelcontextprotocol/clientCapabilities":{}
+        }}}),
+    );
+    assert_eq!(recv(&mut child, 11)["error"]["code"], -32601);
+    send(
+        &mut child,
+        &json!({"jsonrpc":"2.0","method":"ping","id":12}),
+    );
+    assert_eq!(recv(&mut child, 12)["error"]["code"], -32601);
     send(&mut child, &serde_json::from_str(INIT).unwrap());
     let rejected = recv(&mut child, 1);
     assert_eq!(rejected["error"]["code"], -32022);

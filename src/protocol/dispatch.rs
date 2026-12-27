@@ -141,6 +141,16 @@ async fn handle_legacy_message(
     let params = jsonrpc::params_of(message);
 
     match method {
+        // A bare ping must not re-enable legacy methods on modern-only stdio.
+        "ping"
+            if !jsonrpc::is_notification(message)
+                && (state.legacy_initialized || !state.modern_established) =>
+        {
+            Dispatched {
+                outcome: WireOutcome::Response(jsonrpc::response(id, json!({}))),
+                status_hint: StatusHint::Ok,
+            }
+        }
         "initialize" => {
             if state.legacy_initialized {
                 return Dispatched {

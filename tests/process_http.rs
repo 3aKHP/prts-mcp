@@ -138,6 +138,21 @@ async fn legacy_protocol_headers_preserve_session_lifecycle_and_tool_calls() {
         )
         .await;
         assert_eq!(status, 202);
+        let ping = json!({"jsonrpc":"2.0","method":"ping","id":"p","params":{}});
+        let (status, echoed, body) =
+            post_with_headers(&origin, ping, Some(&sid), "", &headers).await;
+        assert_eq!(status, 200);
+        assert_eq!(echoed.as_deref(), Some(sid.as_str()));
+        assert_eq!(body, json!({"jsonrpc":"2.0","id":"p","result":{}}));
+        let (status, _, _) = post_with_headers(
+            &origin,
+            json!({"jsonrpc":"2.0","method":"ping"}),
+            Some(&sid),
+            "",
+            &headers,
+        )
+        .await;
+        assert_eq!(status, 202);
         let (status, _, body) =
             post_with_headers(&origin, call_stages(2), Some(&sid), "", &headers).await;
         assert_eq!(status, 200, "tools/call {version}: {body}");
@@ -181,11 +196,87 @@ async fn legacy_protocol_headers_preserve_session_lifecycle_and_tool_calls() {
 }
 
 #[tokio::test]
+async fn delete_and_eviction_end_all_get_streams_and_allow_reinitialization() {
+    for (delete, idle_ms) in [(true, "0"), (false, "1000")] {
+        let port = free_port();
+        let mut child = spawn_http(port, &[("SESSION_IDLE_TIMEOUT_MS", idle_ms)]);
+        let origin = format!("http://127.0.0.1:{port}");
+        wait_health(&origin).await;
+        let client = reqwest::Client::new();
+        let url = format!("{origin}/mcp");
+        let ping = json!({"jsonrpc":"2.0","id":7,"method":"ping"});
+        let (status, _, body) = post(&origin, ping.clone(), None, "").await;
+        assert_eq!(
+            (status, body["error"]["code"].as_i64()),
+            (400, Some(-32000))
+        );
+        let (_, sid, _) = post(&origin, init_body(1), None, "").await;
+        let sid = sid.unwrap();
+        let get = || {
+            client
+                .get(&url)
+                .header("accept", "text/event-stream")
+                .header("mcp-session-id", &sid)
+                .timeout(std::time::Duration::from_secs(4))
+                .send()
+        };
+        let streams = [get().await.unwrap(), get().await.unwrap()];
+        for res in &streams {
+            assert_eq!(res.status(), 200);
+            assert_eq!(res.headers()["content-type"], "text/event-stream");
+            assert_eq!(res.headers()["mcp-session-id"], sid.as_str());
+        }
+        if delete {
+            let res = client
+                .delete(&url)
+                .header("mcp-session-id", &sid)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+        }
+        for res in streams {
+            assert!(res.bytes().await.expect("GET should reach EOF").is_empty());
+        }
+        assert_eq!(get().await.unwrap().status(), 404);
+        let (status, _, body) = post(&origin, ping.clone(), Some(&sid), "").await;
+        assert_eq!(
+            (status, body["error"]["code"].as_i64()),
+            (404, Some(-32002))
+        );
+        let (_, fresh, _) = post(&origin, init_body(2), None, "").await;
+        let fresh = fresh.unwrap();
+        assert_ne!(fresh, sid);
+        let (_, _, body) = post(&origin, ping, Some(&fresh), "").await;
+        assert_eq!(body, json!({"jsonrpc":"2.0","id":7,"result":{}}));
+        child.kill().unwrap();
+        let _ = child.wait();
+    }
+}
+
+#[tokio::test]
 async fn modern_protocol_headers_still_require_the_envelope() {
     let port = free_port();
     let mut child = spawn_http(port, &[]);
     let origin = format!("http://127.0.0.1:{port}");
     wait_health(&origin).await;
+    let (status, _, body) = post_with_headers(
+        &origin,
+        json!({"jsonrpc":"2.0","method":"ping","id":7,"params":{"_meta":{
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientInfo":{"name":"t","version":"0"},
+            "io.modelcontextprotocol/clientCapabilities":{}
+        }}}),
+        None,
+        "",
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "ping"),
+        ],
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(body["error"]["code"], -32601);
     for version in ["2026-07-28", "2026-07-29", " 2026-07-28\t"] {
         let (status, _, body) = post_with_headers(
             &origin,

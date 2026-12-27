@@ -57,7 +57,7 @@ docker run -d --name prts-mcp --restart unless-stopped -p 127.0.0.1:3000:3000 -v
    - **严格的协议边界防呆**：若请求声明了 `MCP-Protocol-Version` 等现代协议头却遗漏了必需的 `_meta` 信封（或未带 `Mcp-Method`），服务端会明确返回 `400 Bad Request`（错误码 `-32602` / `-32020`），而不会静默误路由到 Legacy 分支。
 
 2. **Legacy 会话生命周期、空闲驱逐与重连恢复**：
-   - **空闲超时驱逐（`SESSION_IDLE_TIMEOUT_MS`）**：为防止断开后未发送 `DELETE /mcp` 的 Legacy 客户端无限占用内存，服务端对每个 Legacy 会话启动独立的空闲看门狗。默认空闲满 **24 小时（`86400000` 毫秒）** 无任何请求即自动驱逐该会话；每次收到合法请求都会刷新最后活跃时间并按剩余预算重设局部定时器。若需调整超时时间，可配置 `SESSION_IDLE_TIMEOUT_MS`（设为 `<= 0` 或非数值则禁用空闲驱逐）。
+   - **空闲超时驱逐（`SESSION_IDLE_TIMEOUT_MS`）**：为防止断开后未发送 `DELETE /mcp` 的 Legacy 客户端无限占用内存，服务端对每个 Legacy 会话启动独立的空闲看门狗。默认空闲满 **24 小时（`86400000` 毫秒）** 即自动驱逐该会话。仅进入该会话的 `POST /mcp` 请求会刷新最后活跃时间。`GET /mcp` 建立的 SSE 流及每 15 秒发送的保活注释均不会延长会话寿命。会话删除或驱逐后，关联的 SSE 流随即关闭。若需调整超时时间，可配置 `SESSION_IDLE_TIMEOUT_MS`（设为 `<= 0` 或非数值则禁用空闲驱逐）。
    - **会话丢失时的客户端行为与自动重初始化**：
      - 当容器重启或会话因空闲超时被驱逐后，旧的 `Mcp-Session-Id` 失效。
      - 若客户端携带已失效的 `Mcp-Session-Id` 发起普通调用（如 `tools/call`），服务端会返回 **HTTP `404 Not Found`（JSON-RPC `-32002`）**，并在错误消息中提示客户端/用户重连。
