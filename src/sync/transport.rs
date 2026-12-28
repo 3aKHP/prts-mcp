@@ -783,8 +783,19 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_direct_body_falls_back_to_configured_mirror_with_fresh_hash() {
-        use tokio::io::AsyncWriteExt;
-        use tokio::net::TcpListener;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn read_http_head(stream: &mut TcpStream) {
+            let mut req = Vec::with_capacity(512);
+            let mut buf = [0_u8; 512];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") && req.len() < 8192 {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+        }
 
         let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let direct_addr = direct.local_addr().unwrap();
@@ -793,21 +804,29 @@ mod tests {
 
         let direct_task = tokio::spawn(async move {
             if let Ok((mut stream, _)) = direct.accept().await {
+                read_http_head(&mut stream).await;
                 // Send >8 KiB partial body (larger than BufWriter and mirror payload) then stall.
                 let partial = vec![b'X'; 16 * 1024];
                 let _ = stream
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32768\r\n\r\n")
                     .await;
                 let _ = stream.write_all(&partial).await;
+                let _ = stream.flush().await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
         let mirror_task = tokio::spawn(async move {
             if let Ok((mut stream, _)) = mirror.accept().await {
+                read_http_head(&mut stream).await;
                 let body = b"mirror-ok";
-                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
                 let _ = stream.write_all(resp.as_bytes()).await;
                 let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
             }
         });
 
@@ -821,7 +840,7 @@ mod tests {
             .download_limited(
                 &format!("http://{direct_addr}/asset.bin"),
                 &dest,
-                150,
+                500,
                 65_536,
             )
             .await
