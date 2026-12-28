@@ -373,25 +373,29 @@ impl ReqwestTransport {
         Ok(Transfer { response, deadline })
     }
 
-    async fn consume(
-        &self,
-        target: Target<'_>,
-        timeout_ms: u64,
-    ) -> Result<Transfer, TransportError> {
+    async fn json(&self, target: Target<'_>, timeout_ms: u64) -> Result<Value, TransportError> {
+        let read_json = |transfer: Transfer| async move {
+            transfer.check_length(MAX_JSON_BYTES)?;
+            let mut bytes = Vec::new();
+            transfer.write_to(&mut bytes, MAX_JSON_BYTES, None).await?;
+            serde_json::from_slice(&bytes).map_err(|e| TransportError::InvalidJson(e.to_string()))
+        };
         let url = target.url();
         let mut last_error = match self.attempt(target, timeout_ms).await {
             Ok(transfer) => {
                 let status = transfer.response.status();
                 if status.is_success() {
-                    return Ok(transfer);
-                }
-                if status == StatusCode::NOT_FOUND {
+                    match read_json(transfer).await {
+                        Ok(value) => return Ok(value),
+                        Err(err) => err,
+                    }
+                } else if status == StatusCode::NOT_FOUND {
                     return Err(TransportError::AssetNotFound(url.to_owned()));
-                }
-                if status.is_client_error() {
+                } else if status.is_client_error() {
                     return Err(TransportError::Http(status.as_u16()));
+                } else {
+                    TransportError::Http(status.as_u16())
                 }
-                TransportError::Http(status.as_u16())
             }
             Err(err) => err,
         };
@@ -400,7 +404,12 @@ impl ReqwestTransport {
                 continue;
             };
             match self.attempt(Target::Public(&candidate), timeout_ms).await {
-                Ok(transfer) if transfer.response.status().is_success() => return Ok(transfer),
+                Ok(transfer) if transfer.response.status().is_success() => {
+                    match read_json(transfer).await {
+                        Ok(value) => return Ok(value),
+                        Err(err) => last_error = err,
+                    }
+                }
                 Ok(transfer) => {
                     last_error = TransportError::Http(transfer.response.status().as_u16())
                 }
@@ -410,37 +419,67 @@ impl ReqwestTransport {
         Err(last_error)
     }
 
-    async fn json(&self, target: Target<'_>, timeout_ms: u64) -> Result<Value, TransportError> {
-        let transfer = self.consume(target, timeout_ms).await?;
-        transfer.check_length(MAX_JSON_BYTES)?;
-        let mut bytes = Vec::new();
-        transfer.write_to(&mut bytes, MAX_JSON_BYTES, None).await?;
-        serde_json::from_slice(&bytes).map_err(|e| TransportError::InvalidJson(e.to_string()))
-    }
-
     async fn stream_file(
         &self,
         url: &str,
         dest: &Path,
         timeout_ms: u64,
         limit: u64,
-        hasher: Option<Sha256>,
+        compute_hash: bool,
     ) -> Result<(u64, Option<String>), TransportError> {
-        let transfer = self
-            .consume(Target::Public(&self.public_url(url)?), timeout_ms)
-            .await?;
+        let primary = self.public_url(url)?;
         let limit = limit.min(MAX_ASSET_BYTES);
-        transfer.check_length(limit)?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| TransportError::Network(e.to_string()))?;
         }
-        let file = timeout_at(transfer.deadline, tokio::fs::File::create(dest))
-            .await
-            .map_err(timed_out)?
-            .map_err(|e| TransportError::Network(e.to_string()))?;
-        transfer
-            .write_to(tokio::io::BufWriter::new(file), limit, hasher)
-            .await
+        let write_candidate = |transfer: Transfer| async move {
+            transfer.check_length(limit)?;
+            let file = timeout_at(transfer.deadline, tokio::fs::File::create(dest))
+                .await
+                .map_err(timed_out)?
+                .map_err(|e| TransportError::Network(e.to_string()))?;
+            let hasher = compute_hash.then(Sha256::new);
+            transfer
+                .write_to(tokio::io::BufWriter::new(file), limit, hasher)
+                .await
+        };
+
+        let mut last_error = match self.attempt(Target::Public(&primary), timeout_ms).await {
+            Ok(transfer) => {
+                let status = transfer.response.status();
+                if status.is_success() {
+                    match write_candidate(transfer).await {
+                        Ok(result) => return Ok(result),
+                        Err(err) => err,
+                    }
+                } else if status == StatusCode::NOT_FOUND {
+                    return Err(TransportError::AssetNotFound(primary.as_str().to_owned()));
+                } else if status.is_client_error() {
+                    return Err(TransportError::Http(status.as_u16()));
+                } else {
+                    TransportError::Http(status.as_u16())
+                }
+            }
+            Err(err) => err,
+        };
+        for mirror in &self.mirrors {
+            let Ok(candidate) = self.public_url(&format!("{mirror}/{}", primary.as_str())) else {
+                continue;
+            };
+            match self.attempt(Target::Public(&candidate), timeout_ms).await {
+                Ok(transfer) if transfer.response.status().is_success() => {
+                    match write_candidate(transfer).await {
+                        Ok(result) => return Ok(result),
+                        Err(err) => last_error = err,
+                    }
+                }
+                Ok(transfer) => {
+                    last_error = TransportError::Http(transfer.response.status().as_u16())
+                }
+                Err(err) => last_error = err,
+            }
+        }
+        Err(last_error)
     }
 }
 
@@ -481,9 +520,7 @@ impl Transport for ReqwestTransport {
         timeout_ms: u64,
         limit: u64,
     ) -> Result<DownloadStats, TransportError> {
-        let (bytes, sha256) = self
-            .stream_file(url, dest, timeout_ms, limit, Some(Sha256::new()))
-            .await?;
+        let (bytes, sha256) = self.stream_file(url, dest, timeout_ms, limit, true).await?;
         Ok(DownloadStats {
             bytes,
             sha256: sha256.expect("requested SHA-256"),
@@ -496,7 +533,7 @@ impl Transport for ReqwestTransport {
         dest: &Path,
         timeout_ms: u64,
     ) -> Result<u64, TransportError> {
-        self.stream_file(url, dest, timeout_ms, MAX_ASSET_BYTES, None)
+        self.stream_file(url, dest, timeout_ms, MAX_ASSET_BYTES, false)
             .await
             .map(|(bytes, _)| bytes)
     }
@@ -508,7 +545,7 @@ impl Transport for ReqwestTransport {
         timeout_ms: u64,
         limit: u64,
     ) -> Result<u64, TransportError> {
-        self.stream_file(url, dest, timeout_ms, limit, None)
+        self.stream_file(url, dest, timeout_ms, limit, false)
             .await
             .map(|(bytes, _)| bytes)
     }
@@ -611,6 +648,53 @@ mod tests {
         let err = transfer.write_to(&mut output, 4, None).await.unwrap_err();
         assert!(err.to_string().contains("exceeds"));
         assert_eq!(output, b"abc");
+    }
+
+    #[tokio::test]
+    async fn stalled_direct_body_falls_back_to_configured_mirror_with_fresh_hash() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct.local_addr().unwrap();
+        let mirror = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror_addr = mirror.local_addr().unwrap();
+
+        let direct_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = direct.accept().await {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let mirror_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = mirror.accept().await {
+                let body = b"mirror-ok";
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            }
+        });
+
+        let transport = ReqwestTransport::new(vec![format!("http://{mirror_addr}")], None);
+        let dir =
+            std::env::temp_dir().join(format!("prts-sync-mirror-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("asset.bin");
+        let stats = transport
+            .download_limited(&format!("http://{direct_addr}/asset.bin"), &dest, 150, 1024)
+            .await
+            .expect("mirror must recover stalled direct body");
+        assert_eq!(stats.bytes, 9);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"mirror-ok");
+        let mut expected_hasher = Sha256::new();
+        expected_hasher.update(b"mirror-ok");
+        assert_eq!(stats.sha256, expected_hasher.finish());
+        direct_task.abort();
+        let _ = mirror_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

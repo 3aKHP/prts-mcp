@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::activation::safe_extract_zip;
-use super::discovery::{asset_url, list_releases, list_releases_paginated};
+use super::discovery::{asset_url_with_mirrors, list_releases, list_releases_paginated};
 use super::images_meta::{
     active_generation, generation_meta, load_meta, parse_index, save_meta, version_hash,
     ImagesIndex, IMAGES_META,
@@ -308,7 +308,8 @@ async fn sync_images_locked(
     }
 
     // Tag differs (or first sync) → download index.json and rebuild.
-    let Some(index_url) = asset_url(&delta_release, "index.json") else {
+    let mirrors = transport.mirrors();
+    let Some(index_url) = asset_url_with_mirrors(&delta_release, "index.json", &mirrors) else {
         return offline_or_no_data(image_dir, "Failed to download index.json");
     };
     let rel_dir = match releases_dir(image_dir).await {
@@ -424,7 +425,9 @@ async fn sync_images_locked(
     // Fail fast on a missing delta asset BEFORE the baseline download, so a
     // broken chain never burns the transfer budget (#179).
     for (chain_version, chain_release) in &pending {
-        if asset_url(chain_release, &delta_asset_name(chain_version)).is_none() {
+        if asset_url_with_mirrors(chain_release, &delta_asset_name(chain_version), &mirrors)
+            .is_none()
+        {
             return offline_or_no_data(
                 image_dir,
                 &format!(
@@ -465,7 +468,7 @@ async fn sync_images_locked(
                     .download_file(
                         &source.download_url(&baseline_tag, shard_file),
                         &shard_zip,
-                        30_000,
+                        900_000,
                     )
                     .await
                     .map_err(|e| SyncError::Message(format!("{e} downloading {shard_file}")))?;
@@ -477,7 +480,9 @@ async fn sync_images_locked(
         // Delta overlay in version order; failures propagate so a
         // half-applied chain never activates.
         for (chain_version, chain_release) in &pending {
-            let Some(delta_url) = asset_url(chain_release, &delta_asset_name(chain_version)) else {
+            let Some(delta_url) =
+                asset_url_with_mirrors(chain_release, &delta_asset_name(chain_version), &mirrors)
+            else {
                 return Err(SyncError::Message(format!(
                     "images delta asset missing: {}",
                     delta_asset_name(chain_version)
@@ -485,7 +490,7 @@ async fn sync_images_locked(
             };
             let delta_zip = staging.join(".delta.zip");
             transport
-                .download_file(&delta_url, &delta_zip, 30_000)
+                .download_file(&delta_url, &delta_zip, 900_000)
                 .await
                 .map_err(|e| {
                     SyncError::Message(format!(

@@ -267,7 +267,11 @@ pub fn asset_url(release: &Value, asset_name: &str) -> Option<String> {
     asset_url_with_mirrors(release, asset_name, &[])
 }
 
-fn asset_url_with_mirrors(release: &Value, asset_name: &str, mirrors: &[String]) -> Option<String> {
+pub(crate) fn asset_url_with_mirrors(
+    release: &Value,
+    asset_name: &str,
+    mirrors: &[String],
+) -> Option<String> {
     let asset = release
         .get("assets")?
         .as_array()?

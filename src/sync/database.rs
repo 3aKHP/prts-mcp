@@ -55,8 +55,9 @@ pub async fn sync_with_source(
         .as_str()
         .ok_or("Missing data release tag")?;
     let version = discovery::parse_data_tag(tag).ok_or("Invalid data release tag")?;
-    let manifest_url =
-        discovery::asset_url(&release, "manifest.json").ok_or("SQLite release has no manifest")?;
+    let mirrors = transport.mirrors();
+    let manifest_url = discovery::asset_url_with_mirrors(&release, "manifest.json", &mirrors)
+        .ok_or("SQLite release has no manifest")?;
     let value = transport
         .fetch_json(&manifest_url, 30_000)
         .await
@@ -78,8 +79,8 @@ pub async fn sync_with_source(
     let stage = io::Staging(root.join(format!(".stage-{}", uuid::Uuid::new_v4().simple())));
     std::fs::create_dir(&stage.0).map_err(|e| e.to_string())?;
     let compressed = stage.0.join("data.sqlite.gz");
-    let url =
-        discovery::asset_url(&release, &manifest.asset).ok_or("SQLite release asset missing")?;
+    let url = discovery::asset_url_with_mirrors(&release, &manifest.asset, &mirrors)
+        .ok_or("SQLite release asset missing")?;
     let stats = tokio::time::timeout(
         Duration::from_secs(600),
         transport.download_limited(&url, &compressed, 600_000, manifest.compressed_size),
