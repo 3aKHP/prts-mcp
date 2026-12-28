@@ -374,19 +374,22 @@ impl ReqwestTransport {
     }
 
     async fn json(&self, target: Target<'_>, timeout_ms: u64) -> Result<Value, TransportError> {
-        let read_json = |transfer: Transfer| async move {
+        let read_bytes = |transfer: Transfer| async move {
             transfer.check_length(MAX_JSON_BYTES)?;
             let mut bytes = Vec::new();
             transfer.write_to(&mut bytes, MAX_JSON_BYTES, None).await?;
-            serde_json::from_slice(&bytes).map_err(|e| TransportError::InvalidJson(e.to_string()))
+            Ok::<Vec<u8>, TransportError>(bytes)
         };
         let url = target.url();
         let mut last_error = match self.attempt(target, timeout_ms).await {
             Ok(transfer) => {
                 let status = transfer.response.status();
                 if status.is_success() {
-                    match read_json(transfer).await {
-                        Ok(value) => return Ok(value),
+                    match read_bytes(transfer).await {
+                        Ok(bytes) => {
+                            return serde_json::from_slice(&bytes)
+                                .map_err(|e| TransportError::InvalidJson(e.to_string()));
+                        }
                         Err(err) => err,
                     }
                 } else if status == StatusCode::NOT_FOUND {
@@ -405,8 +408,11 @@ impl ReqwestTransport {
             };
             match self.attempt(Target::Public(&candidate), timeout_ms).await {
                 Ok(transfer) if transfer.response.status().is_success() => {
-                    match read_json(transfer).await {
-                        Ok(value) => return Ok(value),
+                    match read_bytes(transfer).await {
+                        Ok(bytes) => {
+                            return serde_json::from_slice(&bytes)
+                                .map_err(|e| TransportError::InvalidJson(e.to_string()));
+                        }
                         Err(err) => last_error = err,
                     }
                 }
@@ -434,14 +440,34 @@ impl ReqwestTransport {
         }
         let write_candidate = |transfer: Transfer| async move {
             transfer.check_length(limit)?;
-            let file = timeout_at(transfer.deadline, tokio::fs::File::create(dest))
-                .await
-                .map_err(timed_out)?
-                .map_err(|e| TransportError::Network(e.to_string()))?;
-            let hasher = compute_hash.then(Sha256::new);
-            transfer
-                .write_to(tokio::io::BufWriter::new(file), limit, hasher)
-                .await
+            let part = dest.with_file_name(format!(
+                ".{}.{}.part",
+                dest.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("download"),
+                uuid::Uuid::new_v4().simple()
+            ));
+            let deadline = transfer.deadline;
+            let result = async {
+                let file = timeout_at(deadline, tokio::fs::File::create(&part))
+                    .await
+                    .map_err(timed_out)?
+                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                let hasher = compute_hash.then(Sha256::new);
+                let written = transfer
+                    .write_to(tokio::io::BufWriter::new(file), limit, hasher)
+                    .await?;
+                timeout_at(deadline, tokio::fs::rename(&part, dest))
+                    .await
+                    .map_err(timed_out)?
+                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                Ok(written)
+            }
+            .await;
+            if result.is_err() {
+                let _ = tokio::fs::remove_file(&part).await;
+            }
+            result
         };
 
         let mut last_error = match self.attempt(Target::Public(&primary), timeout_ms).await {
@@ -662,9 +688,12 @@ mod tests {
 
         let direct_task = tokio::spawn(async move {
             if let Ok((mut stream, _)) = direct.accept().await {
+                // Send >8 KiB partial body (larger than BufWriter and mirror payload) then stall.
+                let partial = vec![b'X'; 16 * 1024];
                 let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32768\r\n\r\n")
                     .await;
+                let _ = stream.write_all(&partial).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
