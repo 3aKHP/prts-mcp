@@ -63,14 +63,14 @@
 ### 4. 消费端合并优先级与故障隔离（PRTS-MCP）
 
 - **向后兼容**：旧数据包不含 `_akdp/stronghold_protocol.json` 时，行为与 3.3.1 完全一致。
-- **独立元数据作用域**：每个活表或归档赛季/版本严格使用自身的 `(basic_info, auto_chess_data)` 执行 `Season::mount()`，杜绝跨版本元数据污染。
+- **独立元数据作用域**：每个活表或归档赛季/版本严格使用自身的 `autoChessData`（`versionInfoDict`、`bandDataDict`、`bossInfoDict`）执行 `Season::mount()`，杜绝跨版本元数据污染；赛季级名称（`basicInfo`）在赛季仍存在于活表时统一以活表为准，仅对纯归档赛季使用归档 `basicInfo`（各显式版本自身仍可经由独立的 `versionInfoDict` 保留所属版本的 `seasonName` 与时间戳）。
 - **确定性优先级**：
   1. 活表 `AUTOCHESS_SEASON` 存在同 `season_id` 时，活表整季胜出，忽略同 ID 归档；
-  2. 活表 `AUTOCHESS` 存在非空版本映射时，活表版本始终胜出；仅当归档同 `season_id` 亦为 `kind: "AUTOCHESS"` 时，补充挂载活表中不存在的归档 `version_id`（默认视图继续按全量可用版本的最高语义版本判定，遵循 [ADR-0027](ADR-0027-stronghold-multiversion-vfs.md)）；若归档 `kind` 不同则忽略归档；
-  3. 活表缺失的 `season_id` 直接按归档原始形态挂载（`AUTOCHESS_SEASON` 不生成 `versions/`，`AUTOCHESS` 生成默认视图与 `versions/<version_id>`）；
+  2. 活表 `AUTOCHESS` 存在非空版本映射时，活表版本始终胜出；仅当归档同 `season_id` 亦为 `kind: "AUTOCHESS"` 时，补充挂载活表中不存在的归档 `version_id`（沿用活表赛季级 `basicInfo`，但每个归档版本严格使用其独立的 `autoChessData`；默认视图继续按全量可用版本的最高语义版本判定，遵循 [ADR-0027](ADR-0027-stronghold-multiversion-vfs.md)）；若归档 `kind` 不同则忽略归档；
+  3. 活表缺失的 `season_id` 直接按归档原始形态与归档 `basicInfo` 挂载（`AUTOCHESS_SEASON` 不生成 `versions/`，`AUTOCHESS` 生成默认视图与 `versions/<version_id>`）；
   4. 即使活表当前不包含任何正式卫戍赛季，只要归档非空仍正常挂载。
 - **可调用目标与检索契约**：延续 [ADR-0027](ADR-0027-stronghold-multiversion-vfs.md) 的默认搜索去重、`versions/` 显式前缀搜索与同名关卡权重区分（60/50）；所有指向干员、关卡与敌人的可调用 `target` 继续按当前快照通用表实时校验，目标缺失时展示名回退至原 ID 且不生成无效跳转。
-- **损坏隔离**：归档文件存在但 JSON 损坏、schema 版本不识别、含非法路径段、`AUTOCHESS` 版本映射为空或含 `act1vautochess` 时，`StrongholdProtocol::load()` 返回显式错误，由 [ADR-0024](ADR-0024-gamemode-vfs-architecture.md) 的两级隔离保障 `/integrated_strategies` 正常可用并在根目录浏览/全局搜索中暴露告警。
+- **损坏隔离**：归档文件存在但 JSON 损坏、schema 版本不识别、来源元字段类型或值非法、含非法路径段（包括被活表覆盖的归档载荷内的全部 VFS 条目 ID）、`AUTOCHESS` 版本映射为空或含 `act1vautochess` 时，`StrongholdProtocol::load()` 在冲突裁决前即返回显式错误，由 [ADR-0024](ADR-0024-gamemode-vfs-architecture.md) 的两级隔离保障 `/integrated_strategies` 正常可用并在根目录浏览/全局搜索中暴露告警。
 
 ## 后果
 

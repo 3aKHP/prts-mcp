@@ -3825,8 +3825,17 @@ async fn stronghold_archive_live_precedence_and_scoped_version_metadata() {
 
 #[tokio::test]
 async fn stronghold_archive_only_mounts_without_live_formal_seasons() {
+    // Lookup-only keys are not VFS entry IDs.
+    let mut legacy = historical_season("act1autochess");
+    for field in [
+        "charChessDataDict",
+        "effectDescParamDataDict",
+        "effectBuffInfoDataDict",
+    ] {
+        legacy["season"][field]["lookup/key"] = json!({});
+    }
     let history = archive(json!({
-        "act1autochess":historical_season("act1autochess"),
+        "act1autochess":legacy,
         "act3autochess":historical_versions(json!({"V3_1":historical_version("V3_1","retired",10)}))
     }));
     for live in [
@@ -3863,6 +3872,54 @@ async fn stronghold_archive_only_mounts_without_live_formal_seasons() {
 }
 
 #[tokio::test]
+async fn stronghold_archive_validates_all_entry_ids_before_live_precedence() {
+    let live = stronghold_version_fixture(json!({"V3_1":{}}), json!({})).to_string();
+    let rogue = roguelike().to_string();
+    for (season, version, field, bad_id) in [
+        // Live whole season shadows the archived whole season.
+        ("act1autochess", None, "stageDatasDict", "../invalid"),
+        ("act1autochess", None, "bandDataListDict", ""),
+        ("act1autochess", None, "bossInfoDict", "a/b"),
+        // Live version shadows its archived duplicate.
+        ("act3autochess", Some("V3_1"), "charShopChessDatas", ""),
+        ("act3autochess", Some("V3_1"), "garrisonDataDict", ".."),
+        ("act3autochess", Some("V3_1"), "bondInfoDict", "a/b"),
+        // Incompatible kinds, in both directions.
+        (
+            "act2autochess",
+            Some("V2_1"),
+            "trapChessDataDict",
+            "../invalid",
+        ),
+        ("act2autochess", Some("V2_1"), "effectInfoDataDict", "a\\b"),
+        ("act3autochess", None, "modeDataDict", "."),
+    ] {
+        let mut row = if let Some(key) = version {
+            historical_versions(json!({(key):historical_version(key, "retired", 10)}))
+        } else {
+            historical_season("act1autochess")
+        };
+        let payload = match version {
+            Some(key) => &mut row["versions"][key]["payload"],
+            None => &mut row["season"],
+        };
+        payload[field][bad_id] = json!({"weight":1});
+        let history = archive(json!({(season):row}));
+        let fixture = Fixture::new(
+            &[
+                (ACTIVITY_TABLE, &live),
+                (ROGUE_TABLE, &rogue),
+                (STRONGHOLD_ARCHIVE, &history),
+            ],
+            &[],
+        );
+        for app in fixture.apps_with_bundle() {
+            assert_stronghold_fault(&app, &format!("包含无效 ID：{bad_id:?}")).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn stronghold_archive_rejects_malformed_data_even_when_shadowed_by_live() {
     let legacy = historical_season("act1autochess");
     let version = historical_version("V3_1", "retired", 10);
@@ -3888,6 +3945,20 @@ async fn stronghold_archive_rejects_malformed_data_even_when_shadowed_by_live() 
             .as_object_mut()
             .unwrap()
             .remove(field);
+        invalid.push(archive(json!({"act3autochess":row})));
+    }
+    for (field, value) in [
+        ("releaseTag", json!(null)),
+        ("versionId", json!("")),
+        ("activityTableSha256", json!(false)),
+        ("firstCaptured", json!(123)),
+        ("lastVerified", json!("   ")),
+        ("publicationRevision", json!(0)),
+        ("publicationRevision", json!(-1)),
+        ("publicationRevision", json!("1")),
+    ] {
+        let mut row = versioned.clone();
+        row["versions"]["V3_1"]["source"][field] = value;
         invalid.push(archive(json!({"act3autochess":row})));
     }
     for (field, value) in [

@@ -50,7 +50,7 @@ English readers: the root [README](../README.md#english) and [Security Policy](.
 - **架构、编码与协作规范**
   - [dev/ENVIRONMENT.md](dev/ENVIRONMENT.md)：跨平台开发环境搭建与本地验证命令（Linux/WSL、Windows、macOS）。
   - [dev/STYLE.md](dev/STYLE.md)：Rust 架构分层、代码规范、CHANGELOG 编写规则与已知工程陷阱。
-  - [dev/adr/README.md](dev/adr/README.md)：架构决策记录（ADR）索引与撰写规范——自 3.1 起逐条记录影响契约、公开行为、数据语义、分发与安全姿态的决策（含 ADR-0001 至 ADR-0026）。
+  - [dev/adr/README.md](dev/adr/README.md)：架构决策记录（ADR）索引与撰写规范——自 3.1 起逐条记录影响契约、公开行为、数据语义、分发与安全姿态的决策（完整索引见该文件）。
   - [dev/DOCUMENTING.md](dev/DOCUMENTING.md)：公开文档写作、角色划分与审查规范。
   - [dev/WORKFLOW.md](dev/WORKFLOW.md)：变更分级、本地独立 Code Review、非阻塞外部 Bot Review、普通与全量 CI 策略、最小验证矩阵及安全依赖更新分流。
   - [dev/SLD.md](dev/SLD.md)：受托连续推进（SLD 体系）、部署前 CR（Pre-Deploy CR）、SubAgent 并行开发、多 PR 连续推进与 CI 依赖审计飘红处置规范。
