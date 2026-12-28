@@ -35,11 +35,11 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
       - name: Configure Windows compiler and SDK
@@ -57,7 +57,7 @@ jobs:
         run: rustup show
       - name: Restore native Cargo cache
         id: native-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -66,11 +66,10 @@ jobs:
             .native-cache/cargo/git
             .native-cache/msrv-target
             target
-          # Start clean after switching to CARGO_PROFILE_DEV_DEBUG=0 and removing
-          # .native-cache/msrv-target on non-representative platforms (linux-arm64, darwin-x64),
-          # so native-v4- fallback restores cannot drag back old debuginfo or obsolete MSRV outputs.
-          key: native-v5-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
-          restore-keys: native-v5-${{ matrix.platform }}-
+          # Start clean after adding build.rs, native/**, and vendor/** to the
+          # native Cargo cache key so C/FFI changes always rebuild cleanly.
+          key: native-v6-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs', 'native/**', 'vendor/**', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
+          restore-keys: native-v6-${{ matrix.platform }}-
       - name: Install Unix shell verification dependencies
         if: runner.os == 'Linux'
         run: |
@@ -88,17 +87,17 @@ jobs:
       - name: Run Linux archive in minimal glibc 2.28 runtime
         if: runner.os == 'Linux'
         run: node tools/native/probe.mjs ${{ matrix.platform }} --baseline
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.11'
-      - uses: astral-sh/setup-uv@v9.0.0
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
       - name: Pack and install native Python wheels without publishing
         run: |
           uv run --locked --project tools/pypi python tools/pypi/pack.py ${{ matrix.platform }}
           uv run --locked --project tools/pypi node tools/pypi/probe.mjs ${{ matrix.platform }}
       - name: Retain native wheels and installation evidence
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: pypi-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
           path: |
@@ -106,7 +105,7 @@ jobs:
             artifacts/pypi/${{ matrix.platform }}/package.json
             artifacts/pypi/${{ matrix.platform }}/pypi-evidence.json
           retention-days: 14
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .runtime/npm-data
           key: npm-bundle-data-${{ hashFiles('packaging/npm/data-release.json') }}
@@ -117,11 +116,11 @@ jobs:
         run: node tools/npm/pack.mjs ${{ matrix.platform }}
       - name: Verify real npm install, npx, lockfile and native entry behavior
         run: node tools/npm/probe.mjs ${{ matrix.platform }}
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         if: runner.os == 'Linux'
         with:
           bun-version: '1.3.14'
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         if: runner.os == 'Linux'
         with:
           path: .reference/ts-v2.8.1
@@ -141,7 +140,7 @@ jobs:
         run: node tools/docker/probe.mjs ${{ matrix.platform }}
       - name: Retain loadable Docker image and native lifecycle evidence
         if: always() && runner.os == 'Linux'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: docker-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
           path: |
@@ -153,7 +152,7 @@ jobs:
           retention-days: 14
       - name: Retain npm tarballs and installation evidence (no publication)
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: npm-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
           path: |
@@ -166,7 +165,7 @@ jobs:
           retention-days: 14
       - name: Retain installable archive and evidence (no publication)
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: native-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
           path: |
@@ -188,7 +187,7 @@ jobs:
           node tools/release/probe-native.mjs ${{ matrix.platform }}
       - name: Retain native candidate and data acceptance (no publication)
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: candidate-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
           path: |
@@ -207,7 +206,7 @@ jobs:
       - name: Save pruned Cargo cache
         if: always() && !cancelled() && github.ref_type != 'tag' && steps.native-cache.outputs.cache-hit != 'true' && steps.native-build.outcome == 'success' && steps.prune-cache.outcome == 'success'
         continue-on-error: true
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -216,26 +215,26 @@ jobs:
             .native-cache/cargo/git
             .native-cache/msrv-target
             target
-          key: native-v5-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
+          key: native-v6-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs', 'native/**', 'vendor/**', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
 
   collect:
     name: Complete Rust candidate snapshot
     needs: native
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts/incoming
       - name: Verify all native candidates, npm packages and Docker images
         run: node tools/release/collect.mjs artifacts/incoming
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: rust-release-candidate
           path: artifacts/release/

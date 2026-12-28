@@ -12,10 +12,10 @@ jobs:
   version:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
       - name: Check one product version and publication scope
@@ -42,19 +42,19 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
       - name: Install the candidate Cargo toolchain
         run: rustup show
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: cargo-source-candidate
           path: artifacts/cargo
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
         id: auth
       - name: Publish and verify the exact source candidate
         env:
@@ -71,17 +71,31 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
       - name: Use the audited OIDC-capable npm CLI
-        run: npm install --global npm@11.21.0
-      - uses: actions/download-artifact@v8
+        run: |
+          npm_tgz="${RUNNER_TEMP}/npm-11.21.0.tgz"
+          curl --proto '=https' --tlsv1.2 -sSf https://registry.npmjs.org/npm/-/npm-11.21.0.tgz -o "$npm_tgz"
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const expected = "sha512-Zov8KhamNneiLdELtj5YALtNmJW4L4fCLTzjfpzXG2w6MSHcf0UxgdlK5uloCuksWT+7mGUU7wi79cO6RqivPg==";
+            const actual = "sha512-" + crypto.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64");
+            if (actual !== expected) {
+              throw new Error(`npm tarball integrity mismatch: expected ${expected}, got ${actual}`);
+            }
+          ' "$npm_tgz"
+          npm install --global --ignore-scripts "$npm_tgz"
+          rm -f "$npm_tgz"
+          test "$(npm --version)" = "11.21.0"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: rust-release-candidate
           path: artifacts/release
@@ -94,7 +108,7 @@ jobs:
           node tools/release/publish-npm.mjs
       - name: Retain publication receipt
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: npm-publication-attempt-${{ github.run_attempt }}
           path: artifacts/npm-publication.json
@@ -109,17 +123,17 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.11'
-      - uses: astral-sh/setup-uv@v9.0.0
-      - uses: actions/download-artifact@v8
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: rust-release-candidate
           path: artifacts/release
@@ -131,7 +145,7 @@ jobs:
         run: uv run --locked --project tools/pypi python tools/pypi/publish.py prepare
       - name: Upload immutable native wheels with OIDC attestations
         if: steps.prepare.outputs.count != '0'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: artifacts/pypi-upload/
       - name: Verify published file hashes and metadata
@@ -140,7 +154,7 @@ jobs:
           RUST_STABLE_RELEASE_ENABLED: ${{ vars.RUST_STABLE_RELEASE_ENABLED }}
         run: uv run --locked --project tools/pypi python tools/pypi/publish.py verify
       - name: Retain publication receipt
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: pypi-publication-attempt-${{ github.run_attempt }}
           path: artifacts/pypi-publication.json
@@ -161,19 +175,19 @@ jobs:
       contents: write
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           package-manager-cache: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: rust-release-candidate
           path: artifacts/release
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

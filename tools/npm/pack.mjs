@@ -52,7 +52,7 @@ function make(name, fields, fill, expectedFiles = []) {
 }
 const platformName = `@3akhp/prts-mcp-${id}`;
 make(platformName, { description: `PRTS-MCP native Rust payload (${id})`, license: 'SEE LICENSE IN LICENSE',
-  os: [target.os], cpu: [target.arch], ...(target.os === 'linux' ? { libc: 'glibc' } : {}),
+  os: [target.os], cpu: [target.arch], ...(target.os === 'linux' ? { libc: ['glibc'] } : {}),
   files: ['bin/','BUILD.json','ABI.json','SHA256SUMS','licenses/','THIRD-PARTY.json','LICENSE','NOTICE'] }, dir => {
   for (const entry of readdirSync(nativeDir)) {
     cpSync(join(nativeDir, entry), join(dir, entry), { recursive: true });

@@ -19,8 +19,26 @@ if [ "$warm_cache" = "1" ]; then
 else
   mkdir -p "$out" "$CARGO_HOME" "$RUSTUP_HOME"
 fi
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/prts-rustup.sh
-bash /tmp/prts-rustup.sh -y --no-modify-path --profile minimal --default-toolchain "$rust_toolchain"
+rustup_version="1.29.4"
+case "$PRTS_NATIVE_TARGET" in
+  x86_64-unknown-linux-gnu)
+    rustup_sha256="dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
+    ;;
+  aarch64-unknown-linux-gnu)
+    rustup_sha256="62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125"
+    ;;
+  *)
+    echo "Unsupported PRTS_NATIVE_TARGET for pinned rustup-init: ${PRTS_NATIVE_TARGET}" >&2
+    exit 1
+    ;;
+esac
+curl --proto '=https' --tlsv1.2 -sSf \
+  "https://static.rust-lang.org/rustup/archive/${rustup_version}/${PRTS_NATIVE_TARGET}/rustup-init" \
+  -o /tmp/rustup-init
+printf '%s  %s\n' "$rustup_sha256" /tmp/rustup-init | sha256sum -c -
+chmod +x /tmp/rustup-init
+/tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$rust_toolchain"
+rm -f /tmp/rustup-init
 export PATH="$CARGO_HOME/bin:$PATH"
 if [ "$run_msrv" = "1" ]; then
   rustup toolchain install "$msrv_version" --profile minimal

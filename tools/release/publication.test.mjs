@@ -1185,3 +1185,42 @@ test('idempotent Docker recovery reuses matching remote images and immutable ind
     } finally { f.cleanup(); }
   }
 });
+
+test('release workflows pin external actions, hash C/FFI native cache inputs, and validate installers and npm libc', () => {
+  const workflow = name => readFileSync(join(project, '.github/workflows', name + '.yml'), 'utf8');
+  for (const name of ['release-rust', 'native-platforms', 'native-cache-warm', 'cargo-source', 'pages']) {
+    const usesMatches = [...workflow(name).matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)].map(m => m[1]);
+    assert(usesMatches.length > 0, `expected uses entries in ${name}.yml`);
+    for (const ref of usesMatches) {
+      if (ref.startsWith('./')) continue;
+      assert.match(ref, /@[0-9a-f]{40}$/, `${name}.yml must pin external action ${ref} to a 40-char commit SHA`);
+    }
+  }
+  for (const name of ['native-platforms', 'native-cache-warm']) {
+    const text = workflow(name);
+    const cacheKeys = [...text.matchAll(/^\s*key:\s*(native-v\d+-.+)$/gm)].map(m => m[1]);
+    assert.equal(cacheKeys.length, 2, `${name}.yml must define restore and save native cache keys`);
+    for (const key of cacheKeys) {
+      for (const required of ["'build.rs'", "'native/**'", "'vendor/**'"]) {
+        assert(key.includes(required), `${name}.yml cache key missing ${required}: ${key}`);
+      }
+    }
+  }
+  const warm = workflow('native-cache-warm');
+  for (const pathEntry of ['- build.rs', '- native/**', '- vendor/**']) {
+    assert(warm.includes(pathEntry), `native-cache-warm.yml push paths missing ${pathEntry}`);
+  }
+  const linuxBuild = readFileSync(join(project, 'tools/native/linux-build.sh'), 'utf8');
+  const dockerSource = readFileSync(join(project, 'packaging/docker/Dockerfile.source'), 'utf8');
+  assert(!linuxBuild.includes('sh.rustup.rs'), 'linux-build.sh must not execute unverified sh.rustup.rs');
+  assert(!dockerSource.includes('sh.rustup.rs'), 'Dockerfile.source must not execute unverified sh.rustup.rs');
+  assert(linuxBuild.includes('sha256sum -c -'), 'linux-build.sh must verify rustup-init checksum');
+  assert(dockerSource.includes('sha256sum -c -'), 'Dockerfile.source must verify rustup-init checksum');
+  const releaseRust = workflow('release-rust');
+  assert(releaseRust.includes('npm install --global --ignore-scripts'), 'release-rust.yml must install npm CLI with --ignore-scripts');
+  assert(releaseRust.includes('sha512-Zov8KhamNneiLdELtj5YALtNmJW4L4fCLTzjfpzXG2w6MSHcf0UxgdlK5uloCuksWT+7mGUU7wi79cO6RqivPg=='), 'release-rust.yml must verify npm tarball integrity');
+  const packMjs = readFileSync(join(project, 'tools/npm/pack.mjs'), 'utf8');
+  const registryMjs = readFileSync(join(project, 'tools/npm/registry.mjs'), 'utf8');
+  assert(packMjs.includes("libc: ['glibc']"), 'tools/npm/pack.mjs must declare libc as an array');
+  assert(registryMjs.includes("libc:['glibc']"), 'tools/npm/registry.mjs must declare libc as an array');
+});

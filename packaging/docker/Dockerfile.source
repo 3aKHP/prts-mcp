@@ -3,7 +3,18 @@ FROM ubuntu:24.04 AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl build-essential && rm -rf /var/lib/apt/lists/*
 ENV CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup
 ENV PATH=/opt/cargo/bin:$PATH
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64) target="x86_64-unknown-linux-gnu"; sha256="dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13" ;; \
+      aarch64) target="aarch64-unknown-linux-gnu"; sha256="62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125" ;; \
+      *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl --proto '=https' --tlsv1.2 -sSf "https://static.rust-lang.org/rustup/archive/1.29.4/${target}/rustup-init" -o /tmp/rustup-init; \
+    printf '%s  %s\n' "$sha256" /tmp/rustup-init | sha256sum -c -; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --default-toolchain none --profile minimal; \
+    rm -f /tmp/rustup-init
 WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
 COPY README.md LICENSE NOTICE ./
