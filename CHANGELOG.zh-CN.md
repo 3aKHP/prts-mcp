@@ -6,6 +6,8 @@
 
 2.8.1 基线时的原始分语言更新日志可在 [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) 查看（[Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)），1.7.1 与 1.7.2 的维护记录来自已发布的 [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) 与 [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) 标签。
 
+## [Unreleased]
+
 ## [3.3.2] - 2026-12-28
 
 **卫戍协议历史赛季归档、旧版 SSE/Ping 修复与失败重跑工件加固**：新增卫戍协议可选历史退役赛季与版本归档消费支持（`zh_CN/gamedata/excel/_akdp/stronghold_protocol.json`、`prts-mcp-stronghold-archive/v1`、`ADR-0029`），在解压 JSON、内置 ZIP 与 SQLite 三种后端统一生效且零 SQLite Schema 变更；修复旧版 Streamable HTTP 空闲 SSE 泄漏并恢复旧版 HTTP/stdio `ping` 响应；加固 CI 与发布流水线失败重跑的按 attempt 工件隔离以规避非单调工件 ID 隐患；并补强集成战略月度小队回归测试与 Legacy 协议版本文档。
