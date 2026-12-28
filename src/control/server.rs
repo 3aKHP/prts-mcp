@@ -221,6 +221,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     let _ = connection(stream, state, permit).await;
                 });
             }
+            #[cfg(unix)]
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
             Err(error) if transient_accept_error(&error) => {
                 crate::log_warn(&format!(

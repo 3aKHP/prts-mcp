@@ -9,14 +9,14 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio_stream::{wrappers::WatchStream, StreamExt};
 
 use crate::diagnostics::RuntimeMetrics;
@@ -233,10 +233,115 @@ fn messages_of(body: &Value) -> &[Value] {
     }
 }
 
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const BATCH_TOO_LARGE_MARKER: &str = "__prts_batch_too_large__";
+
+enum ParsedBody {
+    Valid(Value),
+    BatchTooLarge,
+}
+
+fn parse_bounded_json_body(bytes: &[u8]) -> Result<ParsedBody, serde_json::Error> {
+    struct BoundedTopLevel;
+
+    impl<'de> serde::de::DeserializeSeed<'de> for BoundedTopLevel {
+        type Value = Value;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct TopLevelVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for TopLevelVisitor {
+                type Value = Value;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON value or bounded JSON-RPC batch array")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                    Ok(Value::Bool(v))
+                }
+
+                fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                    Ok(Value::Number(v.into()))
+                }
+
+                fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                    Ok(Value::Number(v.into()))
+                }
+
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
+                    Ok(serde_json::Number::from_f64(v)
+                        .map(Value::Number)
+                        .unwrap_or(Value::Null))
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                    Ok(Value::String(v.to_owned()))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Value, E> {
+                    Ok(Value::String(v))
+                }
+
+                fn visit_none<E>(self) -> Result<Value, E> {
+                    Ok(Value::Null)
+                }
+
+                fn visit_unit<E>(self) -> Result<Value, E> {
+                    Ok(Value::Null)
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    let mut items =
+                        Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_JSONRPC_BATCH_LEN));
+                    while let Some(item) = seq.next_element::<Value>()? {
+                        if items.len() == MAX_JSONRPC_BATCH_LEN {
+                            return Err(serde::de::Error::custom(BATCH_TOO_LARGE_MARKER));
+                        }
+                        items.push(item);
+                    }
+                    Ok(Value::Array(items))
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut obj = Map::new();
+                    while let Some((k, v)) = map.next_entry::<String, Value>()? {
+                        obj.insert(k, v);
+                    }
+                    Ok(Value::Object(obj))
+                }
+            }
+
+            deserializer.deserialize_any(TopLevelVisitor)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    match serde::de::DeserializeSeed::deserialize(BoundedTopLevel, &mut de) {
+        Ok(value) => {
+            de.end()?;
+            Ok(ParsedBody::Valid(value))
+        }
+        Err(err) if err.to_string().contains(BATCH_TOO_LARGE_MARKER) => {
+            Ok(ParsedBody::BatchTooLarge)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Only a host and optional decimal port are valid here. In particular, do
 /// not accept credentials, paths or URL parser normalization of malformed input.
-fn authority_host(authority: &str) -> Option<String> {
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+fn authority_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+    let (host, port_suffix) = if let Some(rest) = authority.strip_prefix('[') {
         let (address, suffix) = rest.split_once(']')?;
         let address = address.parse::<std::net::Ipv6Addr>().ok()?;
         (address.to_string(), suffix)
@@ -258,13 +363,27 @@ fn authority_host(authority: &str) -> Option<String> {
         }
         (name.to_ascii_lowercase(), suffix)
     };
-    if !port.is_empty() {
-        let digits = port.strip_prefix(':')?;
-        if !digits.bytes().all(|c| c.is_ascii_digit()) || digits.parse::<u16>().is_err() {
+    let port = if port_suffix.is_empty() {
+        None
+    } else {
+        let digits = port_suffix.strip_prefix(':')?;
+        if !digits.bytes().all(|c| c.is_ascii_digit()) {
             return None;
         }
-    }
-    Some(host)
+        Some(digits.parse::<u16>().ok()?)
+    };
+    Some((host, port))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn effective_port(scheme: &str, port: Option<u16>) -> u16 {
+    port.unwrap_or(if scheme == "https" { 443 } else { 80 })
 }
 
 fn origin_allowed(headers: &HeaderMap) -> bool {
@@ -275,13 +394,18 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
     if origins.next().is_some() {
         return false;
     }
-    let Some((scheme, authority)) = origin.to_str().ok().and_then(|s| s.split_once("://")) else {
+    let Some((raw_scheme, authority)) = origin.to_str().ok().and_then(|s| s.split_once("://"))
+    else {
         return false;
     };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+    let origin_scheme = if raw_scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else if raw_scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
         return false;
-    }
-    let target = match headers.get("x-forwarded-host") {
+    };
+    let target_raw = match headers.get("x-forwarded-host") {
         Some(value) => value
             .to_str()
             .ok()
@@ -289,12 +413,38 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
             .map(str::trim),
         None => headers.get(header::HOST).and_then(|v| v.to_str().ok()),
     };
-    let (Some(origin), Some(target)) = (authority_host(authority), target.and_then(authority_host))
-    else {
+    let (Some((origin_host, origin_port)), Some((target_host, target_port))) = (
+        authority_host_port(authority),
+        target_raw.and_then(authority_host_port),
+    ) else {
         return false;
     };
-    let loopback = |host: &str| matches!(host, "localhost" | "127.0.0.1" | "::1");
-    origin == target || (loopback(&origin) && loopback(&target))
+    if is_loopback_host(&origin_host) && is_loopback_host(&target_host) {
+        return true;
+    }
+    let target_scheme = match headers.get("x-forwarded-proto") {
+        Some(value) => {
+            let Some(proto) = value
+                .to_str()
+                .ok()
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+            else {
+                return false;
+            };
+            if proto.eq_ignore_ascii_case("https") {
+                "https"
+            } else if proto.eq_ignore_ascii_case("http") {
+                "http"
+            } else {
+                return false;
+            }
+        }
+        None => "http",
+    };
+    origin_scheme == target_scheme
+        && origin_host == target_host
+        && effective_port(origin_scheme, origin_port) == effective_port(target_scheme, target_port)
 }
 
 pub async fn run_http(
@@ -370,12 +520,92 @@ async fn mcp_endpoint(
     method: Method,
     query: Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
-    mcp_endpoint_inner(state.0, method, query, headers, || {
-        serde_json::from_slice(&body)
+    mcp_endpoint_with_body(state.0, method, query, headers, body).await
+}
+
+async fn mcp_endpoint_with_body(
+    shared: Arc<Shared>,
+    method: Method,
+    query: Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    if !origin_allowed(&headers) {
+        return finish_with_metrics(
+            &shared,
+            &Value::Null,
+            transport_error(
+                StatusCode::FORBIDDEN,
+                -32000,
+                "Forbidden: Cross-origin request rejected",
+                Value::Null,
+            ),
+        );
+    }
+    if method != Method::POST {
+        return mcp_endpoint_inner(shared, method, query, headers, || {
+            Ok(ParsedBody::Valid(Value::Null))
+        })
+        .await;
+    }
+    if !content_type_is_json(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+    ) {
+        return finish_with_metrics(
+            &shared,
+            &Value::Null,
+            transport_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                -32000,
+                "Unsupported Media Type: Content-Type must be application/json",
+                Value::Null,
+            ),
+        );
+    }
+    if !accept_allows_event_stream(accept) || !accept_allows_json(accept) {
+        return finish_with_metrics(
+            &shared,
+            &Value::Null,
+            transport_error(
+                StatusCode::NOT_ACCEPTABLE,
+                -32000,
+                "Not Acceptable: Client must accept both application/json and text/event-stream",
+                Value::Null,
+            ),
+        );
+    }
+    let bytes = match axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return finish_with_metrics(
+                &shared,
+                &Value::Null,
+                transport_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    -32000,
+                    "Payload Too Large: Request body exceeds limit",
+                    Value::Null,
+                ),
+            );
+        }
+    };
+    mcp_endpoint_inner(shared, method, query, headers, || {
+        parse_bounded_json_body(&bytes)
     })
     .await
+}
+
+fn finish_with_metrics(shared: &Shared, parsed: &Value, response: Response) -> Response {
+    if let Some(metrics) = shared.metrics.as_ref() {
+        let token = metrics.begin_request(parsed);
+        metrics.finish_request(token, response.status().as_u16());
+    }
+    response
 }
 
 async fn mcp_endpoint_inner(
@@ -383,7 +613,7 @@ async fn mcp_endpoint_inner(
     method: Method,
     Query(query): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
-    parse: impl FnOnce() -> serde_json::Result<Value>,
+    parse: impl FnOnce() -> serde_json::Result<ParsedBody>,
 ) -> Response {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
     let prepared = if !origin_allowed(&headers) {
@@ -415,15 +645,20 @@ async fn mcp_endpoint_inner(
         ))
     } else {
         // D-005/D-006: unparseable bodies (including lone UTF-16 surrogates)
-        // get an explicit JSON-RPC parse error.
-        parse().map_err(|err| {
-            transport_error(
+        // get an explicit JSON-RPC parse error; oversized batch arrays are
+        // rejected before allocating past MAX_JSONRPC_BATCH_LEN.
+        match parse() {
+            Ok(ParsedBody::Valid(value)) => Ok(value),
+            Ok(ParsedBody::BatchTooLarge) => {
+                Err(batch_error("Invalid Request: batch length exceeds limit"))
+            }
+            Err(err) => Err(transport_error(
                 StatusCode::BAD_REQUEST,
                 -32700,
                 &format!("Parse error: {err}"),
                 Value::Null,
-            )
-        })
+            )),
+        }
     };
 
     let metrics = shared.metrics.as_ref();
@@ -729,7 +964,7 @@ mod tests {
             Method::POST,
             Query(Default::default()),
             headers,
-            Bytes::from(serde_json::to_vec(body).unwrap()),
+            Body::from(serde_json::to_vec(body).unwrap()),
         )
         .await
     }
@@ -773,7 +1008,7 @@ mod tests {
                 || {
                     parses += 1;
                     assert!(!raw.is_empty(), "body parsed before header guards");
-                    serde_json::from_str(raw)
+                    parse_bounded_json_body(raw.as_bytes())
                 },
             )
             .await;
@@ -788,62 +1023,193 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn origin_guard_compares_hosts_and_allows_non_browser_clients() {
+    async fn oversized_body_respects_origin_first_and_records_413_in_metrics() {
         let shared = shared();
-        for (origin, host, forwarded, allowed) in [
-            (None, None, None, true),
+        let huge = vec![b' '; MAX_HTTP_BODY_BYTES + 16];
+        let mut cross_origin = post_headers();
+        cross_origin.insert(header::HOST, "api.example".parse().unwrap());
+        cross_origin.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        let resp = mcp_endpoint(
+            State(shared.clone()),
+            Method::POST,
+            Query(Default::default()),
+            cross_origin,
+            Body::from(huge.clone()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = mcp_endpoint(
+            State(shared.clone()),
+            Method::POST,
+            Query(Default::default()),
+            post_headers(),
+            Body::from(huge),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let metrics = shared.metrics.as_ref().unwrap().snapshot("test", None, &[]);
+        assert_eq!(metrics["requests"]["total"], 2);
+        assert_eq!(metrics["requests"]["http_errors_total"], 2);
+    }
+
+    #[test]
+    fn bounded_parser_rejects_huge_compact_batch_without_full_allocation() {
+        let mut raw = Vec::from("[");
+        for i in 0..10_000 {
+            if i > 0 {
+                raw.push(b',');
+            }
+            raw.extend_from_slice(br#"{"id":1,"method":"ping"}"#);
+        }
+        raw.push(b']');
+        assert!(matches!(
+            parse_bounded_json_body(&raw).unwrap(),
+            ParsedBody::BatchTooLarge
+        ));
+    }
+
+    #[tokio::test]
+    async fn origin_guard_compares_origin_tuple_and_allows_non_browser_clients() {
+        let shared = shared();
+        for (origin, host, forwarded_host, forwarded_proto, allowed) in [
+            (None, None, None, None, true),
+            (
+                Some("http://API.example:3000"),
+                Some("api.example:3000"),
+                None,
+                None,
+                true,
+            ),
             (
                 Some("https://API.example:443"),
                 Some("api.example:3000"),
                 None,
-                true,
+                None,
+                false,
             ),
-            (Some("http://localhost:80"), Some("127.0.0.1"), None, true),
-            (Some("http://[::1]:80"), Some("LOCALHOST:3000"), None, true),
-            (Some("http://127.0.0.1"), Some("[::1]:3000"), None, true),
+            (
+                Some("http://api.example"),
+                Some("api.example"),
+                None,
+                Some("https"),
+                false,
+            ),
             (
                 Some("https://api.example"),
-                Some("internal"),
-                Some("Api.Example:80, internal"),
+                Some("internal:5102"),
+                Some("Api.Example, internal"),
+                Some("https, http"),
+                true,
+            ),
+            (
+                Some("https://api.example:8443"),
+                Some("internal:5102"),
+                Some("api.example:8443"),
+                Some("https"),
+                true,
+            ),
+            (
+                Some("https://api.example:8443"),
+                Some("internal:5102"),
+                Some("api.example"),
+                Some("https"),
+                false,
+            ),
+            (
+                Some("http://localhost:80"),
+                Some("127.0.0.1"),
+                None,
+                None,
+                true,
+            ),
+            (
+                Some("http://127.0.0.2:6274"),
+                Some("127.0.0.1:3000"),
+                None,
+                None,
+                true,
+            ),
+            (
+                Some("http://[::1]:80"),
+                Some("LOCALHOST:3000"),
+                None,
+                None,
+                true,
+            ),
+            (
+                Some("http://127.0.0.1"),
+                Some("[::1]:3000"),
+                None,
+                None,
                 true,
             ),
             (
                 Some("https://api.example"),
                 Some("api.example"),
                 Some("other, api.example"),
+                Some("https"),
                 false,
             ),
-            (Some("http://localhost"), Some("api.example"), None, false),
-            (Some("https://api.example"), None, None, false),
+            (
+                Some("http://localhost"),
+                Some("api.example"),
+                None,
+                None,
+                false,
+            ),
+            (Some("https://api.example"), None, None, None, false),
             (
                 Some("https://other.example"),
                 Some("api.example"),
                 None,
+                Some("https"),
                 false,
             ),
-            (Some("null"), Some("localhost"), None, false),
-            (Some("file://localhost"), Some("localhost"), None, false),
+            (Some("null"), Some("localhost"), None, None, false),
+            (
+                Some("file://localhost"),
+                Some("localhost"),
+                None,
+                None,
+                false,
+            ),
             (
                 Some("http://user@localhost"),
                 Some("localhost"),
                 None,
+                None,
                 false,
             ),
-            (Some("https://localhost/"), Some("localhost"), None, false),
+            (
+                Some("https://localhost/"),
+                Some("localhost"),
+                None,
+                None,
+                false,
+            ),
             (
                 Some("http://localhost:65536"),
                 Some("localhost"),
                 None,
+                None,
                 false,
             ),
-            (Some("http://[::1"), Some("localhost"), None, false),
-            (Some("http://localhost"), Some("localhost:bad"), None, false),
+            (Some("http://[::1"), Some("localhost"), None, None, false),
+            (
+                Some("http://localhost"),
+                Some("localhost:bad"),
+                None,
+                None,
+                false,
+            ),
         ] {
             let mut headers = post_headers();
             for (name, value) in [
                 ("origin", origin),
                 ("host", host),
-                ("x-forwarded-host", forwarded),
+                ("x-forwarded-host", forwarded_host),
+                ("x-forwarded-proto", forwarded_proto),
             ] {
                 if let Some(value) = value {
                     headers.insert(name, value.parse().unwrap());
@@ -876,7 +1242,7 @@ mod tests {
                 method,
                 Query(Default::default()),
                 headers.clone(),
-                Bytes::new(),
+                Body::empty(),
             )
             .await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -1020,7 +1386,7 @@ mod tests {
                 method.clone(),
                 Query(Default::default()),
                 headers.clone(),
-                Bytes::from_static(br#"{"method":"ping","id":1}"#),
+                Body::from(&b"{\"method\":\"ping\",\"id\":1}"[..]),
             )
             .await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
