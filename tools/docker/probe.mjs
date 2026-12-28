@@ -35,13 +35,15 @@ async function asyncRun(command,args,env=process.env){
 }
 function fileInventory(dir){const hashes={};function visit(p){for(const e of readdirSync(p,{withFileTypes:true})){const f=join(p,e.name);if(e.isDirectory())visit(f);else{assert(e.isFile());hashes[f.slice(dir.length+1)]=sha(f);}}}visit(dir);return hashes;}
 function payloadHashes(dir){const files=fileInventory(dir);return Object.fromEntries(Object.entries(files).filter(([f])=>!f.endsWith('.lock')&&!f.includes('/archives/')));}
-async function http(name,vol,{separate=false,env={},networkName=network}={}){
- containers.add(name);docker(['run','-d','--name',name,...ownedUser,...readonly,...mounts(vol,separate),'--network',networkName,
- '-p','127.0.0.1::3000',...envArgs({...env,PRTS_TRANSPORT:' HtTp ',HOST:'0.0.0.0'}),image]);
+async function http(name,vol,{separate=false,env={},networkName=network,networkContainer=null}={}){
+ const netArgs=networkContainer?['--network',`container:${networkContainer}`]:['--network',networkName,'-p','127.0.0.1::3000'];
+ containers.add(name);docker(['run','-d','--name',name,...ownedUser,...readonly,...mounts(vol,separate),...netArgs,
+ ...envArgs({...env,PRTS_TRANSPORT:' HtTp ',HOST:'0.0.0.0'}),image]);
  const details=JSON.parse(docker(['inspect',name]))[0];
  assert(details.State.Running,`${JSON.stringify(details.State)} ${docker(['logs',name],{maxBuffer:1<<20})}`);
- const bindings=details.NetworkSettings.Ports['3000/tcp'];
- assert(bindings?.length,`Port not published: ${JSON.stringify({ports:details.NetworkSettings.Ports,bindings:details.HostConfig.PortBindings,network:details.HostConfig.NetworkMode})}`);
+ const portOwner=networkContainer?JSON.parse(docker(['inspect',networkContainer]))[0]:details;
+ const bindings=portOwner.NetworkSettings.Ports['3000/tcp'];
+ assert(bindings?.length,`Port not published: ${JSON.stringify({ports:portOwner.NetworkSettings.Ports,bindings:portOwner.HostConfig.PortBindings,network:details.HostConfig.NetworkMode})}`);
  const port=bindings[0].HostPort;
  const origin=`http://127.0.0.1:${port}`;let ready=false;
  for(let i=0;i<150;i++){try{if((await fetch(origin+'/health',{signal:AbortSignal.timeout(500)})).ok){ready=true;break;}}catch{}await delay(100);}
@@ -80,10 +82,16 @@ try {
  writeFileSync(join(fixture,'assets.txt'),lines.join('\n')+'\n');
  json(join(fixture,'releases.json'),[{tag_name:pin.release_tag,created_at:'2026-10-08T05:00:00Z',assets:pin.assets.map(a=>({name:a.name,browser_download_url:`https://github.com/${pin.repo}/releases/download/${pin.release_tag}/${a.name}`}))}]);
  docker(['pull',mirrorImage],{stdio:'inherit'});
- containers.add(mirror);docker(['run','-d','--name',mirror,'--network',network,'-p','127.0.0.1::8080',...ownedUser,'--read-only',
+async function waitMirror(name){
+ const port=JSON.parse(docker(['inspect',name]))[0].NetworkSettings.Ports['8080/tcp'][0].HostPort;
+ let ready=false;
+ for(let i=0;i<100;i++){try{if((await fetch(`http://127.0.0.1:${port}/https://api.github.com/test`,{signal:AbortSignal.timeout(500)})).ok){ready=true;break;}}catch{}await delay(100);}
+ assert(ready,`Mirror ${name} not ready: ${docker(['logs',name],{maxBuffer:1<<20})}`);
+ return port;
+}
+ containers.add(mirror);docker(['run','-d','--name',mirror,'--network',network,'-p','127.0.0.1::8080','-p','127.0.0.1::3000',...ownedUser,'--read-only',
  '-v',`${fixture}:/fixture:ro`,'-v',`${join(root,'tools/docker/mirror.mjs')}:/mirror.mjs:ro`,mirrorImage,'node','/mirror.mjs','/fixture']);
- const mirrorPort=JSON.parse(docker(['inspect',mirror]))[0].NetworkSettings.Ports['8080/tcp'][0].HostPort;
- for(let i=0;i<100;i++){try{if((await fetch(`http://127.0.0.1:${mirrorPort}/https://api.github.com/test`)).ok)break;}catch{}await delay(100);}
+ const mirrorPort=await waitMirror(mirror);
  const legacyBase=join(temp,'legacy'),legacy=join(legacyBase,'prts-mcp');mkdirSync(legacyBase);
  const tsEnv={...process.env,IMAGES_ENABLED:'false',LOCAL_IMAGE:'false',PRTS_AUTO_SYNC_INTERVAL_SECONDS:'0',PRTS_OUTPUT_CHANNEL:'content',HTTPS_PROXY:'http://127.0.0.1:9',https_proxy:'http://127.0.0.1:9'};
  for(const key of Object.keys(tsEnv))if(/^(PRTS_MCP_ROOT|PRTS_IMAGE_DIR|GAMEDATA_PATH|STORYJSON_PATH|GITHUB_TOKEN|GITHUB_MIRRORS)$/.test(key))delete tsEnv[key];
@@ -103,7 +111,7 @@ try {
  checks.push({case:'legacy four separate mounts read extract_meta without root pair pointer'});
  console.log(`DOCKER_STAGE: ${id} real in-container sync and offline recovery`);
  const synced=volume(join(temp,'synced'));
- const active=await http(`${prefix}-sync`,synced,{networkName:network,env:{PRTS_DATA_BACKEND:'json',GITHUB_MIRRORS:`http://${mirror}:8080/`,HTTPS_PROXY:'http://127.0.0.1:9',https_proxy:'http://127.0.0.1:9'}});
+ const active=await http(`${prefix}-sync`,synced,{networkContainer:mirror,env:{PRTS_DATA_BACKEND:'json',GITHUB_MIRRORS:'http://127.0.0.1:8080/',HTTPS_PROXY:'http://127.0.0.1:9',https_proxy:'http://127.0.0.1:9'}});
  let ready=false;for(let i=0;i<240;i++){if(existsSync(join(synced,'.gamedata_pair.json'))&&existsSync(join(synced,'storyjson/zh_CN.zip'))){ready=true;break;}await delay(500);}
  assert(ready,docker(['logs',`${prefix}-sync`],{maxBuffer:1<<22}));
  assert.match(JSON.stringify(await active.call('get_operator_basic_info',{name:'阿米娅'})),/阿米娅/);await stop(`${prefix}-sync`);
@@ -111,7 +119,7 @@ try {
  assert.match(JSON.stringify(await recovered.call('list_stages')),/关卡列表/);await stop(`${prefix}-recovery`);assert.deepEqual(payloadHashes(synced),syncedBefore);
  checks.push({case:'non-root real sync into whole /data then offline restart without destructive resync'});
  const separateVol=volume(join(temp,'separate-sync'));
- const separateActive=await http(`${prefix}-separate-sync`,separateVol,{separate:true,networkName:network,env:{PRTS_DATA_BACKEND:'json',GITHUB_MIRRORS:`http://${mirror}:8080/`,HTTPS_PROXY:'http://127.0.0.1:9',https_proxy:'http://127.0.0.1:9'}});
+ const separateActive=await http(`${prefix}-separate-sync`,separateVol,{separate:true,networkContainer:mirror,env:{PRTS_DATA_BACKEND:'json',GITHUB_MIRRORS:'http://127.0.0.1:8080/',HTTPS_PROXY:'http://127.0.0.1:9',https_proxy:'http://127.0.0.1:9'}});
  ready=false;for(let i=0;i<240;i++){if(existsSync(join(separateVol,'gamedata/archives/extract_meta.json'))&&existsSync(join(separateVol,'gamedata-levels/archives/extract_meta.json'))&&existsSync(join(separateVol,'storyjson/zh_CN.zip'))){ready=true;break;}await delay(500);}
  assert(ready,docker(['logs',`${prefix}-separate-sync`],{maxBuffer:1<<22}));await stop(`${prefix}-separate-sync`);
  const separateRecovered=await http(`${prefix}-separate-recovery`,separateVol,{separate:true,env:{PRTS_DATA_BACKEND:'json'}});assert.match(JSON.stringify(await separateRecovered.call('list_stages')),/关卡列表/);await stop(`${prefix}-separate-recovery`);
@@ -130,11 +138,12 @@ try {
  writeFileSync(join(sqliteFixture,'assets.txt'),`${sqliteBase}/manifest.json manifest.json\n${sqliteBase}/${descriptor.asset} ${descriptor.asset}\n`);
  json(join(sqliteFixture,'releases.json'),[{tag_name:sqliteTag,assets:['manifest.json',descriptor.asset].map(name=>({name,browser_download_url:`${sqliteBase}/${name}`}))}]);
  const sqliteMirror=`${mirror}-sqlite`;
- containers.add(sqliteMirror);docker(['run','-d','--name',sqliteMirror,'--network',network,...ownedUser,'--read-only',
+ containers.add(sqliteMirror);docker(['run','-d','--name',sqliteMirror,'--network',network,'-p','127.0.0.1::8080','-p','127.0.0.1::3000',...ownedUser,'--read-only',
    '-v',`${sqliteFixture}:/fixture:ro`,'-v',`${join(root,'tools/docker/mirror.mjs')}:/mirror.mjs:ro`,mirrorImage,'node','/mirror.mjs','/fixture']);
+ await waitMirror(sqliteMirror);
  const sqliteVol=volume(join(temp,'sqlite-sync'));
  const debugEnv={PRTS_METRICS_ENABLED:'true',PRTS_DEBUG_TOKEN:'sqlite-probe-token'};
- const sqliteApp=await http(`${prefix}-sqlite`,sqliteVol,{env:{...debugEnv,GITHUB_MIRRORS:`http://${sqliteMirror}:8080/`}});
+ const sqliteApp=await http(`${prefix}-sqlite`,sqliteVol,{networkContainer:sqliteMirror,env:{...debugEnv,GITHUB_MIRRORS:'http://127.0.0.1:8080/'}});
  ready=false;for(let i=0;i<240;i++){if(existsSync(join(sqliteVol,'database/active'))){ready=true;break;}await delay(500);}
  assert(ready,docker(['logs',`${prefix}-sqlite`],{maxBuffer:1<<22}));
  const backend=await (await fetch(sqliteApp.origin+'/debug/metrics',{headers:{Authorization:'Bearer sqlite-probe-token'}})).json();
@@ -162,7 +171,7 @@ try {
  scope:'native Docker packaging and isolated fixture lifecycle; real-client candidate E2E/complete release upgrades and rollback remain M4'});
  console.log(`DOCKER_VERIFY_PASS: ${checks.length} checks (${id})`);
 }finally {
- for(const name of containers){try{docker(['rm','-f',name]);}catch{}}
+ for(const name of [...containers].reverse()){try{docker(['rm','-f',name]);}catch{}}
  if(networkCreated)try{docker(['network','rm',network]);}catch{}
  rmSync(temp,{recursive:true,force:true});
 }
