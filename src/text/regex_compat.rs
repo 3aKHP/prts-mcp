@@ -223,13 +223,24 @@ impl JsRegex {
         Ok(self.find_utf16(&buffer, 0)?.is_some())
     }
 
-    fn find_utf16(&self, buffer: &[u16], start: usize) -> Result<Option<(usize, usize)>, String> {
-        let length =
-            i32::try_from(buffer.len()).map_err(|_| "Regular expression input too long")?;
-        let start = i32::try_from(start).map_err(|_| "Regular expression start offset too long")?;
-        if start > length {
+    /// QuickJS `lre_exec` shifts UTF-16 `clen` and `cindex` left by 1 (`cbuf_type = 1`)
+    /// in signed `c_int`, so inputs longer than `c_int::MAX / 2` code units would overflow.
+    const MAX_UTF16_CODE_UNITS: usize = (c_int::MAX / 2) as usize;
+
+    fn validate_utf16_range(len: usize, start: usize) -> Result<Option<(c_int, c_int)>, String> {
+        if len > Self::MAX_UTF16_CODE_UNITS {
+            return Err("Regular expression input too long".into());
+        }
+        if start > len {
             return Ok(None);
         }
+        Ok(Some((len as c_int, start as c_int)))
+    }
+
+    fn find_utf16(&self, buffer: &[u16], start: usize) -> Result<Option<(usize, usize)>, String> {
+        let Some((length, start)) = Self::validate_utf16_range(buffer.len(), start)? else {
+            return Ok(None);
+        };
         let (mut from, mut to) = (0, 0);
         // SAFETY: buffer is aligned UTF-16, bytecode is compiler-owned immutable data;
         // captures remain inside the buffer and the bridge returns offsets only.
@@ -503,6 +514,20 @@ mod tests {
         let re = JsRegex::compile(&pattern).expect("compile 254 captures + counted quantifiers");
         assert!(re.is_match("bcc").expect("match succeeds"));
         assert!(!re.is_match("zzz").expect("non-match succeeds"));
+    }
+
+    #[test]
+    fn utf16_range_validation_enforces_signed_shift_bound() {
+        assert_eq!(
+            JsRegex::validate_utf16_range(
+                JsRegex::MAX_UTF16_CODE_UNITS,
+                JsRegex::MAX_UTF16_CODE_UNITS
+            )
+            .unwrap(),
+            Some((c_int::MAX / 2, c_int::MAX / 2))
+        );
+        assert_eq!(JsRegex::validate_utf16_range(10, 11).unwrap(), None);
+        assert!(JsRegex::validate_utf16_range(JsRegex::MAX_UTF16_CODE_UNITS + 1, 0).is_err());
     }
 
     #[test]
