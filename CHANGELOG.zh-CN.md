@@ -6,11 +6,25 @@
 
 2.8.1 基线时的原始分语言更新日志可在 [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) 查看（[Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)），1.7.1 与 1.7.2 的维护记录来自已发布的 [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) 与 [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) 标签。
 
-## [Unreleased]
+## [3.3.3] - 2026-12-29
+
+**原生正则、传输、同步与输入边界安全加固**：加固原生 C FFI 正则寄存器分配与内置 Unicode 分配失败清理；全量强制工具整型参数 JavaScript 安全整数边界与安全分页切片；修复 MediaWiki 立绘 LRU 缓存淘汰索引错位并收紧 Wiki 重定向、响应体上限、XML 嵌套深度与返回文件名核验；加固同步激活锁租约、镜像格式校验与读体回退、先验清单再解 ZIP、游戏数据解压上限、不可信/缺失修订资产默认拒绝与规范化立绘目录隔离；为 HTTP `/mcp` 增设 JSON-RPC 批量与会话上限、RFC 6454 `Origin` 校验及控制面瞬态 accept 退避恢复；并强化发布流水线供应链 SHA 锁定与原生 Cargo 缓存失效键。保留 `HOST=0.0.0.0` 默认值、SQLite Schema 兼容性与冻结的 v2.8.1 工具契约。**升级注意**：`GITHUB_MIRRORS` 现仅接受不含凭据、反斜杠、查询参数或片段的 `https://<域名>[:端口][/<前缀>]` 及本机回环 `http://` 镜像（不支持条目将被忽略并在 `stderr` 输出仅含序号的脱敏告警）；在 `/mcp` 前置 HTTPS 终止反向代理服务浏览器客户端时，须在代理层转发对外 `Host`/`X-Forwarded-Host` 与 `X-Forwarded-Proto: https`（并覆盖客户端伪造的 `X-Forwarded-*` 请求头）；Legacy 有状态会话的 1,024 并发 LRU 容量上限即使在 `SESSION_IDLE_TIMEOUT_MS <= 0` 时依然生效。
 
 ### 安全
 
-- 同步发现阶段在遇到不可信资产 URL 或 `datarev-*` 发布缺失预期归档时改为默认拒绝（fail closed），保留已有本地缓存的离线回退且不再落入未校验修订号的盲拉 `latest` 分支。`GITHUB_MIRRORS` 过滤现拒绝含凭据、反斜杠、查询参数、片段、非回环明文 HTTP、HTTPS IP 字面量与 `https://localhost` 的条目，并在 `stderr` 记录仅含序号与固定原因的脱敏告警（不回显任何输入内容）；同步在部署与排障手册中补全反向代理 `Host`/`X-Forwarded-Proto` 转发要求、2 MiB 单请求体上限、64 条 / 32 MiB 批处理限额及 1,024 会话 LRU 容量上限说明。
+- **原生正则桥接与内置 Unicode 清理**：将 `native/regexp.c` 捕获/寄存器缓冲区扩大至 QuickJS `libregexp` 完整的 765 槽位上限（`2 * 255 + 255`）并在执行前校验 `lre_get_alloc_count`，在有符号位移运算前将 UTF-16 输入长度限制在 `c_int::MAX / 2` 以内；修补 `vendor/quickjs-regexp/libunicode.c`（`unicode_script` 分配失败清理）改为返回 `-1` 而非循环，并在 `vendor/quickjs-regexp/SOURCE.json` 更新校验和与上游来源声明（#415）。
+- **HTTP 传输与会话防护**：在反序列化阶段将顶层 JSON-RPC 批量数组限定为最多 64 项（不反序列化超限元素），将批量 JSON/SSE 聚合响应限定为 32 MiB（超限返回 HTTP 400；单条非批处理请求不受该批处理聚合成帧上限约束），将请求体解析合并为统一前置守卫后的单次解析并实施 2 MiB 请求体上限且准确区分 413（超体限）与 400（流读取错误），将 `SessionTable` 限定为最多 1,024 条并按 POST 活跃度执行 LRU 淘汰（即使禁用空闲超时仍生效）；同时为 `/mcp` 新增 RFC 6454 `Origin` 校验（无 `Origin` 头的非浏览器客户端、同源请求含 `Host`/`X-Forwarded-Host` 与 `X-Forwarded-Proto` 及回环地址间本地工具均放行，跨站与 `null` 来源返回 HTTP 403；`/health` 与默认 `HOST=0.0.0.0` 保持不变）（#413、#416）。
+- **Wiki 与立绘传输及解析边界**：在 `ReqwestWikiTransport` 禁用自动重定向并改为逐跳校验白名单主机的有限 HTTPS 重定向循环，将超时覆盖至完整读体过程并施加解码字节上限；为 `parse_lenient` 增加 128 层 XML 嵌套深度上限与 `XmlNode` 迭代释放；拦截 `artwork_id` 中的多标题分隔符 `|` 与控制字符，并要求 `get_imageinfo` 返回唯一且匹配请求文件名的标题（#412）。
+- **同步下载、发现、解压上限与路径隔离**：在 `ReqwestTransport` 禁用自动重定向并增加逐跳可信主机校验，统一 ZIP、SQLite 与 v1 立绘发现路径的镜像可信源校验，在遇到不可信发布资产 URL 或 `datarev-*` 缺失预期归档时默认拒绝（保留本地缓存离线回退、不再落入未校验修订号的盲拉 `latest`/`"unknown"` 分支，且发现拒收错误消息不回显不可信发布标签），将 `GITHUB_MIRRORS` 限制为不含凭据、反斜杠、查询参数或片段的 `https://<域名>[:端口][/<前缀>]` 或回环 `http://` 并在忽略时输出仅含序号的脱敏告警，调整发布包校验顺序为先核验 `manifest.json` SHA-256 再检查 ZIP 内容，在游戏数据 ZIP 与 SQLite zlib 读取路径实施 128 MiB 单条目解压上限（立绘 v2 沿用清单声明的逐成员字节长度与摘要校验），并将 `images_meta::active_generation` 改为双端 `canonicalize` 边界校验以阻断父目录穿越与符号链接逃逸（#414、#416）。
+- **发布流水线供应链加固**：将发布、五平台原生构建、缓存预热、Cargo 源码候选与 Pages 工作流中的全部外部 GitHub Actions 锁定至 40 位 commit SHA；将无校验的 `sh.rustup.rs` 替换为校验 SHA-256 的固定版本 `rustup-init` `1.29.4`；在 OIDC npm 发布步骤校验 `npm@11.21.0` tarball 的 SHA-512 完整性并启用 `--ignore-scripts`（#410）。
+
+### 修复
+
+- **工具整型上界与安全分页切片**：统一对所有整型工具参数强制 `[-9007199254740991, 9007199254740991]`（`MAX_SAFE_INTEGER`）边界校验（消除超大整数静默忽略），将 `read_activity.page` 对齐 Schema 拒收显式 `null`，并在关卡、物品、敌人、出场与活动剧情分页路径改用检查/饱和算术与 `.get()` 安全切片（#411）。
+- **MediaWiki 立绘 LRU 缓存与本地立绘守卫**：修复 `LruCache::put` 淘汰队首后未递减剩余索引导致的错图与字节计数漂移，并将本地立绘代际解析与先验后读的 `source_guard::verify` 收回 `domain/artwork/local.rs`（#412）。
+- **同步激活锁租约、镜像回退与边界 panic 修复**：为跨进程归档激活锁引入 RAII `LeaseGuard` 确保取消或异常展开时终止心跳并释放锁目录，将 `archive_activation_sha` 改为返回 `Result`；将读体超时纳入镜像回退流程，使用独立 `.part` 临时文件、RAII 清理与原子重命名隔离候选写入（按全部配置镜像扩展 SQLite 总预算并将 v1 立绘分片整包超时对齐 v2 的 900 秒）；修复 `scheduler.rs` 非 ASCII UTF-8 版本号切片、`icu_primary` 控制字符排序及 `spawn_counts` 饱和累加（#414、#415）。
+- **Modern HTTP 状态码与控制面监听韧性**：修复 `handle_modern` 丢失 `StatusHint::BadRequest`（400）的问题并保留 `NotFound`（404）优先级；为 Unix 与 Windows 控制面 `accept` 瞬态错误（含 Windows 命名管道轮换与权限拒绝）增加 50 ms 退避重试，避免监听循环意外退出（#413）。
+- **打包元数据、CI 缓存、运维文档与测试卫生**：在原生 Cargo 缓存键（`native-v6-*`）与缓存预热触发路径补齐 `build.rs`、`native/**` 与 `vendor/**`；将 Linux npm 平台包 `libc` 修正为数组 `['glibc']`；修复 `packaging/launcher.js` 的 Windows 路径基名解析；为辅助子进程测试 `receipt_lease_child` 补充 `#[ignore]` 并为 Unix 信号测试补充 `#[cfg(unix)]`；在 ADR-0024 动态加载边界内将 `search.tool.json` 顶层描述精简为 3 句；并在管理文档补齐镜像格式规范、反向代理头转发、HTTP 限额与 1,024 会话 LRU 驱逐说明（#410、#411、#414、#416）。
 
 ## [3.3.2] - 2026-12-28
 

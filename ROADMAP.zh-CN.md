@@ -2,7 +2,11 @@
 
 [English](ROADMAP.md)
 
-当前公开稳定版为 `3.3.2`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.3.3-dev.0`）。
+当前公开稳定版为 `3.3.3`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.3.3-dev.0`）。
+
+## 3.3.3 — 原生正则、传输、同步与输入边界安全加固
+
+完成 3.x 原生 Rust 服务端全链路安全与防崩加固（#410–#416），保留 `HOST=0.0.0.0` 默认值、SQLite Schema 兼容性与冻结的 v2.8.1 工具契约：加固原生 C FFI 正则捕获与寄存器缓冲区（765 槽位 + `lre_get_alloc_count` + `c_int::MAX / 2` UTF-16 上限）及内置 `libunicode.c` 分配失败清理；强制全量工具 `MAX_SAFE_INTEGER` 整型上界与安全分页切片；修复 MediaWiki 立绘 LRU 淘汰索引错位并收紧 Wiki 重定向、响应体上限、XML 深度与标题核验；加固同步激活锁租约（`LeaseGuard`）、`GITHUB_MIRRORS` 合法源过滤与脱敏告警、读体超时镜像回退、不可信/缺失 `datarev-*` 资产默认拒绝、先验清单再解 ZIP、游戏数据 ZIP/SQLite 128 MiB 解压上限与规范化目录隔离；为 HTTP `/mcp` 增设 2 MiB 请求体上限、64 项 / 32 MiB 批处理上限、1,024 会话 LRU 上限（禁用空闲超时时仍生效）、RFC 6454 `Origin` 校验（HTTPS 反代服务浏览器客户端时须转发对外 `Host`/`X-Forwarded-Host` 与 `X-Forwarded-Proto`，详见 `docs/admin/deployment.md`）与控制面监听容错；同步锁定发布工作流 Actions/安装器校验并补齐 `native-v6-*` C/FFI 缓存失效键。
 
 ## 3.3.2 — 卫戍协议历史赛季归档、旧版 SSE/Ping 修复与失败重跑加固
 
