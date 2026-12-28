@@ -5,7 +5,10 @@ use std::{
 };
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
-    Foundation::LocalFree,
+    Foundation::{
+        LocalFree, ERROR_CONNECTION_ABORTED, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+        ERROR_PIPE_NOT_CONNECTED,
+    },
     Security::{
         Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES,
     },
@@ -55,7 +58,15 @@ fn create(path: &Path, first: bool) -> io::Result<NamedPipeServer> {
     result
 }
 
+pub(super) fn transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_CONNECTION_ABORTED | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED | ERROR_PIPE_BUSY)
+    )
+}
+
 pub struct Listener {
+    replace_pending: bool,
     next: NamedPipeServer,
     path: PathBuf,
 }
@@ -69,12 +80,51 @@ impl Listener {
         }
         Ok(Self {
             next: create(path, true)?,
+            replace_pending: false,
             path: path.to_owned(),
         })
     }
-    pub async fn accept(&mut self) -> io::Result<NamedPipeServer> {
-        self.next.connect().await?;
+
+    fn rotate(&mut self) -> io::Result<NamedPipeServer> {
+        // Keep ownership of the name even if replacement creation fails.
+        self.replace_pending = true;
         let next = create(&self.path, false)?;
+        self.replace_pending = false;
         Ok(std::mem::replace(&mut self.next, next))
+    }
+
+    pub async fn accept(&mut self) -> io::Result<NamedPipeServer> {
+        if self.replace_pending {
+            self.rotate()?;
+        }
+        let connected = self.next.connect().await;
+        self.finish_accept(connected)
+    }
+
+    fn finish_accept(&mut self, connected: io::Result<()>) -> io::Result<NamedPipeServer> {
+        // A client can close before ConnectNamedPipe completes. Never retry
+        // connect on that instance, even after a failed rotation.
+        let pipe = self.rotate()?;
+        connected.map(|()| pipe)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    #[tokio::test]
+    async fn aborted_client_is_replaced_before_next_connect() {
+        let path = PathBuf::from(format!(r"\\.\pipe\prts-mcp-test-{}", uuid::Uuid::new_v4()));
+        let mut listener = Listener::bind(&path).unwrap();
+        let original = listener.next.as_raw_handle();
+        let aborted = io::Error::from_raw_os_error(ERROR_NO_DATA as i32);
+        let error = listener.finish_accept(Err(aborted)).unwrap_err();
+        assert!(transient_accept_error(&error));
+        assert_ne!(original, listener.next.as_raw_handle());
+        let _client = ClientOptions::new().open(&path).unwrap();
+        listener.accept().await.unwrap();
     }
 }

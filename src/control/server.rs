@@ -179,33 +179,128 @@ pub async fn start(
     let mut listener = super::windows::Listener::bind(&endpoint)?;
     let ready = state.ready.clone();
     let task = tokio::spawn(async move {
-        let permits = Arc::new(Semaphore::new(32));
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                Some(_)=connections.join_next(), if !connections.is_empty()=>{},
-                accepted=listener.accept()=>{
-                    match accepted {
-                        Ok(stream)=>{
-                            let Ok(permit)=permits.clone().try_acquire_owned() else {continue};
-                            let state=state.clone();
-                            connections.spawn(async move {
-                                let _=connection(stream,state,permit).await;
-                            });
-                        }
-                        Err(error) if error.kind()==io::ErrorKind::PermissionDenied=>continue,
-                        Err(_)=>{crate::log_warn("Local management listener failed");break;}
-                    }
-                }
-            }
-        }
+        serve(state, async move || listener.accept().await).await;
     });
     Ok(Some(Server { ready, task }))
+}
+
+fn transient_accept_error(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    use super::unix as platform;
+    #[cfg(windows)]
+    use super::windows as platform;
+
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    ) || platform::transient_accept_error(error)
+}
+
+async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    state: Arc<State>,
+    mut accept: impl AsyncFnMut() -> io::Result<S>,
+) {
+    let permits = Arc::new(Semaphore::new(32));
+    let mut connections = JoinSet::new();
+    loop {
+        let accepted = tokio::select! {
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            accepted = accept() => accepted,
+        };
+        match accepted {
+            Ok(stream) => {
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let state = state.clone();
+                connections.spawn(async move {
+                    let _ = connection(stream, state, permit).await;
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(error) if transient_accept_error(&error) => {
+                crate::log_warn(&format!(
+                    "Local management accept failed: {error}; retrying"
+                ));
+                // Server::drop aborts this task, including any pending backoff.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(error) => {
+                crate::log_warn(&format!("Local management listener failed: {error}"));
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_accept_errors_back_off_then_serve_a_client() {
+        let config = Arc::new(crate::config::RuntimeConfig::from_lookup(|_| None));
+        let state = Arc::new(State::new(
+            "main".into(),
+            "stdio",
+            json!({}),
+            Arc::new(DataState::new(config)),
+        ));
+        let errors = [
+            io::Error::from(io::ErrorKind::Interrupted),
+            io::Error::from(io::ErrorKind::WouldBlock),
+            io::Error::from(io::ErrorKind::ConnectionAborted),
+            io::Error::from(io::ErrorKind::ConnectionReset),
+            io::Error::from(io::ErrorKind::BrokenPipe),
+            #[cfg(unix)]
+            io::Error::from_raw_os_error(23),
+            #[cfg(unix)]
+            io::Error::from_raw_os_error(24),
+            #[cfg(windows)]
+            io::Error::from_raw_os_error(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32),
+        ];
+        let expected = std::time::Duration::from_millis(50 * errors.len() as u64);
+        let (mut client, stream) = tokio::io::duplex(1024);
+        let mut accepts = errors.into_iter().map(Err).chain([Ok(stream)]);
+        let started = tokio::time::Instant::now();
+        let (accepted, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut accepted = Some(accepted);
+            serve(state, async move || match accepts.next() {
+                Some(result) => {
+                    if result.is_ok() {
+                        accepted.take().unwrap().send(started.elapsed()).unwrap();
+                    }
+                    result
+                }
+                None => std::future::pending().await,
+            })
+            .await;
+        });
+        assert_eq!(ready.await.unwrap(), expected);
+        tokio::time::resume();
+        wire::send(
+            &mut client,
+            &Request {
+                protocol_version: wire::PROTOCOL_VERSION,
+                command: Command::Hello,
+                instance: "main".into(),
+                expected_startup_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let response: Response = wire::receive(&mut client).await.unwrap();
+        assert!(matches!(response.outcome, wire::Outcome::Success { .. }));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!transient_accept_error(&io::ErrorKind::InvalidInput.into()));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn incomplete_request_still_times_out_after_five_seconds() {
         use tokio::io::AsyncWriteExt;

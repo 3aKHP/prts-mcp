@@ -5,6 +5,7 @@
 //! shape below cites that evidence.
 
 use std::convert::Infallible;
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio_stream::{wrappers::WatchStream, StreamExt};
 
 use crate::diagnostics::RuntimeMetrics;
@@ -24,6 +25,9 @@ use crate::protocol::jsonrpc;
 use crate::protocol::session::SessionTable;
 use crate::tools::output::{parse_channel_with, OutputChannel};
 use crate::tools::{AppHandle, ToolEntry};
+
+const MAX_JSONRPC_BATCH_LEN: usize = 64;
+const MAX_BATCH_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct Shared {
     pub app: AppHandle,
@@ -71,31 +75,113 @@ fn transport_error(status: StatusCode, code: i64, message: &str, id: Value) -> R
     json_response(status, jsonrpc::error(id, code, message, None))
 }
 
-/// SSE framing exactly as the oracle writes it: one event per message.
-fn sse_payload(message: &Value) -> String {
-    format!(
-        "event: message\ndata: {}\n\n",
-        serde_json::to_string(message).unwrap_or_default()
+fn not_initialized() -> Response {
+    transport_error(
+        StatusCode::BAD_REQUEST,
+        -32000,
+        "Bad Request: Server not initialized",
+        Value::Null,
     )
 }
 
-fn sse_response(messages: &[Value], session_id: Option<String>) -> Response {
-    let mut body = String::new();
-    for m in messages {
-        body.push_str(&sse_payload(m));
+fn session_lost(id: Value) -> Response {
+    transport_error(
+        StatusCode::NOT_FOUND,
+        -32002,
+        "MCP session lost (server may have restarted for data sync). Please ask the user to disconnect and reconnect the MCP server in the client settings — typically by toggling the MCP connection off and on, or restarting the client application.",
+        id,
+    )
+}
+
+fn batch_error(message: &str) -> Response {
+    transport_error(StatusCode::BAD_REQUEST, -32600, message, Value::Null)
+}
+
+fn batch_response_too_large() -> Response {
+    batch_error("Invalid Request: batch response exceeds size limit")
+}
+
+/// Serialize as we dispatch, retaining only the wire bytes and one live result.
+/// The byte budget includes JSON separators and SSE framing.
+struct ResponseBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    json_count: usize,
+}
+
+impl Write for ResponseBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit - self.bytes.len() {
+            return Err(io::Error::other("batch response exceeds size limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
     }
-    let mut response = Response::new(Body::from(body));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("text/event-stream"),
-    );
-    if let Some(id) = session_id {
-        if let Ok(v) = header::HeaderValue::from_str(&id) {
-            response.headers_mut().insert("mcp-session-id", v);
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ResponseBuffer {
+    fn new(batch: bool) -> Self {
+        Self {
+            bytes: Vec::new(),
+            json_count: 0,
+            limit: if batch {
+                MAX_BATCH_RESPONSE_BYTES
+            } else {
+                usize::MAX
+            },
         }
     }
-    response
+
+    fn push_json(&mut self, message: &Value) -> io::Result<()> {
+        if !self.bytes.is_empty() {
+            self.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut *self, message)?;
+        self.json_count += 1;
+        Ok(())
+    }
+
+    fn push_sse(&mut self, message: &Value) -> io::Result<()> {
+        self.write_all(b"event: message\ndata: ")?;
+        serde_json::to_writer(&mut *self, message)?;
+        self.write_all(b"\n\n")
+    }
+
+    fn into_json(mut self, status: StatusCode) -> Response {
+        // The modern wire contract unwraps a single response, even for batches.
+        if self.json_count == 0 {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        if self.json_count > 1 {
+            if self.limit - self.bytes.len() < 2 {
+                return batch_response_too_large();
+            }
+            self.bytes.insert(0, b'[');
+            self.bytes.push(b']');
+        }
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/json")],
+            self.bytes,
+        )
+            .into_response()
+    }
+
+    fn into_sse(self, session_id: &str) -> Response {
+        if self.bytes.is_empty() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        let mut response =
+            ([(header::CONTENT_TYPE, "text/event-stream")], self.bytes).into_response();
+        if let Ok(value) = header::HeaderValue::from_str(session_id) {
+            response.headers_mut().insert("mcp-session-id", value);
+        }
+        response
+    }
 }
 
 fn accept_allows_event_stream(accept: Option<&str>) -> bool {
@@ -140,16 +226,75 @@ fn resolve_channel(
     env_channel
 }
 
-fn body_id(body: &Value) -> Value {
-    body.get("id").cloned().unwrap_or(Value::Null)
+fn messages_of(body: &Value) -> &[Value] {
+    match body {
+        Value::Array(items) => items,
+        other => std::slice::from_ref(other),
+    }
 }
 
-/// messages(): a single object or a batch array of messages.
-fn messages_of(body: &Value) -> Vec<&Value> {
-    match body {
-        Value::Array(items) => items.iter().collect(),
-        other => vec![other],
+/// Only a host and optional decimal port are valid here. In particular, do
+/// not accept credentials, paths or URL parser normalization of malformed input.
+fn authority_host(authority: &str) -> Option<String> {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (address, suffix) = rest.split_once(']')?;
+        let address = address.parse::<std::net::Ipv6Addr>().ok()?;
+        (address.to_string(), suffix)
+    } else {
+        let (name, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        let domain = name.strip_suffix('.').unwrap_or(name);
+        if domain.len() > 253
+            || !domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        {
+            return None;
+        }
+        (name.to_ascii_lowercase(), suffix)
+    };
+    if !port.is_empty() {
+        let digits = port.strip_prefix(':')?;
+        if !digits.bytes().all(|c| c.is_ascii_digit()) || digits.parse::<u16>().is_err() {
+            return None;
+        }
     }
+    Some(host)
+}
+
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some((scheme, authority)) = origin.to_str().ok().and_then(|s| s.split_once("://")) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let target = match headers.get("x-forwarded-host") {
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|s| s.split(',').next())
+            .map(str::trim),
+        None => headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+    };
+    let (Some(origin), Some(target)) = (authority_host(authority), target.and_then(authority_host))
+    else {
+        return false;
+    };
+    let loopback = |host: &str| matches!(host, "localhost" | "127.0.0.1" | "::1");
+    origin == target || (loopback(&origin) && loopback(&target))
 }
 
 pub async fn run_http(
@@ -227,20 +372,10 @@ async fn mcp_endpoint(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let shared = state.0.clone();
-    let request_token = shared.metrics.as_ref().map(|metrics| {
-        let parsed = if method == Method::POST {
-            serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null)
-        } else {
-            Value::Null
-        };
-        metrics.begin_request(&parsed)
-    });
-    let response = mcp_endpoint_inner(Arc::clone(&shared), method, query, headers, body).await;
-    if let (Some(metrics), Some(token)) = (shared.metrics.as_ref(), request_token) {
-        metrics.finish_request(token, response.status().as_u16());
-    }
-    response
+    mcp_endpoint_inner(state.0, method, query, headers, || {
+        serde_json::from_slice(&body)
+    })
+    .await
 }
 
 async fn mcp_endpoint_inner(
@@ -248,73 +383,95 @@ async fn mcp_endpoint_inner(
     method: Method,
     Query(query): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
-    body: Bytes,
+    parse: impl FnOnce() -> serde_json::Result<Value>,
 ) -> Response {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok());
-    let session_header = headers
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let modern_version_header = headers
-        .get("mcp-protocol-version")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim_matches([' ', '\t']).to_string());
-    let mcp_method_header = headers
-        .get("mcp-method")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-
-    if method == Method::GET {
-        return handle_get(shared, accept, session_header).await;
-    }
-    if method == Method::DELETE {
-        return handle_delete(shared, session_header).await;
-    }
-    if method != Method::POST {
-        return transport_error(
-            StatusCode::METHOD_NOT_ALLOWED,
+    let prepared = if !origin_allowed(&headers) {
+        Err(transport_error(
+            StatusCode::FORBIDDEN,
             -32000,
-            "Method not allowed.",
+            "Forbidden: Cross-origin request rejected",
             Value::Null,
-        );
-    }
-
-    // Guards in the observed order: media type, then accept.
-    if !content_type_is_json(content_type) {
-        return transport_error(
+        ))
+    } else if method != Method::POST {
+        Ok(Value::Null)
+    } else if !content_type_is_json(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+    ) {
+        Err(transport_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             -32000,
             "Unsupported Media Type: Content-Type must be application/json",
             Value::Null,
-        );
-    }
-    if !accept_allows_event_stream(accept) || !accept_allows_json(accept) {
-        return transport_error(
+        ))
+    } else if !accept_allows_event_stream(accept) || !accept_allows_json(accept) {
+        Err(transport_error(
             StatusCode::NOT_ACCEPTABLE,
             -32000,
             "Not Acceptable: Client must accept both application/json and text/event-stream",
             Value::Null,
-        );
-    }
-
-    let body: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(err) => {
-            // D-005/D-006 (approved 2026-10-11): unparseable bodies — including
-            // lone UTF-16 surrogate escapes, which JS JSON.parse accepts — get
-            // an explicit JSON-RPC -32700 parse error instead of the oracle's
-            // Express HTML page or silent acceptance.
-            return transport_error(
+        ))
+    } else {
+        // D-005/D-006: unparseable bodies (including lone UTF-16 surrogates)
+        // get an explicit JSON-RPC parse error.
+        parse().map_err(|err| {
+            transport_error(
                 StatusCode::BAD_REQUEST,
                 -32700,
                 &format!("Parse error: {err}"),
                 Value::Null,
-            );
-        }
+            )
+        })
     };
+
+    let metrics = shared.metrics.as_ref();
+    let token = metrics.map(|m| m.begin_request(prepared.as_ref().unwrap_or(&Value::Null)));
+    let session = || {
+        headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let response = match prepared {
+        Err(error) => error,
+        Ok(_) if method == Method::GET => handle_get(shared.clone(), accept, session()).await,
+        Ok(_) if method == Method::DELETE => handle_delete(shared.clone(), session()).await,
+        Ok(body) if method == Method::POST => {
+            handle_post(shared.clone(), body, session(), query, headers).await
+        }
+        Ok(_) => transport_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            -32000,
+            "Method not allowed.",
+            Value::Null,
+        ),
+    };
+    if let (Some(metrics), Some(token)) = (metrics, token) {
+        metrics.finish_request(token, response.status().as_u16());
+    }
+    response
+}
+
+async fn handle_post(
+    shared: Arc<Shared>,
+    body: Value,
+    session_header: Option<String>,
+    query: std::collections::HashMap<String, String>,
+    headers: HeaderMap,
+) -> Response {
+    if body
+        .as_array()
+        .is_some_and(|items| items.len() > MAX_JSONRPC_BATCH_LEN)
+    {
+        return batch_error("Invalid Request: batch length exceeds limit");
+    }
+    let modern_version_header = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim_matches([' ', '\t']));
+    let mcp_method_header = headers.get("mcp-method").and_then(|v| v.to_str().ok());
 
     // Era classification (wire: era-boundary + supplemental probes).
     let messages = messages_of(&body);
@@ -324,9 +481,8 @@ async fn mcp_endpoint_inner(
     // The frozen SDK classifies revisions before 2026-07-28 as legacy,
     // including clients that send MCP-Protocol-Version on every request.
     // Mcp-Method alone does not claim a modern protocol revision.
-    let header_names_modern = modern_version_header
-        .as_deref()
-        .is_some_and(|version| version >= super::MODERN_PROTOCOL_VERSION);
+    let header_names_modern =
+        modern_version_header.is_some_and(|version| version >= super::MODERN_PROTOCOL_VERSION);
 
     if any_envelope {
         // Modern headers must agree with the envelope.
@@ -334,28 +490,28 @@ async fn mcp_endpoint_inner(
             return json_response(
                     StatusCode::BAD_REQUEST,
                     jsonrpc::error(
-                        body_id(&body),
+                        jsonrpc::request_id(&body),
                         -32020,
                         &format!(
                             "Bad Request: the request headers and body disagree: the body names method {} but the required Mcp-Method header is absent",
-                            jsonrpc::method_of(messages[0]).unwrap_or("")
+                            jsonrpc::method_of(&messages[0]).unwrap_or("")
                         ),
-                        Some(json!({ "mismatch": { "header": "(missing)", "body": format!("the body names method {}", jsonrpc::method_of(messages[0]).unwrap_or("")) } })),
+                        Some(json!({ "mismatch": { "header": "(missing)", "body": format!("the body names method {}", jsonrpc::method_of(&messages[0]).unwrap_or("")) } })),
                     ),
                 );
         }
-        return handle_modern(shared, messages, query, headers).await;
+        return handle_modern(shared, &body, query, headers).await;
     }
     if header_names_modern {
         // Modern headers without envelope must not fall back to legacy.
         return json_response(
             StatusCode::BAD_REQUEST,
             jsonrpc::error(
-                body_id(&body),
+                jsonrpc::request_id(&body),
                 -32602,
                 &format!(
                     "Invalid params: the MCP-Protocol-Version header names protocol revision {}, but the request is missing the required per-request envelope key(s): _meta",
-                    modern_version_header.as_deref().unwrap_or_default()
+                    modern_version_header.unwrap_or_default()
                 ),
                 Some(json!({ "envelope": { "missing": ["_meta"] } })),
             ),
@@ -378,20 +534,10 @@ async fn handle_get(
         );
     }
     let Some(session_id) = session_header else {
-        return transport_error(
-            StatusCode::BAD_REQUEST,
-            -32000,
-            "Bad Request: Server not initialized",
-            Value::Null,
-        );
+        return not_initialized();
     };
     let Some(closed) = shared.sessions.subscribe(&session_id).await else {
-        return transport_error(
-            StatusCode::NOT_FOUND,
-            -32002,
-            "MCP session lost (server may have restarted for data sync). Please ask the user to disconnect and reconnect the MCP server in the client settings — typically by toggling the MCP connection off and on, or restarting the client application.",
-            Value::Null,
-        );
+        return session_lost(Value::Null);
     };
     let mut response = idle_sse(closed);
     if let Ok(value) = header::HeaderValue::from_str(&session_id) {
@@ -416,20 +562,10 @@ fn idle_sse(closed: tokio::sync::watch::Receiver<()>) -> Response {
 
 async fn handle_delete(shared: Arc<Shared>, session_header: Option<String>) -> Response {
     let Some(session_id) = session_header else {
-        return transport_error(
-            StatusCode::BAD_REQUEST,
-            -32000,
-            "Bad Request: Server not initialized",
-            Value::Null,
-        );
+        return not_initialized();
     };
     if !shared.sessions.remove(&session_id).await {
-        return transport_error(
-            StatusCode::NOT_FOUND,
-            -32002,
-            "MCP session lost (server may have restarted for data sync). Please ask the user to disconnect and reconnect the MCP server in the client settings — typically by toggling the MCP connection off and on, or restarting the client application.",
-            Value::Null,
-        );
+        return session_lost(Value::Null);
     }
     crate::log_info(&format!("Session {session_id} closed."));
     StatusCode::OK.into_response()
@@ -437,45 +573,36 @@ async fn handle_delete(shared: Arc<Shared>, session_header: Option<String>) -> R
 
 async fn handle_modern(
     shared: Arc<Shared>,
-    messages: Vec<&Value>,
+    body: &Value,
     query: std::collections::HashMap<String, String>,
     headers: HeaderMap,
 ) -> Response {
     let channel = resolve_channel(&query, &headers, shared.env_channel);
-    let mut responses = Vec::new();
+    let mut responses = ResponseBuffer::new(body.is_array());
     let mut worst = StatusHint::Ok;
-    for message in messages {
-        if !message.is_object() {
-            responses.push(jsonrpc::error(Value::Null, -32600, "Invalid Request", None));
+    for message in messages_of(body) {
+        let response = if message.is_object() {
+            let dispatched =
+                dispatch::handle_http_modern(message, channel, &shared.app, &shared.tools).await;
+            let WireOutcome::Response(value) = dispatched.outcome else {
+                continue;
+            };
+            worst = worst.max(dispatched.status_hint);
+            value
+        } else {
             worst = worst.max(StatusHint::BadRequest);
-            continue;
+            jsonrpc::error(Value::Null, -32600, "Invalid Request", None)
+        };
+        if responses.push_json(&response).is_err() {
+            return batch_response_too_large();
         }
-        let dispatched =
-            dispatch::handle_http_modern(message, channel, &shared.app, &shared.tools).await;
-        let status = dispatched.status_hint;
-        match dispatched.outcome {
-            WireOutcome::Response(v) => {
-                if status == StatusHint::NotFound {
-                    worst = worst.max(StatusHint::NotFound);
-                }
-                responses.push(v);
-            }
-            WireOutcome::Accepted => {}
-        }
-    }
-    if responses.is_empty() {
-        return StatusCode::ACCEPTED.into_response();
     }
     let status = match worst {
         StatusHint::Ok => StatusCode::OK,
         StatusHint::BadRequest => StatusCode::BAD_REQUEST,
         StatusHint::NotFound => StatusCode::NOT_FOUND,
     };
-    if responses.len() == 1 {
-        json_response(status, responses.remove(0))
-    } else {
-        json_response(status, Value::Array(responses))
-    }
+    responses.into_json(status)
 }
 
 async fn handle_legacy_post(
@@ -485,99 +612,66 @@ async fn handle_legacy_post(
     query: std::collections::HashMap<String, String>,
     headers: HeaderMap,
 ) -> Response {
-    let env_channel = shared.env_channel;
-    let channel_for = || resolve_channel(&query, &headers, env_channel);
+    let is_init = jsonrpc::method_of(&body) == Some("initialize");
+    if let Some(session_id) = session_header {
+        if let Some((state, channel)) = shared.sessions.touch(&session_id).await {
+            return dispatch_session(&shared, &session_id, state, channel, &body).await;
+        }
+        // Unknown session: initialize may recover with a fresh session.
+        if !is_init {
+            crate::log_info(&format!("Session {session_id} not found; returning 404."));
+            return session_lost(jsonrpc::request_id(&body));
+        }
+        crate::log_info(&format!(
+            "Session {session_id} not found; allowing re-initialization."
+        ));
+    } else if !is_init {
+        return not_initialized();
+    }
+    let channel = resolve_channel(&query, &headers, shared.env_channel);
+    run_fresh_initialize(shared, &body, channel).await
+}
 
-    match session_header {
-        Some(session_id) if shared.sessions.contains(&session_id).await => {
-            let Some((mut state, channel)) = shared.sessions.touch(&session_id).await else {
-                return transport_error(
-                    StatusCode::NOT_FOUND,
-                    -32002,
-                    "MCP session lost (server may have restarted for data sync). Please ask the user to disconnect and reconnect the MCP server in the client settings — typically by toggling the MCP connection off and on, or restarting the client application.",
-                    Value::Null,
-                );
+async fn dispatch_session(
+    shared: &Shared,
+    session_id: &str,
+    mut state: ConnectionState,
+    channel: OutputChannel,
+    body: &Value,
+) -> Response {
+    let mut responses = ResponseBuffer::new(body.is_array());
+    for message in messages_of(body) {
+        let response = if message.is_object() {
+            let dispatched = dispatch::handle_http_legacy(
+                &mut state,
+                message,
+                channel,
+                &shared.app,
+                &shared.tools,
+            )
+            .await;
+            let WireOutcome::Response(value) = dispatched.outcome else {
+                continue;
             };
-            let mut responses = Vec::new();
-            let mut protocol_error: Option<Response> = None;
-            for message in messages_of(&body) {
-                if !message.is_object() {
-                    responses.push(jsonrpc::error(Value::Null, -32600, "Invalid Request", None));
-                    continue;
-                }
-                let dispatched = dispatch::handle_http_legacy(
-                    &mut state,
-                    message,
-                    channel,
-                    &shared.app,
-                    &shared.tools,
-                )
-                .await;
-                match dispatched.status_hint {
-                    StatusHint::BadRequest => {
-                        // e.g. double initialize: plain JSON 400, no SSE.
-                        let id = jsonrpc::request_id(message);
-                        if let WireOutcome::Response(v) = dispatched.outcome {
-                            let mut map = Map::new();
-                            if let Some(err) = v.get("error") {
-                                map.insert("jsonrpc".into(), json!("2.0"));
-                                map.insert("error".into(), err.clone());
-                                map.insert("id".into(), id);
-                            }
-                            protocol_error =
-                                Some(json_response(StatusCode::BAD_REQUEST, Value::Object(map)));
-                        }
-                        break;
-                    }
-                    _ => match dispatched.outcome {
-                        WireOutcome::Response(v) => responses.push(v),
-                        WireOutcome::Accepted => {}
-                    },
-                }
-            }
-            if let Some(error) = protocol_error {
-                return error;
-            }
-            shared.sessions.set_state(&session_id, state).await;
-            if responses.is_empty() {
-                return StatusCode::ACCEPTED.into_response();
-            }
-            sse_response(&responses, Some(session_id))
-        }
-        Some(session_id) => {
-            // Unknown session: initialize may recover (strip + fresh session);
-            // everything else gets the spec 404.
-            let is_init = !body.is_array()
-                && body.get("method").and_then(|m| m.as_str()) == Some("initialize");
-            if !is_init {
-                crate::log_info(&format!("Session {session_id} not found; returning 404."));
-                return transport_error(
-                    StatusCode::NOT_FOUND,
-                    -32002,
-                    "MCP session lost (server may have restarted for data sync). Please ask the user to disconnect and reconnect the MCP server in the client settings — typically by toggling the MCP connection off and on, or restarting the client application.",
-                    body_id(&body),
-                );
-            }
-            crate::log_info(&format!(
-                "Session {session_id} not found; allowing re-initialization."
-            ));
-            run_fresh_initialize(shared, &body, channel_for()).await
-        }
-        None => {
-            let is_init = !body.is_array()
-                && body.get("method").and_then(|m| m.as_str()) == Some("initialize");
-            if !is_init {
-                // Fresh transport, never initialized: SDK-level 400.
-                return transport_error(
+            if dispatched.status_hint == StatusHint::BadRequest {
+                // Double initialize: plain JSON 400, no SSE.
+                return json_response(
                     StatusCode::BAD_REQUEST,
-                    -32000,
-                    "Bad Request: Server not initialized",
-                    Value::Null,
+                    json!({
+                        "jsonrpc": "2.0", "error": value["error"], "id": jsonrpc::request_id(message),
+                    }),
                 );
             }
-            run_fresh_initialize(shared, &body, channel_for()).await
+            value
+        } else {
+            jsonrpc::error(Value::Null, -32600, "Invalid Request", None)
+        };
+        if responses.push_sse(&response).is_err() {
+            return batch_response_too_large();
         }
     }
+    shared.sessions.set_state(session_id, state).await;
+    responses.into_sse(session_id)
 }
 
 async fn run_fresh_initialize(
@@ -592,7 +686,13 @@ async fn run_fresh_initialize(
         dispatch::handle_http_legacy(&mut state, body, channel, &shared.app, &shared.tools).await;
     shared.sessions.set_state(&session_id, state).await;
     match dispatched.outcome {
-        WireOutcome::Response(v) => sse_response(&[v], Some(session_id)),
+        WireOutcome::Response(v) => {
+            let mut response = ResponseBuffer::new(false);
+            response
+                .push_sse(&v)
+                .expect("unbounded JSON value serialization");
+            response.into_sse(&session_id)
+        }
         WireOutcome::Accepted => StatusCode::ACCEPTED.into_response(),
     }
 }
@@ -600,6 +700,342 @@ async fn run_fresh_initialize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shared() -> Arc<Shared> {
+        let config = crate::config::RuntimeConfig::from_lookup(|_| None);
+        Arc::new(Shared {
+            app: AppHandle::from_config(&config),
+            tools: Arc::new(Vec::new()),
+            sessions: Arc::new(SessionTable::new(None)),
+            env_channel: OutputChannel::Content,
+            metrics: Some(Arc::new(RuntimeMetrics::new(["search".to_owned()]))),
+            debug_token: None,
+        })
+    }
+
+    fn post_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        headers.insert(
+            header::ACCEPT,
+            "application/json, text/event-stream".parse().unwrap(),
+        );
+        headers
+    }
+
+    async fn post(shared: &Arc<Shared>, headers: HeaderMap, body: &Value) -> Response {
+        mcp_endpoint(
+            State(shared.clone()),
+            Method::POST,
+            Query(Default::default()),
+            headers,
+            Bytes::from(serde_json::to_vec(body).unwrap()),
+        )
+        .await
+    }
+
+    async fn read_json(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn metrics_parse_once_after_guards_and_count_rejections() {
+        let shared = shared();
+        let mut parses = 0;
+        let mut no_accept = post_headers();
+        no_accept.remove(header::ACCEPT);
+        let mut forbidden = post_headers();
+        forbidden.insert(header::ORIGIN, "null".parse().unwrap());
+        for (headers, raw, expected) in [
+            (HeaderMap::new(), "", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (no_accept, "", StatusCode::NOT_ACCEPTABLE),
+            (forbidden, "", StatusCode::FORBIDDEN),
+            (post_headers(), "{", StatusCode::BAD_REQUEST),
+            (
+                post_headers(),
+                r#"{"method":"tools/call","params":{"name":"search"}}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                post_headers(),
+                r#"{"id":1,"method":"initialize"}"#,
+                StatusCode::OK,
+            ),
+        ] {
+            let response = mcp_endpoint_inner(
+                shared.clone(),
+                Method::POST,
+                Query(Default::default()),
+                headers,
+                || {
+                    parses += 1;
+                    assert!(!raw.is_empty(), "body parsed before header guards");
+                    serde_json::from_str(raw)
+                },
+            )
+            .await;
+            assert_eq!(response.status(), expected);
+        }
+        assert_eq!(parses, 3);
+        let metrics = shared.metrics.as_ref().unwrap().snapshot("test", None, &[]);
+        assert_eq!(metrics["requests"]["total"], 6);
+        assert_eq!(metrics["requests"]["in_flight"], 0);
+        assert_eq!(metrics["requests"]["http_errors_total"], 5);
+        assert_eq!(metrics["tool_calls"]["by_name"]["search"]["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn origin_guard_compares_hosts_and_allows_non_browser_clients() {
+        let shared = shared();
+        for (origin, host, forwarded, allowed) in [
+            (None, None, None, true),
+            (
+                Some("https://API.example:443"),
+                Some("api.example:3000"),
+                None,
+                true,
+            ),
+            (Some("http://localhost:80"), Some("127.0.0.1"), None, true),
+            (Some("http://[::1]:80"), Some("LOCALHOST:3000"), None, true),
+            (Some("http://127.0.0.1"), Some("[::1]:3000"), None, true),
+            (
+                Some("https://api.example"),
+                Some("internal"),
+                Some("Api.Example:80, internal"),
+                true,
+            ),
+            (
+                Some("https://api.example"),
+                Some("api.example"),
+                Some("other, api.example"),
+                false,
+            ),
+            (Some("http://localhost"), Some("api.example"), None, false),
+            (Some("https://api.example"), None, None, false),
+            (
+                Some("https://other.example"),
+                Some("api.example"),
+                None,
+                false,
+            ),
+            (Some("null"), Some("localhost"), None, false),
+            (Some("file://localhost"), Some("localhost"), None, false),
+            (
+                Some("http://user@localhost"),
+                Some("localhost"),
+                None,
+                false,
+            ),
+            (Some("https://localhost/"), Some("localhost"), None, false),
+            (
+                Some("http://localhost:65536"),
+                Some("localhost"),
+                None,
+                false,
+            ),
+            (Some("http://[::1"), Some("localhost"), None, false),
+            (Some("http://localhost"), Some("localhost:bad"), None, false),
+        ] {
+            let mut headers = post_headers();
+            for (name, value) in [
+                ("origin", origin),
+                ("host", host),
+                ("x-forwarded-host", forwarded),
+            ] {
+                if let Some(value) = value {
+                    headers.insert(name, value.parse().unwrap());
+                }
+            }
+            let response = post(&shared, headers, &json!({"id":1,"method":"initialize"})).await;
+            if allowed {
+                assert_eq!(response.status(), StatusCode::OK, "{origin:?} {host:?}");
+            } else {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "{origin:?} {host:?}"
+                );
+                let error = read_json(response).await;
+                assert_eq!(error["error"]["code"], -32000);
+                assert_eq!(
+                    error["error"]["message"],
+                    "Forbidden: Cross-origin request rejected"
+                );
+            }
+        }
+        let mut headers = post_headers();
+        headers.insert(header::HOST, "localhost".parse().unwrap());
+        headers.append(header::ORIGIN, "http://localhost".parse().unwrap());
+        headers.append(header::ORIGIN, "null".parse().unwrap());
+        for method in [Method::GET, Method::DELETE] {
+            let response = mcp_endpoint(
+                State(shared.clone()),
+                method,
+                Query(Default::default()),
+                headers.clone(),
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    fn modern_list() -> Value {
+        json!({
+            "jsonrpc":"2.0", "id":112, "method":"tools/list",
+            "params":{"_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientInfo":{"name":"x","version":"0"},
+                "io.modelcontextprotocol/clientCapabilities":{}
+            }}
+        })
+    }
+
+    #[tokio::test]
+    async fn modern_status_matches_era_boundary_and_prioritizes_not_found() {
+        let shared = shared();
+        // era-boundary.json requests 112 (unsupported) and 113 (partial).
+        let mut valid = modern_list();
+        let mut unsupported = valid.clone();
+        unsupported["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] =
+            json!("1999-01-01");
+        let invalid = json!({
+            "jsonrpc":"2.0", "id":113, "method":"tools/list",
+            "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}
+        });
+        for (body, version, code) in [
+            (&unsupported, "1999-01-01", -32022),
+            (&invalid, "2026-07-28", -32602),
+        ] {
+            let mut headers = post_headers();
+            headers.insert("mcp-protocol-version", version.parse().unwrap());
+            headers.insert("mcp-method", "tools/list".parse().unwrap());
+            let response = post(&shared, headers, body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let actual = read_json(response).await;
+            assert_eq!(actual["error"]["code"], code);
+            assert_eq!(actual["id"], body["id"]);
+        }
+        for (method, status) in [
+            ("tools/list", StatusCode::BAD_REQUEST),
+            ("unknown", StatusCode::NOT_FOUND),
+        ] {
+            valid["method"] = json!(method);
+            let response = post(&shared, post_headers(), &json!([valid, invalid])).await;
+            assert_eq!(response.status(), status);
+            assert_eq!(read_json(response).await[1]["error"]["code"], -32602);
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_limit_precedes_dispatch_in_both_eras() {
+        let shared = shared();
+        let id = shared.sessions.create(OutputChannel::Content).await;
+        let mut headers = post_headers();
+        headers.insert("mcp-session-id", id.parse().unwrap());
+        let mut batch = vec![json!({"method":"ping","id":1}); MAX_JSONRPC_BATCH_LEN];
+        let response = post(&shared, headers.clone(), &json!(batch)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 10000)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .matches("event: message\n")
+                .count(),
+            64
+        );
+        for extra in [
+            json!(null),
+            json!({"params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}),
+        ] {
+            batch.push(extra);
+            let response = post(&shared, headers.clone(), &json!(batch)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = read_json(response).await;
+            assert_eq!(error["error"]["code"], -32600);
+            assert_eq!(error["id"], Value::Null);
+            batch.pop();
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_json_and_sse_batches_return_only_an_error() {
+        let mut shared = shared();
+        Arc::get_mut(&mut shared).unwrap().tools = Arc::new(vec![ToolEntry {
+            name: "large",
+            declaration: json!({"description": "x".repeat(1024 * 1024)}),
+            dispatch: |_, _| unreachable!(),
+        }]);
+        let session = shared.sessions.create(OutputChannel::Content).await;
+        let mut headers = post_headers();
+        headers.insert("mcp-session-id", session.parse().unwrap());
+        for request in [modern_list(), json!({"method":"tools/list","id":1})] {
+            let batch = Value::Array(vec![request; 32]);
+            let response = post(&shared, headers.clone(), &batch).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            assert_eq!(read_json(response).await["error"]["code"], -32600);
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_budget_counts_json_delimiters_and_sse_framing() {
+        for limit in [4, 5] {
+            let mut buffer = ResponseBuffer::new(true);
+            buffer.limit = limit;
+            buffer.push_json(&json!(1)).unwrap();
+            buffer.push_json(&json!(2)).unwrap();
+            let response = buffer.into_json(StatusCode::OK);
+            if limit == 5 {
+                assert_eq!(read_json(response).await, json!([1, 2]));
+            } else {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(read_json(response).await["error"]["code"], -32600);
+            }
+        }
+        let mut buffer = ResponseBuffer::new(true);
+        buffer.limit = b"event: message\ndata: 1\n\n".len() * 2 - 1;
+        buffer.push_sse(&json!(1)).unwrap();
+        assert!(buffer.push_sse(&json!(2)).is_err());
+        assert!(buffer.bytes.len() <= buffer.limit);
+    }
+
+    #[tokio::test]
+    async fn evicted_session_is_lost_on_all_methods_without_idle_timeout() {
+        let shared = shared();
+        let id = shared.sessions.create(OutputChannel::Content).await;
+        for _ in 0..super::super::session::MAX_SESSIONS {
+            shared.sessions.create(OutputChannel::Content).await;
+        }
+        let mut headers = post_headers();
+        headers.insert("mcp-session-id", id.parse().unwrap());
+        for method in [Method::GET, Method::DELETE, Method::POST] {
+            let response = mcp_endpoint(
+                State(shared.clone()),
+                method.clone(),
+                Query(Default::default()),
+                headers.clone(),
+                Bytes::from_static(br#"{"method":"ping","id":1}"#),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let body = read_json(response).await;
+            assert_eq!(body["error"]["code"], -32002);
+            assert_eq!(
+                body["id"],
+                if method == Method::POST {
+                    json!(1)
+                } else {
+                    Value::Null
+                }
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn idle_stream_releases_each_receiver_on_disconnect() {
