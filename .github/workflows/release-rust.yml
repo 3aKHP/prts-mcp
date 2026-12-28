@@ -89,7 +89,7 @@ jobs:
             const expected = "sha512-Zov8KhamNneiLdELtj5YALtNmJW4L4fCLTzjfpzXG2w6MSHcf0UxgdlK5uloCuksWT+7mGUU7wi79cO6RqivPg==";
             const actual = "sha512-" + crypto.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64");
             if (actual !== expected) {
-              throw new Error(`npm tarball integrity mismatch: expected ${expected}, got ${actual}`);
+              throw new Error("npm tarball integrity mismatch: expected " + expected + ", got " + actual);
             }
           ' "$npm_tgz"
           npm install --global --ignore-scripts "$npm_tgz"
