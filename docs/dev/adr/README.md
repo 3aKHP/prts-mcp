@@ -101,3 +101,4 @@
 | [ADR-0026](ADR-0026-mitnc-source-license.md) | 源码许可协议由 MIT 变更为 MITNC-1.0 | Accepted | 2026-12-20 |
 | [ADR-0027](ADR-0027-stronghold-multiversion-vfs.md) | 卫戍协议多版本 VFS 双视图与前缀检索契约 | Accepted | 2026-12-24 |
 | [ADR-0028](ADR-0028-bundled-archive-data-storage.md) | 内置只读备用数据的未解压归档存储契约（`prts-mcp-bundle/v2`） | Accepted | 2026-12-25 |
+| [ADR-0029](ADR-0029-stronghold-historical-archive.md) | 卫戍协议历史赛季归档的跨仓数据契约与消费规则（`prts-mcp-stronghold-archive/v1`） | Accepted | 2026-12-28 |
