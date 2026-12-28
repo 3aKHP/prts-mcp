@@ -59,10 +59,16 @@ fn create(path: &Path, first: bool) -> io::Result<NamedPipeServer> {
 }
 
 pub(super) fn transient_accept_error(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error().map(|code| code as u32),
-        Some(ERROR_CONNECTION_ABORTED | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED | ERROR_PIPE_BUSY)
-    )
+    error.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(
+                ERROR_CONNECTION_ABORTED
+                    | ERROR_NO_DATA
+                    | ERROR_PIPE_NOT_CONNECTED
+                    | ERROR_PIPE_BUSY
+            )
+        )
 }
 
 pub struct Listener {

@@ -298,14 +298,28 @@ fn parse_bounded_json_body(bytes: &[u8]) -> Result<ParsedBody, serde_json::Error
                 where
                     A: serde::de::SeqAccess<'de>,
                 {
+                    struct RejectExtra;
+
+                    impl<'de> serde::de::DeserializeSeed<'de> for RejectExtra {
+                        type Value = ();
+
+                        fn deserialize<D>(self, _deserializer: D) -> Result<(), D::Error>
+                        where
+                            D: serde::Deserializer<'de>,
+                        {
+                            Err(serde::de::Error::custom(BATCH_TOO_LARGE_MARKER))
+                        }
+                    }
+
                     let mut items =
                         Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_JSONRPC_BATCH_LEN));
-                    while let Some(item) = seq.next_element::<Value>()? {
-                        if items.len() == MAX_JSONRPC_BATCH_LEN {
-                            return Err(serde::de::Error::custom(BATCH_TOO_LARGE_MARKER));
-                        }
+                    while items.len() < MAX_JSONRPC_BATCH_LEN {
+                        let Some(item) = seq.next_element::<Value>()? else {
+                            return Ok(Value::Array(items));
+                        };
                         items.push(item);
                     }
+                    let _ = seq.next_element_seed(RejectExtra)?;
                     Ok(Value::Array(items))
                 }
 
@@ -525,6 +539,24 @@ async fn mcp_endpoint(
     mcp_endpoint_with_body(state.0, method, query, headers, body).await
 }
 
+enum BodyReadError {
+    TooLarge,
+    Stream,
+}
+
+async fn read_bounded_body(body: Body, limit: usize) -> Result<Vec<u8>, BodyReadError> {
+    let mut stream = body.into_data_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| BodyReadError::Stream)?;
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(BodyReadError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn mcp_endpoint_with_body(
     shared: Arc<Shared>,
     method: Method,
@@ -579,9 +611,9 @@ async fn mcp_endpoint_with_body(
             ),
         );
     }
-    let bytes = match axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES).await {
+    let bytes = match read_bounded_body(body, MAX_HTTP_BODY_BYTES).await {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return finish_with_metrics(
                 &shared,
                 &Value::Null,
@@ -589,6 +621,18 @@ async fn mcp_endpoint_with_body(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     -32000,
                     "Payload Too Large: Request body exceeds limit",
+                    Value::Null,
+                ),
+            );
+        }
+        Err(BodyReadError::Stream) => {
+            return finish_with_metrics(
+                &shared,
+                &Value::Null,
+                transport_error(
+                    StatusCode::BAD_REQUEST,
+                    -32700,
+                    "Parse error: Failed to read request body",
                     Value::Null,
                 ),
             );
@@ -1048,20 +1092,39 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let broken_stream = tokio_stream::iter([Err::<axum::body::Bytes, io::Error>(
+            io::Error::new(io::ErrorKind::ConnectionReset, "stream reset"),
+        )]);
+        let resp = mcp_endpoint(
+            State(shared.clone()),
+            Method::POST,
+            Query(Default::default()),
+            post_headers(),
+            Body::from_stream(broken_stream),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
         let metrics = shared.metrics.as_ref().unwrap().snapshot("test", None, &[]);
-        assert_eq!(metrics["requests"]["total"], 2);
-        assert_eq!(metrics["requests"]["http_errors_total"], 2);
+        assert_eq!(metrics["requests"]["total"], 3);
+        assert_eq!(metrics["requests"]["http_errors_total"], 3);
     }
 
     #[test]
-    fn bounded_parser_rejects_huge_compact_batch_without_full_allocation() {
+    fn bounded_parser_rejects_huge_compact_batch_without_deserializing_65th_item() {
         let mut raw = Vec::from("[");
-        for i in 0..10_000 {
+        for i in 0..MAX_JSONRPC_BATCH_LEN {
             if i > 0 {
                 raw.push(b',');
             }
             raw.extend_from_slice(br#"{"id":1,"method":"ping"}"#);
         }
+        // A 65th element exceeding serde_json's recursion limit (128) would fail
+        // with a recursion error if deserialized; RejectExtra stops before it.
+        raw.push(b',');
+        raw.extend(std::iter::repeat_n(b'[', 256));
+        raw.extend(std::iter::repeat_n(b']', 256));
         raw.push(b']');
         assert!(matches!(
             parse_bounded_json_body(&raw).unwrap(),
