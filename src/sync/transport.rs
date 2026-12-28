@@ -439,6 +439,15 @@ impl ReqwestTransport {
             std::fs::create_dir_all(parent).map_err(|e| TransportError::Network(e.to_string()))?;
         }
         let write_candidate = |transfer: Transfer| async move {
+            struct PartGuard(Option<std::path::PathBuf>);
+            impl Drop for PartGuard {
+                fn drop(&mut self) {
+                    if let Some(path) = self.0.take() {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+
             transfer.check_length(limit)?;
             let part = dest.with_file_name(format!(
                 ".{}.{}.part",
@@ -447,27 +456,18 @@ impl ReqwestTransport {
                     .unwrap_or("download"),
                 uuid::Uuid::new_v4().simple()
             ));
-            let deadline = transfer.deadline;
-            let result = async {
-                let file = timeout_at(deadline, tokio::fs::File::create(&part))
-                    .await
-                    .map_err(timed_out)?
-                    .map_err(|e| TransportError::Network(e.to_string()))?;
-                let hasher = compute_hash.then(Sha256::new);
-                let written = transfer
-                    .write_to(tokio::io::BufWriter::new(file), limit, hasher)
-                    .await?;
-                timeout_at(deadline, tokio::fs::rename(&part, dest))
-                    .await
-                    .map_err(timed_out)?
-                    .map_err(|e| TransportError::Network(e.to_string()))?;
-                Ok(written)
-            }
-            .await;
-            if result.is_err() {
-                let _ = tokio::fs::remove_file(&part).await;
-            }
-            result
+            let mut guard = PartGuard(Some(part.clone()));
+            let std_file =
+                std::fs::File::create(&part).map_err(|e| TransportError::Network(e.to_string()))?;
+            let file = tokio::fs::File::from_std(std_file);
+            let hasher = compute_hash.then(Sha256::new);
+            let mut writer = tokio::io::BufWriter::new(file);
+            let written = transfer.write_to(&mut writer, limit, hasher).await?;
+            drop(writer);
+            // Commit atomically as a non-cancellable step once all bytes are flushed.
+            std::fs::rename(&part, dest).map_err(|e| TransportError::Network(e.to_string()))?;
+            guard.0 = None;
+            Ok(written)
         };
 
         let mut last_error = match self.attempt(Target::Public(&primary), timeout_ms).await {
@@ -713,7 +713,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let dest = dir.join("asset.bin");
         let stats = transport
-            .download_limited(&format!("http://{direct_addr}/asset.bin"), &dest, 150, 1024)
+            .download_limited(
+                &format!("http://{direct_addr}/asset.bin"),
+                &dest,
+                150,
+                65_536,
+            )
             .await
             .expect("mirror must recover stalled direct body");
         assert_eq!(stats.bytes, 9);
@@ -721,6 +726,13 @@ mod tests {
         let mut expected_hasher = Sha256::new();
         expected_hasher.update(b"mirror-ok");
         assert_eq!(stats.sha256, expected_hasher.finish());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover part files: {leftovers:?}");
         direct_task.abort();
         let _ = mirror_task.await;
         let _ = std::fs::remove_dir_all(&dir);

@@ -81,7 +81,7 @@ pub async fn sync_with_source(
     let compressed = stage.0.join("data.sqlite.gz");
     let url = discovery::asset_url_with_mirrors(&release, &manifest.asset, &mirrors)
         .ok_or("SQLite release asset missing")?;
-    let total_budget_secs = 600_u64.saturating_mul((mirrors.len() as u64 + 1).min(6));
+    let total_budget_secs = 600_u64.saturating_mul((mirrors.len() as u64).saturating_add(1));
     let stats = tokio::time::timeout(
         Duration::from_secs(total_budget_secs),
         transport.download_limited(&url, &compressed, 600_000, manifest.compressed_size),
