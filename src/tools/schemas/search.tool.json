@@ -1,6 +1,6 @@
 {
  "name": "search",
- "description": "在指定数据域中执行全文正则搜索。返回带域标签的匹配结果，玩法结果附条目路径并默认检索最新版本。剧情台词搜索请使用 search_stories。",
+ "description": "在指定数据域中执行全文正则搜索。返回带域标签的匹配结果，玩法结果附条目路径，默认检索最新版本并可配合 path_prefix 查多版本。剧情台词搜索请使用 search_stories。",
  "inputSchema": {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
