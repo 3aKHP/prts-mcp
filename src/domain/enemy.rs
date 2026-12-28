@@ -258,8 +258,8 @@ pub fn build_enemies_listing(
         entries.iter().collect()
     } else {
         let start = (offset.max(0) as usize).min(total);
-        let end = (offset + limit).max(0).clamp(0, total as i64) as usize;
-        entries[start..end].iter().collect()
+        let end = (offset.saturating_add(limit).max(0) as usize).min(total);
+        entries.get(start..end).unwrap_or(&[]).iter().collect()
     };
 
     let enemies: Vec<Value> = displayed
@@ -319,12 +319,12 @@ pub fn render_enemies_listing(data: &Value) -> String {
         }
         out += &(line + "\n");
     }
-    if !full && total > offset + limit {
+    let next_offset = offset.saturating_add(limit);
+    if !full && total > next_offset {
         out += &format!(
-            "\n（显示第 {}–{} 条，共 {total} 条。使用 offset={} 查看下一页）",
-            offset + 1,
-            (offset + limit).min(total),
-            offset + limit
+            "\n（显示第 {}–{} 条，共 {total} 条。使用 offset={next_offset} 查看下一页）",
+            offset.saturating_add(1),
+            next_offset.min(total)
         );
     }
     out.trim().to_string()

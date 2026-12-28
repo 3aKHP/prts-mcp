@@ -9,6 +9,9 @@
 
 use serde_json::Value;
 
+/// JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), matching Zod 4 `z.number().int()` safe-integer bounds.
+pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
 /// Zod's `received <type>` wording for the JSON type at hand.
 pub fn js_type_name(v: &Value) -> &'static str {
     match v {
@@ -190,7 +193,37 @@ impl<'a> Args<'a> {
     fn int_value(&mut self, field: &str, v: &Value) -> Option<i64> {
         use crate::text::js_compat::{json_number_as_integer, json_number_is_integer};
         match v.as_number() {
-            Some(n) if json_number_is_integer(n) => json_number_as_integer(n),
+            Some(n) if json_number_is_integer(n) => match json_number_as_integer(n) {
+                Some(i) if (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&i) => Some(i),
+                Some(i) if i > MAX_SAFE_INTEGER => {
+                    self.issue(
+                        field,
+                        format!("Too big: expected int to be <={MAX_SAFE_INTEGER}"),
+                    );
+                    None
+                }
+                Some(_) => {
+                    self.issue(
+                        field,
+                        format!("Too small: expected int to be >={}", -MAX_SAFE_INTEGER),
+                    );
+                    None
+                }
+                None => {
+                    if n.as_f64().is_some_and(|f| f < 0.0) {
+                        self.issue(
+                            field,
+                            format!("Too small: expected int to be >={}", -MAX_SAFE_INTEGER),
+                        );
+                    } else {
+                        self.issue(
+                            field,
+                            format!("Too big: expected int to be <={MAX_SAFE_INTEGER}"),
+                        );
+                    }
+                    None
+                }
+            },
             Some(_) => {
                 self.issue(
                     field,
@@ -234,7 +267,7 @@ impl<'a> Args<'a> {
     }
 
     /// `z.number().int().optional()`: missing is fine, null is REJECTED
-    /// (unlike nullish); no bounds on this field.
+    /// (unlike nullish); no bounds on this field beyond safe-integer range.
     pub fn optional_int(&mut self, field: &str) -> Option<i64> {
         let v = self.obj.and_then(|o| o.get(field))?;
         if v.is_null() {
@@ -245,6 +278,23 @@ impl<'a> Args<'a> {
             return None;
         }
         self.int_value(field, v)
+    }
+
+    /// `z.number().int().min().max().optional()`: missing is fine, null is
+    /// REJECTED; out-of-range yields the bounds issue.
+    pub fn optional_int_bounds(&mut self, field: &str, min: i64, max: Option<i64>) -> Option<i64> {
+        let value = self.optional_int(field)?;
+        if value < min {
+            self.issue(field, format!("Too small: expected number to be >={min}"));
+            return None;
+        }
+        if let Some(max) = max {
+            if value > max {
+                self.issue(field, format!("Too big: expected number to be <={max}"));
+                return None;
+            }
+        }
+        Some(value)
     }
 
     /// `z.number().int().min().max().nullish()`: missing and null both
@@ -383,5 +433,33 @@ mod tests {
             "basic"
         );
         assert!(a.finish().is_ok());
+    }
+
+    #[test]
+    fn out_of_safe_integer_range_and_non_nullable_optional_int_emit_issues() {
+        let args_v = json!({
+            "huge_pos": 1e20,
+            "huge_neg": -1e20,
+            "u64_max": u64::MAX,
+            "just_over": MAX_SAFE_INTEGER + 1,
+            "just_under": -MAX_SAFE_INTEGER - 1,
+            "safe_max": MAX_SAFE_INTEGER,
+            "null_page": null
+        });
+        let mut a = Args::new(&args_v);
+        assert_eq!(a.int_default("huge_pos", 0, None, 0), 0);
+        assert_eq!(a.optional_int("huge_neg"), None);
+        assert_eq!(a.optional_int("u64_max"), None);
+        assert_eq!(a.int_default("just_over", 0, None, 0), 0);
+        assert_eq!(a.optional_int("just_under"), None);
+        assert_eq!(a.int_default("safe_max", 0, None, 0), MAX_SAFE_INTEGER);
+        assert_eq!(a.optional_int_bounds("null_page", 1, None), None);
+        let err = a.finish().unwrap_err();
+        assert!(err.contains("huge_pos: Too big: expected int to be <=9007199254740991"));
+        assert!(err.contains("huge_neg: Too small: expected int to be >=-9007199254740991"));
+        assert!(err.contains("u64_max: Too big: expected int to be <=9007199254740991"));
+        assert!(err.contains("just_over: Too big: expected int to be <=9007199254740991"));
+        assert!(err.contains("just_under: Too small: expected int to be >=-9007199254740991"));
+        assert!(err.contains("null_page: Invalid input: expected number, received null"));
     }
 }

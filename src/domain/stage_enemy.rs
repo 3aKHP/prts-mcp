@@ -349,8 +349,8 @@ pub fn build_enemy_appearances(
 
     let total = appearances.len();
     let start = (offset.max(0) as usize).min(total);
-    let end = (offset + limit).max(0).clamp(0, total as i64) as usize;
-    let page = &appearances[start..end];
+    let end = (offset.saturating_add(limit).max(0) as usize).min(total);
+    let page = appearances.get(start..end).unwrap_or(&[]);
     let enemy_name = handbook_name(view, &enemy_id);
     if page.is_empty() {
         return Ok(json!({
@@ -420,11 +420,11 @@ pub fn render_enemy_appearances(data: &Value) -> String {
     let offset = data["offset"].as_i64().unwrap_or(0);
     let limit = data["limit"].as_i64().unwrap_or(0);
     let total = data["total"].as_i64().unwrap_or(0);
+    let next_offset = offset.saturating_add(limit);
     lines.push(format!(
-        "\n（显示第 {}–{} 条，共 {total} 条。使用 offset={} 查看下一页）",
-        offset + 1,
-        (offset + limit).min(total),
-        offset + limit
+        "\n（显示第 {}–{} 条，共 {total} 条。使用 offset={next_offset} 查看下一页）",
+        offset.saturating_add(1),
+        next_offset.min(total)
     ));
     lines.join("\n")
 }

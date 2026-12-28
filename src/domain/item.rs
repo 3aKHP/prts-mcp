@@ -209,8 +209,8 @@ pub fn build_items_listing(
 
     let total = entries.len();
     let start = (offset.max(0) as usize).min(total);
-    let end = (offset + limit).max(0).clamp(0, total as i64) as usize;
-    let page = &entries[start..end];
+    let end = (offset.saturating_add(limit).max(0) as usize).min(total);
+    let page = entries.get(start..end).unwrap_or(&[]);
 
     if page.is_empty() {
         return Ok(json!({
@@ -312,11 +312,11 @@ pub fn render_items_listing(data: &Value) -> String {
         }
         lines.push(line);
     }
+    let next_offset = offset.saturating_add(limit);
     lines.push(format!(
-        "\n（显示第 {}–{} 条，共 {total} 条。使用 offset={} 查看下一页）",
-        offset + 1,
-        (offset + limit).min(total),
-        offset + limit
+        "\n（显示第 {}–{} 条，共 {total} 条。使用 offset={next_offset} 查看下一页）",
+        offset.saturating_add(1),
+        next_offset.min(total)
     ));
     lines.join("\n")
 }

@@ -140,7 +140,7 @@ pub fn read_activity(app: &AppHandle, arguments: &Value) -> DispatchResult {
     let mut args = Args::new(arguments);
     let event_id = args.required_string("event_id");
     let include_narration = args.boolean_default("include_narration", true);
-    let page = args.nullish_int("page", 1, None);
+    let page = args.optional_int_bounds("page", 1, None);
     let page_size = args.int_default("page_size", 1, Some(20), 5);
     if let Err(joined) = args.finish() {
         return invalid_args("read_activity", joined);
@@ -201,7 +201,7 @@ pub fn read_activity(app: &AppHandle, arguments: &Value) -> DispatchResult {
                 parts.push("该活动暂无可读取的章节数据。".to_string());
             }
             if result.has_more {
-                let next_page = page.unwrap_or(1) + 1;
+                let next_page = page.unwrap_or(1).saturating_add(1);
                 parts.push(format!(
                     "\n[还有更多章节，请调用 read_activity(event_id=\"{event_id}\", page={next_page})]"
                 ));
