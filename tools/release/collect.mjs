@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -72,6 +72,36 @@ export function verifyMsrvCoverage(buildsByPlatform, targetMap = targets, expect
   return { msrv, verifiedRepresentatives: [...verifiedRepresentatives] };
 }
 
+export function selectPlatformAttempt(inputDir, platformId, target) {
+  const directories = new Set(readdirSync(inputDir, { withFileTypes: true })
+    .filter(entry => entry.isDirectory()).map(entry => entry.name));
+  // Require a candidate at the highest observed attempt, even if only a
+  // diagnostic upload survived a later failure. Never fall back or mix runs.
+  let attempt = 0;
+  for (const name of directories) {
+    const match = /^(?:candidate|pypi|npm|docker|native)-(.+?)-attempt-(.*)$/s.exec(name);
+    if (!match || match[1] !== platformId) continue;
+    const suffix = match[2];
+    assert(/^[1-9]\d*$/.test(suffix) && Number.isSafeInteger(Number(suffix)),
+      `Invalid artifact attempt: ${name}`);
+    attempt = Math.max(attempt, Number(suffix));
+  }
+
+  const suffix = attempt ? `-attempt-${attempt}` : '';
+  const required = kind => {
+    const name = `${kind}-${platformId}${suffix}`;
+    assert(directories.has(name), `Missing ${name} artifact for ${platformId} attempt ${attempt}`);
+    return join(inputDir, name);
+  };
+  return {
+    attempt,
+    candidateDir: required('candidate'),
+    pypiDir: required('pypi'),
+    npmDir: required('npm'),
+    dockerDir: target.os === 'linux' ? required('docker') : undefined,
+  };
+}
+
 export function collectRelease(inputDir = resolve(process.argv[2] ?? join(root,'artifacts/incoming'))) {
   verifyVersion();
   const msrvVersion = readMsrvVersion();
@@ -81,13 +111,17 @@ export function collectRelease(inputDir = resolve(process.argv[2] ?? join(root,'
   assert.equal(run('git',['status','--porcelain']).trim(),'','Release collection requires a clean source');
   rmSync(output,{recursive:true,force:true});mkdirSync(output,{recursive:true});
   const inventory=[], packages=new Map(), platforms=[], packedBuilds=new Map();
+  const attempts = [];
   const safe = name => {assert(name && !/[\\/]/.test(name) && name!=='.' && name!=='..');return name;};
   function retain(path, name, kind) {
     safe(name);const digest=sha(path);assert(!inventory.some(f=>f.filename===name),'Duplicate release filename');
     cpSync(path,join(output,name));inventory.push({filename:name,sha256:digest,kind});return digest;
   }
   for(const [id,target]of Object.entries(targets)){
-    const dir=join(input,`candidate-${id}`), candidate=readJson(join(dir,'candidate.json')), evidence=readJson(join(dir,'candidate-evidence.json'));
+    const selected = selectPlatformAttempt(input, id, target);
+    const { candidateDir: dir, pypiDir, dockerDir } = selected;
+    if (selected.attempt) attempts.push(`${id}=${selected.attempt}`);
+    const candidate=readJson(join(dir,'candidate.json')), evidence=readJson(join(dir,'candidate-evidence.json'));
     assert.equal(candidate.platform,id);assert.equal(candidate.version,version);assert.equal(candidate.commit,commit);
     assert.equal(evidence.commit,commit);assert.equal(evidence.platform,id);assert.equal(evidence.version,version);assert.equal(evidence.native,true);
     assert.equal(evidence.arch,target.arch);assert.equal(evidence.checks.length,3);assert.equal(evidence.archiveSha256,candidate.sha256);
@@ -105,7 +139,6 @@ export function collectRelease(inputDir = resolve(process.argv[2] ?? join(root,'
     retain(join(dir,'candidate.json'),`${id}-candidate.json`,'evidence');retain(join(dir,'candidate-evidence.json'),`${id}-candidate-evidence.json`,'evidence');
     platforms.push({platform:id,sha256:candidate.sha256,checks:evidence.checks});
     const nativePypi = readNativeArchivePypiInventory(archive, target.os, zipEntries);
-    const pypiDir = join(input,`pypi-${id}`);
     const wheel = verifyPypi(
       pypiDir,id,version,commit,
       nativePypi.nativeSha256,nativePypi.managementSha256,
@@ -115,7 +148,7 @@ export function collectRelease(inputDir = resolve(process.argv[2] ?? join(root,'
     retain(join(pypiDir,'package.json'),`${id}-pypi-package.json`,'evidence');
     retain(join(pypiDir,'pypi-evidence.json'),`${id}-pypi-evidence.json`,'evidence');
     // upload-artifact preserves npm/{id} and native/{id} beneath their common artifacts/ root.
-    const npmDir=join(input,`npm-${id}`,'npm',id), npm=readJson(join(npmDir,'packages.json')), npmEvidence=readJson(join(npmDir,'npm-evidence.json'));
+    const npmDir=join(selected.npmDir,'npm',id), npm=readJson(join(npmDir,'packages.json')), npmEvidence=readJson(join(npmDir,'npm-evidence.json'));
     assert.equal(npm.version,version);assert.equal(npm.platform,id);assert.equal(npm.nativeBuild.commit,commit);assert.equal(npm.nativeBuild.dirty,false);
     assert.equal(npm.nativeBuild.version,version);verifyBundle(npm.dataBundle);
     verifyNpmEvidence(npm,npmEvidence,id);
@@ -141,7 +174,7 @@ export function collectRelease(inputDir = resolve(process.argv[2] ?? join(root,'
     }
     retain(join(npmDir,'npm-evidence.json'),`${id}-npm-evidence.json`,'evidence');
     if(target.os==='linux'){
-      const dockerDir=join(input,`docker-${id}`), image=readJson(join(dockerDir,'image.json')), docker=readJson(join(dockerDir,'docker-evidence.json'));
+      const image=readJson(join(dockerDir,'image.json')), docker=readJson(join(dockerDir,'docker-evidence.json'));
       assert.equal(image.commit,commit);assert.equal(image.version,version);assert.equal(image.platform,id);assert.equal(image.nativeBuild.dirty,false);verifyBundle(image.dataBundle);
       assert.equal(image.nativeBuild.commit,commit);assert.equal(image.nativeBuild.version,version);assert.equal(image.nativeBuild.platform,id);
       const filename=`prts-mcp-${version}-${id}.docker.tar.gz`, file=join(dockerDir,filename);
@@ -158,6 +191,7 @@ export function collectRelease(inputDir = resolve(process.argv[2] ?? join(root,'
   json(join(output,'RELEASE.json'),manifest);
   writeFileSync(join(output,'SHA256SUMS'),[...inventory.map(f=>`${f.sha256}  ${f.filename}`),`${sha(join(output,'RELEASE.json'))}  RELEASE.json`].join('\n')+'\n');
   prepareGithubAssets(output,manifest);
+  if (attempts.length) console.log(`Platform attempts: ${attempts.join(', ')}`);
   console.log(`RELEASE_COLLECT_PASS: ${platforms.length} native candidates, ${packages.size} npm packages, 2 Docker images (${commit})`);
 }
 

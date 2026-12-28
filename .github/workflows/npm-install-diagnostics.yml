@@ -3,9 +3,13 @@ on:
   workflow_dispatch:
     inputs:
       artifact-run:
-        description: Completed run containing an unexpired npm-windows-x64 artifact
+        description: Completed run containing an unexpired npm-windows-x64-attempt-<n> artifact
         type: string
         required: true
+      attempt:
+        description: Positive run attempt that uploaded npm-windows-x64-attempt-<n> (legacy unsuffixed names are unsupported)
+        type: string
+        default: '1'
 permissions:
   contents: read
   actions: read
@@ -24,14 +28,15 @@ jobs:
       - name: Validate diagnostics source run
         env:
           SOURCE_RUN: ${{ inputs.artifact-run }}
-        run: node -e "if (!/^[1-9][0-9]*$/.test(process.env.SOURCE_RUN)) throw Error('Provide artifact-run for npm diagnostics')"
+          SOURCE_ATTEMPT: ${{ inputs.attempt }}
+        run: node -e "for (const key of ['SOURCE_RUN', 'SOURCE_ATTEMPT']) if (!/^[1-9][0-9]*$/.test(process.env[key])) throw Error('Expected a positive integer for ' + key)"
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
       - uses: actions/download-artifact@v8
         with:
-          name: npm-windows-x64
+          name: npm-windows-x64-attempt-${{ inputs.attempt }}
           path: artifacts/npm-diagnostics/input
           run-id: ${{ inputs.artifact-run }}
           github-token: ${{ github.token }}
@@ -60,6 +65,6 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: npm-diagnostics-${{ matrix.runner }}
+          name: npm-diagnostics-${{ matrix.runner }}-attempt-${{ github.run_attempt }}
           path: artifacts/npm-diagnostics/result-*/
           retention-days: 14

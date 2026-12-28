@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync,mkdirSync,writeFileSync,readFileSync,cpSync,rmSync,existsSync,readdirSync,utimesSync } from 'node:fs';
+import { mkdtempSync,mkdirSync,writeFileSync,readFileSync,cpSync,renameSync,rmSync,existsSync,readdirSync,utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join,dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync,spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { prepareGithubAssets, githubAssetNames, nativeArchives } from './github-assets.mjs';
+import { readMsrvVersion, selectPlatformAttempt } from './collect.mjs';
+import { json, pin, readJson, sha, targets, version } from './common.mjs';
 import { verifyExactInventory } from '../docker/inventory.mjs';
 import { readNativeArchivePypiInventory, verifyPypi, requiredChecks } from '../pypi/evidence.mjs';
 const project=fileURLToPath(new URL('../../',import.meta.url));
@@ -25,6 +27,12 @@ const MANIFEST_DIGESTS={
 };
 const DOCKER_MANIFEST_V2='application/vnd.docker.distribution.manifest.v2+json';
 const OCI_INDEX_V1='application/vnd.oci.image.index.v1+json';
+function initFixtureRepository(root) {
+  execFileSync('git',['init','--quiet'],{cwd:root});execFileSync('git',['add','.'],{cwd:root});
+  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.invalid','commit','--quiet','-m','fixture'],{cwd:root});
+  return execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim();
+}
+
 function fixture(mode='fresh',version='3.0.0-alpha.1',dockerOptions={}) {
   const root=mkdtempSync(join(tmpdir(),'prts-publish-test-'));
   const put=(path,body)=>{mkdirSync(dirname(join(root,path)),{recursive:true});writeFileSync(join(root,path),body);};
@@ -34,9 +42,7 @@ function fixture(mode='fresh',version='3.0.0-alpha.1',dockerOptions={}) {
   put('Cargo.toml',`[package]\nname = "prts-mcp"\nversion = "${version}"\n`);
   put('CHANGELOG.md',`# Changelog\n\n## [${version}] - 2026-10-15\n\n### Added\n\n- Reviewed English release text.\n\n## [2.8.1] - 2026-10-11\n\n- Historical English text.\n`);
   put('CHANGELOG.zh-CN.md',`# 更新日志\n\n## [${version}] - 2026-10-15\n\n### 新增\n\n- 已审定的中文发行说明。\n\n## [2.8.1] - 2026-10-11\n\n- 中文历史记录。\n`);
-  execFileSync('git',['init','--quiet'],{cwd:root});execFileSync('git',['add','.'],{cwd:root});
-  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.invalid','commit','--quiet','-m','fixture'],{cwd:root});
-  const commit=execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim();
+  const commit = initFixtureRepository(root);
   const targets=JSON.parse(readFileSync(join(root,'packaging/native/targets.json')));
   const names=[...Object.keys(targets).map(id=>`@3akhp/prts-mcp-${id}`),'@3akhp/prts-mcp-data','@3akhp/prts-mcp-runtime','prts-mcp','prts-mcp-ts'];
   const files=[],add=(filename,bytes,kind='evidence')=>{put('artifacts/release/'+filename,bytes);files.push({filename,sha256:hash(bytes),kind});};
@@ -456,109 +462,301 @@ test('missing matching Chinese release notes cannot publish another version or U
     assert.deepEqual(f.commands(), []);
   } finally { f.cleanup(); }
 });
-test('collection handoff extracts TAR and Windows ZIP SHA256SUMS, accepts matching wheels, and rejects digest mismatches', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'prts-pypi-evidence-test-'));
-  try {
-    const productVersion = readFileSync(join(project, 'Cargo.toml'), 'utf8').match(/^version = "([^"]+)"/m)[1];
-    const pyVersion = productVersion.replace(/-dev\.(\d+)$/, '.dev$1').replace(/-alpha\.(\d+)$/, 'a$1').replace(/-beta\.(\d+)$/, 'b$1').replace(/-rc\.(\d+)$/, 'rc$1');
-    const commit = 'abc123def456';
-    const nativeBytes = Buffer.from('synthetic native server');
-    const managementBytes = Buffer.from('synthetic management cli');
-    const licenseBytes = readFileSync(join(project, 'LICENSE'));
-    const noticeBytes = readFileSync(join(project, 'NOTICE'));
-    const quickjsBytes = Buffer.from('QuickJS notice\n');
-    const crateBytes = Buffer.from('MIT crate notice\n');
-    const stdlibCopyrightBytes = Buffer.from('<html>Rust stdlib</html>\n');
-    const stdlibMitBytes = Buffer.from('Rust MIT notice\n');
-    const thirdPartyBytes = Buffer.from(JSON.stringify({
-      scope: 'locked normal/build dependency closure',
-      rustStandardLibrary: 'licenses/rust-standard-library/COPYRIGHT-library.html',
-      nativeRegexp: 'licenses/native-regexp-NOTICES.txt',
-      packages: [{ name: 'test', version: '1.0.0', license: 'MIT', notices: ['LICENSE'] }],
-    }, null, 2) + '\n');
-    const nativeSha256 = hash(nativeBytes);
-    const managementSha256 = hash(managementBytes);
-    const thirdPartySha256 = hash(thirdPartyBytes);
-    const licenseFiles = {
-      LICENSE: hash(licenseBytes),
-      NOTICE: hash(noticeBytes),
-      'licenses/native-regexp-NOTICES.txt': hash(quickjsBytes),
-      'licenses/rust-standard-library/COPYRIGHT-library.html': hash(stdlibCopyrightBytes),
-      'licenses/rust-standard-library/licenses/MIT.txt': hash(stdlibMitBytes),
-      'licenses/test-1.0.0/LICENSE': hash(crateBytes),
-    };
-    const py = process.platform === 'win32' ? 'python' : 'python3';
+test('workflows isolate rerun uploads and keep both publication candidates immutable', () => {
+  const workflow = name => readFileSync(join(project, '.github/workflows', name + '.yml'), 'utf8');
+  function uploads(name) {
+    const steps = workflow(name).split(/^      - /m).filter(step => /uses: actions\/upload-artifact@/.test(step));
+    return steps.map(step => {
+      const overwrite = step.match(/^ +overwrite:\s*(.+)$/m);
+      if (overwrite) assert.equal(overwrite[1].trim(), 'false');
+      return step.match(/^          name: (.+)$/m)[1].trim();
+    });
+  }
+  const suffix = '-attempt-${{ github.run_attempt }}';
+  assert.deepEqual(uploads('native-platforms').sort(), [
+    ...['candidate', 'docker', 'native', 'npm', 'pypi'].map(kind => kind + '-${{ matrix.platform }}' + suffix),
+    'rust-release-candidate',
+  ].sort());
+  assert.deepEqual(uploads('cargo-source'), ['cargo-source-candidate']);
+  assert(uploads('ci').includes('rust-validation-evidence' + suffix));
+  assert(uploads('release-rust').includes('pypi-publication' + suffix));
+  assert(uploads('npm-install-diagnostics').includes('npm-diagnostics-${{ matrix.runner }}' + suffix));
+  assert(workflow('npm-install-diagnostics').includes('name: npm-windows-x64-attempt-${{ inputs.attempt }}'));
+});
 
-    function makeCandidateArchive(archivePath, sumsText, isZip) {
-      const stage = join(dir, isZip ? 'zip-stage' : 'tar-stage');
-      rmSync(stage, { recursive: true, force: true });
-      mkdirSync(stage, { recursive: true });
-      writeFileSync(join(stage, 'SHA256SUMS'), sumsText);
-      rmSync(archivePath, { force: true });
-      if (isZip) {
-        execFileSync(py, ['-c', `
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1], 'w') as zf:
-    zf.write(sys.argv[2], 'SHA256SUMS')
-`, archivePath, join(stage, 'SHA256SUMS')], { cwd: project, stdio: 'inherit' });
-      } else {
-        execFileSync('tar', ['-czf', archivePath, '-C', stage, '.'], { cwd: project, stdio: 'inherit' });
-      }
+function scratch(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'prts-collect-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('platform selection orders attempts numerically and requires matching Linux Docker evidence', t => {
+  const dir = scratch(t);
+  const id = 'linux-x64';
+  const select = () => selectPlatformAttempt(dir, id, targets[id]);
+  const add = (kind, suffix) => mkdirSync(join(dir, kind + '-' + id + suffix));
+  mkdirSync(join(dir, 'candidate-linux-arm64-attempt-12'));
+  writeFileSync(join(dir, 'candidate-linux-x64-attempt-13'), '');
+  assert.throws(select, /Missing candidate-linux-x64/);
+  for (const attempt of [0, 9, 10]) {
+    const suffix = attempt ? '-attempt-' + attempt : '';
+    for (const kind of ['candidate', 'pypi', 'npm']) add(kind, suffix);
+    assert.throws(select, new RegExp('Missing docker-linux-x64' + suffix));
+    add('docker', suffix);
+    const selected = select();
+    assert.equal(selected.attempt, attempt);
+    for (const kind of ['candidate', 'pypi', 'npm', 'docker']) {
+      assert.equal(selected[kind + 'Dir'], join(dir, kind + '-' + id + suffix));
     }
+  }
+});
 
-    for (const cfg of [
-      { platform: 'linux-x64', os: 'linux', tag: 'manylinux_2_28_x86_64', target: 'x86_64-unknown-linux-gnu', ext: '', archiveExt: 'tar.gz' },
-      { platform: 'windows-x64', os: 'win32', tag: 'win_amd64', target: 'x86_64-pc-windows-msvc', ext: '.exe', archiveExt: 'zip' },
-    ]) {
-      const platDir = join(dir, cfg.platform);
-      const wheelsDir = join(platDir, 'wheels');
-      mkdirSync(wheelsDir, { recursive: true });
-      const filename = `prts_mcp-${pyVersion}-py3-none-${cfg.tag}.whl`;
-      const wheelPath = join(wheelsDir, filename);
-      const nativeSums = [
-        `${nativeSha256}  bin/prts-mcp-ghcr${cfg.ext}`,
-        `${managementSha256}  bin/prtsctl${cfg.ext}`,
-        `${thirdPartySha256}  THIRD-PARTY.json`,
-        ...Object.entries(licenseFiles).map(([rel, digest]) => `${digest}  ${rel}`),
-      ].join('\n') + '\n';
-      const archivePath = join(dir, `candidate-${cfg.platform}.${cfg.archiveExt}`);
-      makeCandidateArchive(archivePath, nativeSums, cfg.archiveExt === 'zip');
+test('platform selection rejects malformed attempts, missing peers and newer partial uploads', t => {
+  const dir = scratch(t);
+  const id = 'darwin-x64';
+  const select = () => selectPlatformAttempt(dir, id, targets[id]);
+  const path = (kind, attempt) => join(dir, kind + '-' + id + '-attempt-' + attempt);
+  for (const kind of ['candidate', 'npm', 'pypi']) mkdirSync(path(kind, 1));
+  mkdirSync(path('candidate', 3));
+  assert.throws(select, /Missing pypi-darwin-x64-attempt-3/);
+  mkdirSync(path('pypi', 3));
+  assert.throws(select, /Missing npm-darwin-x64-attempt-3/);
+  mkdirSync(path('npm', 3));
+  assert.equal(select().attempt, 3);
+  for (const suffix of ['01', '0', 'foo', '', '3.5', '9007199254740993']) {
+    const invalid = path('candidate', suffix);
+    mkdirSync(invalid);
+    assert.throws(select, /Invalid artifact attempt/);
+    rmSync(invalid, { recursive: true });
+  }
+  for (const kind of ['pypi', 'npm', 'native']) {
+    const newer = path(kind, 4);
+    mkdirSync(newer);
+    assert.throws(select, /Missing candidate-darwin-x64-attempt-4/);
+    rmSync(newer, { recursive: true });
+  }
+});
 
-      const dist = `prts_mcp-${pyVersion}.dist-info`;
-      const metadata = [
-        'Metadata-Version: 2.5',
-        'Name: prts-mcp',
-        `Version: ${pyVersion}`,
-        'Requires-Python: >=3.11',
-        'License-Expression: LicenseRef-MITNC-1.0',
-        ...Object.keys(licenseFiles).sort().map(rel => `License-File: ${rel}`),
-        '',
-        'Synthetic test wheel.\n',
-      ].join('\n');
-      const wheelMeta = `Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: false\nTag: py3-none-${cfg.tag}\n`;
-      const entryPoints = '[console_scripts]\nprts-mcp = prts_mcp.server:main\nprtsctl = prts_mcp.server:management_main\n';
-      const nativeReceipt = { schema: 'prts-mcp-pypi/v1', productVersion, version: pyVersion, platform: cfg.platform, commit, nativeSha256, managementSha256 };
-      const buildJson = { version: productVersion, platform: cfg.platform, commit, dirty: false };
-      const wheelMembers = [
-        ['prts_mcp/__init__.py', '', false],
-        ['prts_mcp/server.py', '', false],
-        ['prts_mcp/BUILD.json', JSON.stringify(buildJson), false],
-        ['prts_mcp/ABI.json', JSON.stringify({ platform: cfg.target }), false],
-        ['prts_mcp/THIRD-PARTY.json', thirdPartyBytes.toString('base64'), true],
-        ['prts_mcp/NATIVE.json', JSON.stringify(nativeReceipt), false],
-        [`prts_mcp/_native/prts-mcp-ghcr${cfg.ext}`, nativeBytes.toString('base64'), cfg.os === 'win32' ? true : 'exec'],
-        [`prts_mcp/_native/prtsctl${cfg.ext}`, managementBytes.toString('base64'), cfg.os === 'win32' ? true : 'exec'],
-        [`${dist}/METADATA`, metadata, false],
-        [`${dist}/WHEEL`, wheelMeta, false],
-        [`${dist}/entry_points.txt`, entryPoints, false],
-        [`${dist}/licenses/LICENSE`, licenseBytes.toString('base64'), true],
-        [`${dist}/licenses/NOTICE`, noticeBytes.toString('base64'), true],
-        [`${dist}/licenses/licenses/native-regexp-NOTICES.txt`, quickjsBytes.toString('base64'), true],
-        [`${dist}/licenses/licenses/rust-standard-library/COPYRIGHT-library.html`, stdlibCopyrightBytes.toString('base64'), true],
-        [`${dist}/licenses/licenses/rust-standard-library/licenses/MIT.txt`, stdlibMitBytes.toString('base64'), true],
-        [`${dist}/licenses/licenses/test-1.0.0/LICENSE`, crateBytes.toString('base64'), true],
-      ];
-      execFileSync(py, ['-c', `
+function collectionFixture(t) {
+  const root = scratch(t);
+  for (const file of [
+    'Cargo.toml', 'Cargo.lock', 'LICENSE', 'NOTICE', 'packaging/native/targets.json', 'packaging/npm/data-release.json',
+    'tools/release/collect.mjs', 'tools/release/common.mjs', 'tools/release/github-assets.mjs',
+    'tools/npm/common.mjs', 'tools/docker/inventory.mjs', 'tools/pypi/evidence.mjs',
+    'tools/pypi/check_wheel.py', 'tools/pypi/common.py',
+  ]) cpSync(join(project, file), join(root, file));
+  writeFileSync(join(root, '.gitignore'), 'artifacts/\n__pycache__/\n');
+  const commit = initFixtureRepository(root);
+  const input = join(root, 'artifacts/incoming');
+  const output = join(root, 'artifacts/release');
+  const dataBundle = {
+    schema: 'prts-mcp-bundle/v2', layout: 'archives', productVersion: version,
+    repo: pin.repo, releaseTag: pin.release_tag, sourceVersion: pin.source_version, assets: pin.assets,
+  };
+  const tarballs = new Map();
+  function packNpm(name, fields, files = {}) {
+    const stage = mkdtempSync(join(root, 'artifacts/pack-'));
+    const filename = name.replace('@3akhp/', '') + '.tgz';
+    const tarball = join(stage, filename);
+    json(join(stage, 'package/package.json'), {
+      name, version, repository: { url: 'https://github.com/3aKHP/prts-mcp.git' }, ...fields,
+    });
+    for (const [file, value] of Object.entries(files)) json(join(stage, 'package', file), value);
+    execFileSync('tar', ['-czf', tarball, '-C', stage, 'package']);
+    tarballs.set(name, tarball);
+    return {
+      name, version, filename, sha256: sha(tarball),
+      integrity: 'sha512-' + createHash('sha512').update(readFileSync(tarball)).digest('base64'),
+    };
+  }
+  mkdirSync(input, { recursive: true });
+  const shared = [
+    packNpm('@3akhp/prts-mcp-data', {}, { 'data/BUNDLE.json': dataBundle }),
+    packNpm('@3akhp/prts-mcp-runtime', {
+      dependencies: { '@3akhp/prts-mcp-data': version },
+      optionalDependencies: Object.fromEntries(Object.keys(targets).map(id => ['@3akhp/prts-mcp-' + id, version])),
+    }),
+    ...['prts-mcp', 'prts-mcp-ts'].map(name => packNpm(name, { dependencies: { '@3akhp/prts-mcp-runtime': version } })),
+  ];
+  for (const { platform, sourceFilename } of nativeArchives(version)) {
+    const { os, arch, msrvCheck, msrvCoveredBy } = targets[platform];
+    const identity = { version, commit, platform };
+    const nativeBuild = {
+      ...identity, dirty: false, minimumRustChecked: msrvCheck ? readMsrvVersion() : null,
+      msrvCoveredBy: msrvCoveredBy ?? null,
+    };
+    const { nativeSums } = makeWheelFixture(join(input, 'pypi-' + platform), platform, commit);
+    const dir = join(input, 'candidate-' + platform);
+    mkdirSync(dir);
+    const archive = join(dir, sourceFilename);
+    makeCandidateArchive(archive, nativeSums, {
+      'CANDIDATE.json': { ...identity, dataBundle }, 'BUILD.json': nativeBuild, 'data/BUNDLE.json': dataBundle,
+    });
+    const archiveSha256 = sha(archive);
+    writeFileSync(archive + '.sha256', archiveSha256 + '  ' + sourceFilename);
+    json(join(dir, 'candidate.json'), { ...identity, filename: sourceFilename, sha256: archiveSha256 });
+    json(join(dir, 'candidate-evidence.json'), { ...identity, arch, native: true, archiveSha256, checks: [{}, {}, {}] });
+
+    const npmDir = join(input, 'npm-' + platform, 'npm', platform);
+    const packages = [
+      packNpm('@3akhp/prts-mcp-' + platform, { os: [os], cpu: [arch] }, { 'BUILD.json': nativeBuild }), ...shared,
+    ];
+    for (const pkg of packages) cpSync(tarballs.get(pkg.name), join(npmDir, 'tarballs', pkg.filename));
+    const checks = [...Array(14).fill({}), { case: 'management-cli', npx: true, project: true, globalShim: true }];
+    if (os === 'win32') checks.push({ case: 'management-cli-console-cancel', exit: 130, cancelled: true });
+    json(join(npmDir, 'packages.json'), { ...identity, nativeBuild, dataBundle, packages });
+    json(join(npmDir, 'npm-evidence.json'), { ...identity, arch, native: true, packages, checks });
+    mkdirSync(join(input, 'native-' + platform));
+
+    if (os === 'linux') {
+      const docker = join(input, 'docker-' + platform);
+      const image = { ...identity, arch: arch === 'x64' ? 'amd64' : arch, imageId: IMAGE_IDS[platform] };
+      json(join(docker, 'image.json'), { ...image, nativeBuild, dataBundle });
+      const filename = 'prts-mcp-' + version + '-' + platform + '.docker.tar.gz';
+      const file = join(docker, filename);
+      writeFileSync(file, 'image for ' + platform);
+      writeFileSync(file + '.sha256', sha(file) + '  ' + filename);
+      json(join(docker, 'docker-evidence.json'), {
+        ...image, native: true, archiveSha256: sha(file), checks: [...Array(11).fill({}), { case: 'management-cli: test' }],
+      });
+    }
+  }
+  const collect = () => spawnSync(process.execPath, ['tools/release/collect.mjs', input], { cwd: root, encoding: 'utf8' });
+  return { input, output, collect };
+}
+
+test('collectRelease reproduces the legacy snapshot after a single platform rerun and rejects mixed or corrupt inputs', t => {
+  const { input, output, collect } = collectionFixture(t);
+  function snapshot() {
+    const result = collect();
+    assert.equal(result.status, 0, result.stderr);
+    verifyExactInventory(output);
+    const manifest = readJson(join(output, 'RELEASE.json'));
+    assert.equal(manifest.schema, 'prts-mcp-release/v1');
+    assert.equal(manifest.platforms.length, 5);
+    assert.equal(manifest.packages.length, 9);
+    assert.equal(manifest.files.filter(file => file.kind === 'pypi').length, 5);
+    return { manifest, log: result.stdout };
+  }
+  const legacy = snapshot();
+  for (const name of readdirSync(input)) {
+    const attempt = name.endsWith('-darwin-x64') ? 3 : 1;
+    renameSync(join(input, name), join(input, name + '-attempt-' + attempt));
+  }
+  const old = join(input, 'pypi-darwin-x64-attempt-1');
+  const fresh = join(input, 'pypi-darwin-x64-attempt-3');
+  cpSync(fresh, old, { recursive: true });
+  const receipt = readJson(join(old, 'package.json'));
+  const staleWheel = join(old, 'wheels', receipt.filename);
+  writeFileSync(staleWheel, 'tampered');
+  mkdirSync(join(input, 'native-darwin-x64-attempt-1'));
+  const rerun = snapshot();
+  assert.deepEqual(rerun.manifest, legacy.manifest);
+  assert.equal(readFileSync(staleWheel, 'utf8'), 'tampered');
+  for (const id of Object.keys(targets)) assert(rerun.log.includes(id + '=' + (id === 'darwin-x64' ? 3 : 1)));
+
+  function reject(pattern) {
+    const result = collect();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, pattern);
+    assert(!existsSync(join(output, 'RELEASE.json')));
+  }
+  const parked = join(input, 'parked');
+  renameSync(fresh, parked);
+  reject(/Missing pypi-darwin-x64-attempt-3/);
+  renameSync(parked, fresh);
+  const candidate = join(input, 'candidate-darwin-x64-attempt-3/candidate.json');
+  const original = readJson(candidate);
+  json(candidate, { ...original, commit: 'f'.repeat(40) });
+  reject(/f{40}/);
+  json(candidate, original);
+  writeFileSync(join(fresh, 'wheels', receipt.filename), 'tampered');
+  reject(/Wheel identity\/checksum differs/);
+});
+
+function makeWheelFixture(platDir, platform, commit) {
+  const tags = {
+    'linux-x64': 'manylinux_2_28_x86_64', 'linux-arm64': 'manylinux_2_28_aarch64',
+    'darwin-x64': 'macosx_14_0_x86_64', 'darwin-arm64': 'macosx_14_0_arm64',
+    'windows-x64': 'win_amd64',
+  };
+  const { os, target, arch } = targets[platform];
+  const ext = os === 'win32' ? '.exe' : '';
+  const tag = tags[platform];
+  const productVersion = version;
+  const pyVersion = productVersion.replace(/-dev\.(\d+)$/, '.dev$1').replace(/-alpha\.(\d+)$/, 'a$1').replace(/-beta\.(\d+)$/, 'b$1').replace(/-rc\.(\d+)$/, 'rc$1');
+  const nativeBytes = Buffer.from('synthetic native server');
+  const managementBytes = Buffer.from('synthetic management cli');
+  const licenseBytes = readFileSync(join(project, 'LICENSE'));
+  const noticeBytes = readFileSync(join(project, 'NOTICE'));
+  const quickjsBytes = Buffer.from('QuickJS notice\n');
+  const crateBytes = Buffer.from('MIT crate notice\n');
+  const stdlibCopyrightBytes = Buffer.from('<html>Rust stdlib</html>\n');
+  const stdlibMitBytes = Buffer.from('Rust MIT notice\n');
+  const thirdPartyBytes = Buffer.from(JSON.stringify({
+    scope: 'locked normal/build dependency closure',
+    rustStandardLibrary: 'licenses/rust-standard-library/COPYRIGHT-library.html',
+    nativeRegexp: 'licenses/native-regexp-NOTICES.txt',
+    packages: [{ name: 'test', version: '1.0.0', license: 'MIT', notices: ['LICENSE'] }],
+  }, null, 2) + '\n');
+  const nativeSha256 = hash(nativeBytes);
+  const managementSha256 = hash(managementBytes);
+  const thirdPartySha256 = hash(thirdPartyBytes);
+  const licenseFiles = {
+    LICENSE: hash(licenseBytes),
+    NOTICE: hash(noticeBytes),
+    'licenses/native-regexp-NOTICES.txt': hash(quickjsBytes),
+    'licenses/rust-standard-library/COPYRIGHT-library.html': hash(stdlibCopyrightBytes),
+    'licenses/rust-standard-library/licenses/MIT.txt': hash(stdlibMitBytes),
+    'licenses/test-1.0.0/LICENSE': hash(crateBytes),
+  };
+  const py = process.platform === 'win32' ? 'python' : 'python3';
+
+  const wheelsDir = join(platDir, 'wheels');
+  mkdirSync(wheelsDir, { recursive: true });
+  const filename = `prts_mcp-${pyVersion}-py3-none-${tag}.whl`;
+  const wheelPath = join(wheelsDir, filename);
+  const nativeSums = [
+    `${nativeSha256}  bin/prts-mcp-ghcr${ext}`,
+    `${managementSha256}  bin/prtsctl${ext}`,
+    `${thirdPartySha256}  THIRD-PARTY.json`,
+    ...Object.entries(licenseFiles).map(([rel, digest]) => `${digest}  ${rel}`),
+  ].join('\n') + '\n';
+  const dist = `prts_mcp-${pyVersion}.dist-info`;
+  const metadata = [
+    'Metadata-Version: 2.5',
+    'Name: prts-mcp',
+    `Version: ${pyVersion}`,
+    'Requires-Python: >=3.11',
+    'License-Expression: LicenseRef-MITNC-1.0',
+    ...Object.keys(licenseFiles).sort().map(rel => `License-File: ${rel}`),
+    '',
+    'Synthetic test wheel.\n',
+  ].join('\n');
+  const wheelMeta = `Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: false\nTag: py3-none-${tag}\n`;
+  const entryPoints = '[console_scripts]\nprts-mcp = prts_mcp.server:main\nprtsctl = prts_mcp.server:management_main\n';
+  const nativeReceipt = { schema: 'prts-mcp-pypi/v1', productVersion, version: pyVersion, platform, commit, nativeSha256, managementSha256 };
+  const buildJson = { version: productVersion, platform, commit, dirty: false };
+  const wheelMembers = [
+    ['prts_mcp/__init__.py', '', false],
+    ['prts_mcp/server.py', '', false],
+    ['prts_mcp/BUILD.json', JSON.stringify(buildJson), false],
+    ['prts_mcp/ABI.json', JSON.stringify({ platform: target }), false],
+    ['prts_mcp/THIRD-PARTY.json', thirdPartyBytes.toString('base64'), true],
+    ['prts_mcp/NATIVE.json', JSON.stringify(nativeReceipt), false],
+    [`prts_mcp/_native/prts-mcp-ghcr${ext}`, nativeBytes.toString('base64'), os === 'win32' ? true : 'exec'],
+    [`prts_mcp/_native/prtsctl${ext}`, managementBytes.toString('base64'), os === 'win32' ? true : 'exec'],
+    [`${dist}/METADATA`, metadata, false],
+    [`${dist}/WHEEL`, wheelMeta, false],
+    [`${dist}/entry_points.txt`, entryPoints, false],
+    [`${dist}/licenses/LICENSE`, licenseBytes.toString('base64'), true],
+    [`${dist}/licenses/NOTICE`, noticeBytes.toString('base64'), true],
+    [`${dist}/licenses/licenses/native-regexp-NOTICES.txt`, quickjsBytes.toString('base64'), true],
+    [`${dist}/licenses/licenses/rust-standard-library/COPYRIGHT-library.html`, stdlibCopyrightBytes.toString('base64'), true],
+    [`${dist}/licenses/licenses/rust-standard-library/licenses/MIT.txt`, stdlibMitBytes.toString('base64'), true],
+    [`${dist}/licenses/licenses/test-1.0.0/LICENSE`, crateBytes.toString('base64'), true],
+  ];
+  execFileSync(py, ['-c', `
 import base64, csv, hashlib, io, json, sys, zipfile
 wheel_path, dist, members = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 rows = []
@@ -578,45 +776,73 @@ with zipfile.ZipFile(wheel_path, 'w') as zf:
     zf.writestr(record, buf.getvalue().encode('utf-8'))
 `, wheelPath, dist, JSON.stringify(wheelMembers)], { cwd: project, stdio: 'inherit' });
 
-      const receipt = {
-        ...nativeReceipt,
-        filename,
-        sha256: hash(readFileSync(wheelPath)),
-        thirdPartySha256,
-        licenseFiles,
-      };
-      const checks = [...requiredChecks];
-      if (cfg.platform !== 'windows-x64') checks.splice(checks.indexOf('missing-native'), 0, 'readonly-install');
-      const evidence = { ...receipt, native: true, arch: 'x64', checks };
-      writeFileSync(join(platDir, 'package.json'), JSON.stringify(receipt));
-      writeFileSync(join(platDir, 'pypi-evidence.json'), JSON.stringify(evidence));
+  const receipt = {
+    ...nativeReceipt,
+    filename,
+    sha256: hash(readFileSync(wheelPath)),
+    thirdPartySha256,
+    licenseFiles,
+  };
+  const checks = [...requiredChecks];
+  if (platform !== 'windows-x64') checks.splice(checks.indexOf('missing-native'), 0, 'readonly-install');
+  const evidence = { ...receipt, native: true, arch, checks };
+  writeFileSync(join(platDir, 'package.json'), JSON.stringify(receipt));
+  writeFileSync(join(platDir, 'pypi-evidence.json'), JSON.stringify(evidence));
 
-      const extracted = readNativeArchivePypiInventory(archivePath, cfg.os);
-      const verified = verifyPypi(platDir, cfg.platform, productVersion, commit, extracted.nativeSha256, extracted.managementSha256, extracted.licenseFiles, extracted.thirdPartySha256);
+  return { nativeSums, receipt, evidence };
+}
+
+function makeCandidateArchive(archivePath, sumsText, metadata = {}) {
+  const stage = mkdtempSync(join(dirname(archivePath), 'stage-'));
+  try {
+    writeFileSync(join(stage, 'SHA256SUMS'), sumsText);
+    for (const [name, value] of Object.entries(metadata)) json(join(stage, name), value);
+    rmSync(archivePath, { force: true });
+    if (archivePath.endsWith('.zip')) {
+      execFileSync('zip', ['-qr', archivePath, '.'], { cwd: stage });
+    } else {
+      execFileSync('tar', ['-czf', archivePath, '-C', stage, '.']);
+    }
+  } finally { rmSync(stage, { recursive: true, force: true }); }
+}
+
+test('collection handoff extracts TAR and Windows ZIP SHA256SUMS, accepts matching wheels, and rejects digest mismatches', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'prts-pypi-evidence-test-'));
+  try {
+    const commit = 'abc123def456';
+    for (const platform of ['linux-x64', 'windows-x64']) {
+      const { os } = targets[platform];
+      const platDir = join(dir, platform);
+      const { nativeSums, receipt, evidence } = makeWheelFixture(platDir, platform, commit);
+      const { licenseFiles, thirdPartySha256, productVersion } = receipt;
+      const archivePath = join(dir, `candidate-${platform}.${os === 'win32' ? 'zip' : 'tar.gz'}`);
+      makeCandidateArchive(archivePath, nativeSums);
+      const extracted = readNativeArchivePypiInventory(archivePath, os);
+      const verified = verifyPypi(platDir, platform, productVersion, commit, extracted.nativeSha256, extracted.managementSha256, extracted.licenseFiles, extracted.thirdPartySha256);
       assert.deepEqual(verified, receipt);
 
       // Same-path notice digest mismatch inside the native archive is rejected
-      makeCandidateArchive(archivePath, nativeSums.replace(licenseFiles['licenses/native-regexp-NOTICES.txt'], '0'.repeat(64)), cfg.archiveExt === 'zip');
-      const badNotice = readNativeArchivePypiInventory(archivePath, cfg.os);
+      makeCandidateArchive(archivePath, nativeSums.replace(licenseFiles['licenses/native-regexp-NOTICES.txt'], '0'.repeat(64)));
+      const badNotice = readNativeArchivePypiInventory(archivePath, os);
       assert.throws(
-        () => verifyPypi(platDir, cfg.platform, productVersion, commit, badNotice.nativeSha256, badNotice.managementSha256, badNotice.licenseFiles, badNotice.thirdPartySha256),
+        () => verifyPypi(platDir, platform, productVersion, commit, badNotice.nativeSha256, badNotice.managementSha256, badNotice.licenseFiles, badNotice.thirdPartySha256),
         assert.AssertionError
       );
       // Same-path THIRD-PARTY.json digest mismatch inside the native archive is rejected
-      makeCandidateArchive(archivePath, nativeSums.replace(thirdPartySha256, 'f'.repeat(64)), cfg.archiveExt === 'zip');
-      const badTp = readNativeArchivePypiInventory(archivePath, cfg.os);
+      makeCandidateArchive(archivePath, nativeSums.replace(thirdPartySha256, 'f'.repeat(64)));
+      const badTp = readNativeArchivePypiInventory(archivePath, os);
       assert.throws(
-        () => verifyPypi(platDir, cfg.platform, productVersion, commit, badTp.nativeSha256, badTp.managementSha256, badTp.licenseFiles, badTp.thirdPartySha256),
+        () => verifyPypi(platDir, platform, productVersion, commit, badTp.nativeSha256, badTp.managementSha256, badTp.licenseFiles, badTp.thirdPartySha256),
         assert.AssertionError
       );
       // Missing expected inventory or mismatched evidence is rejected
       assert.throws(
-        () => verifyPypi(platDir, cfg.platform, productVersion, commit, extracted.nativeSha256, extracted.managementSha256, undefined, extracted.thirdPartySha256),
+        () => verifyPypi(platDir, platform, productVersion, commit, extracted.nativeSha256, extracted.managementSha256, undefined, extracted.thirdPartySha256),
         /Expected native license inventory is required/
       );
       writeFileSync(join(platDir, 'pypi-evidence.json'), JSON.stringify({ ...evidence, licenseFiles: { ...licenseFiles, 'licenses/native-regexp-NOTICES.txt': '0'.repeat(64) } }));
       assert.throws(
-        () => verifyPypi(platDir, cfg.platform, productVersion, commit, extracted.nativeSha256, extracted.managementSha256, extracted.licenseFiles, extracted.thirdPartySha256),
+        () => verifyPypi(platDir, platform, productVersion, commit, extracted.nativeSha256, extracted.managementSha256, extracted.licenseFiles, extracted.thirdPartySha256),
         assert.AssertionError
       );
     }
