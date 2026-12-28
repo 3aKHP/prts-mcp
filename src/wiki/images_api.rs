@@ -128,18 +128,20 @@ pub async fn get_imageinfo(
         return Ok(None);
     }
     let page = pages.values().next().expect("one page");
-    // Some replay responses omit title. When present, allow localized file
-    // namespaces and MediaWiki's underscore-to-space normalization only.
-    if let Some(returned) = page.get("title") {
-        let Some((namespace, filename)) = returned.as_str().and_then(|t| t.split_once(':')) else {
-            return Ok(None);
-        };
-        let requested = title.strip_prefix("File:").unwrap_or(title);
-        if !matches!(namespace, "File" | "文件" | "檔案" | "档案")
-            || filename.replace('_', " ") != requested.replace('_', " ")
-        {
-            return Ok(None);
-        }
+    // Require a matching returned file title (allowing localized file
+    // namespaces and MediaWiki's underscore-to-space normalization only).
+    let Some((namespace, filename)) = page
+        .get("title")
+        .and_then(|v| v.as_str())
+        .and_then(|t| t.split_once(':'))
+    else {
+        return Ok(None);
+    };
+    let requested = title.strip_prefix("File:").unwrap_or(title);
+    if !matches!(namespace, "File" | "文件" | "檔案" | "档案")
+        || filename.replace('_', " ") != requested.replace('_', " ")
+    {
+        return Ok(None);
     }
     let Some(info) = page["imageinfo"].as_array().and_then(|infos| infos.first()) else {
         return Ok(None);
@@ -198,10 +200,16 @@ mod tests {
     #[tokio::test]
     async fn imageinfo_shapes() {
         let t = FakeTransport::new(vec![
-            Ok(json!({ "query": { "pages": { "12": { "imageinfo": [
-                { "url": "https://media.prts.wiki/a.png", "thumburl": "https://media.prts.wiki/a.1024.png", "width": 2048, "height": 2048, "mime": "image/png", "size": 123 }
-            ] } } } })),
+            Ok(json!({ "query": { "pages": { "12": {
+                "title": "File:立绘_阿米娅_1.png",
+                "imageinfo": [
+                    { "url": "https://media.prts.wiki/a.png", "thumburl": "https://media.prts.wiki/a.1024.png", "width": 2048, "height": 2048, "mime": "image/png", "size": 123 }
+                ]
+            } } } })),
             Ok(json!({ "query": { "pages": { "13": { "title": "File:none" } } } })),
+            Ok(json!({ "query": { "pages": { "14": { "imageinfo": [
+                { "url": "https://media.prts.wiki/untitled.png", "width": 100, "height": 100, "mime": "image/png", "size": 10 }
+            ] } } } })),
         ]);
         let info = get_imageinfo(&t, "立绘_阿米娅_1.png", Some(1024))
             .await
@@ -235,6 +243,11 @@ mod tests {
         assert_eq!(titles, "File:立绘_阿米娅_1.png");
         assert_eq!(width, "1024");
         assert!(get_imageinfo(&t, "无文件.png", None)
+            .await
+            .unwrap()
+            .is_none());
+        // Missing page title must be rejected instead of bypassing identity checks.
+        assert!(get_imageinfo(&t, "立绘_阿米娅_1.png", None)
             .await
             .unwrap()
             .is_none());
