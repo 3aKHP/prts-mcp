@@ -1060,6 +1060,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_asset_url_fails_closed_without_blind_download_and_preserves_cache() {
+        let tag = format!("datarev-{VID}-r2");
+        let release_payload = json!([
+            {
+                "tag_name": tag,
+                "assets": [
+                    {"name": "zh_CN.zip", "browser_download_url": "https://evil.example/zh_CN.zip"}
+                ]
+            }
+        ]);
+
+        // Empty cache + configured mirror: must fail closed (NoData), never enter blind latest.
+        let (_dir, spec) = temp_spec("rejected-empty");
+        let spec = spec_verify(&spec, true);
+        let transport = FakeTransport::new(vec!["https://mirror.test".into()]);
+        transport.push_json("releases?per_page=100", Ok(release_payload.clone()));
+        let result = sync_release(&transport, &spec, true).await;
+        assert_eq!(result.status, SyncStatus::NoData);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("untrusted asset URL"),
+            "unexpected error: {:?}",
+            result.error
+        );
+        assert_eq!(transport.remaining(), 0);
+        assert!(!spec.local_zip.exists());
+
+        // Existing valid cache + configured mirror: must retain OfflineFallback and cached zip.
+        let (_dir2, cached_spec) = temp_spec("rejected-cached");
+        let cached_spec = spec_verify(&cached_spec, true);
+        write_story_zip(&cached_spec);
+        let transport2 = FakeTransport::new(vec!["https://mirror.test".into()]);
+        transport2.push_json("releases?per_page=100", Ok(release_payload));
+        let cached_result = sync_release(&transport2, &cached_spec, true).await;
+        assert_eq!(cached_result.status, SyncStatus::OfflineFallback);
+        assert!(
+            cached_result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("untrusted asset URL"),
+            "unexpected error: {:?}",
+            cached_result.error
+        );
+        assert_eq!(transport2.remaining(), 0);
+        assert!(cached_spec.local_zip.is_file());
+    }
+
+    #[tokio::test]
+    async fn missing_datarev_asset_fails_closed_without_blind_download_and_preserves_cache() {
+        let tag = format!("datarev-{VID}-r2");
+        let release_payload = json!([
+            {
+                "tag_name": tag,
+                "assets": []
+            }
+        ]);
+
+        let (_dir, spec) = temp_spec("missing-datarev-empty");
+        let spec = spec_verify(&spec, true);
+        let transport = FakeTransport::new(vec!["https://mirror.test".into()]);
+        transport.push_json("releases?per_page=100", Ok(release_payload.clone()));
+        let result = sync_release(&transport, &spec, true).await;
+        assert_eq!(result.status, SyncStatus::NoData);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("missing asset"),
+            "unexpected error: {:?}",
+            result.error
+        );
+        assert_eq!(transport.remaining(), 0);
+        assert!(!spec.local_zip.exists());
+
+        let (_dir2, cached_spec) = temp_spec("missing-datarev-cached");
+        let cached_spec = spec_verify(&cached_spec, true);
+        write_story_zip(&cached_spec);
+        let transport2 = FakeTransport::new(vec!["https://mirror.test".into()]);
+        transport2.push_json("releases?per_page=100", Ok(release_payload));
+        let cached_result = sync_release(&transport2, &cached_spec, true).await;
+        assert_eq!(cached_result.status, SyncStatus::OfflineFallback);
+        assert!(
+            cached_result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("missing asset"),
+            "unexpected error: {:?}",
+            cached_result.error
+        );
+        assert_eq!(transport2.remaining(), 0);
+        assert!(cached_spec.local_zip.is_file());
+    }
+
+    #[tokio::test]
+    async fn discovery_failure_errors_do_not_echo_control_characters_from_release_tags() {
+        let injected_tag = format!("datarev-{VID}\r\nforged-log-line-r2");
+        for (name, assets) in [
+            (
+                "rejected-url",
+                json!([{"name": "zh_CN.zip", "browser_download_url": "https://evil.example/z.zip"}]),
+            ),
+            ("missing-asset", json!([])),
+        ] {
+            let (_dir, spec) = temp_spec(&format!("ctrl-{name}"));
+            let spec = spec_verify(&spec, true);
+            let transport = FakeTransport::new(vec!["https://mirror.test".into()]);
+            transport.push_json(
+                "releases?per_page=100",
+                Ok(json!([{"tag_name": injected_tag, "assets": assets}])),
+            );
+            let result = sync_release(&transport, &spec, true).await;
+            assert_eq!(result.status, SyncStatus::NoData, "{name}");
+            let error = result.error.as_deref().unwrap_or("");
+            assert!(!error.contains("forged-log-line"), "{name}: {error}");
+            assert!(
+                !error.chars().any(char::is_control),
+                "{name}: control char leaked in {error:?}"
+            );
+            assert_eq!(transport.remaining(), 0, "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn blind_download_via_mirrors_when_api_unreachable() {
         let (_dir, spec) = temp_spec("blind");
         let transport = FakeTransport::new(vec!["https://mirror.test".into()]);

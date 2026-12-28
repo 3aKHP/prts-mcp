@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+### 安全
+
+- 同步发现阶段在遇到不可信资产 URL 或 `datarev-*` 发布缺失预期归档时改为默认拒绝（fail closed），保留已有本地缓存的离线回退且不再落入未校验修订号的盲拉 `latest` 分支。`GITHUB_MIRRORS` 过滤现拒绝含凭据、反斜杠、查询参数、片段、非回环明文 HTTP、HTTPS IP 字面量与 `https://localhost` 的条目，并在 `stderr` 记录仅含序号与固定原因的脱敏告警（不回显任何输入内容）；同步在部署与排障手册中补全反向代理 `Host`/`X-Forwarded-Proto` 转发要求、2 MiB 单请求体上限、64 条 / 32 MiB 批处理限额及 1,024 会话 LRU 容量上限说明。
+
 ## [3.3.2] - 2026-12-28
 
 **卫戍协议历史赛季归档、旧版 SSE/Ping 修复与失败重跑工件加固**：新增卫戍协议可选历史退役赛季与版本归档消费支持（`zh_CN/gamedata/excel/_akdp/stronghold_protocol.json`、`prts-mcp-stronghold-archive/v1`、`ADR-0029`），在解压 JSON、内置 ZIP 与 SQLite 三种后端统一生效且零 SQLite Schema 变更；修复旧版 Streamable HTTP 空闲 SSE 泄漏并恢复旧版 HTTP/stdio `ping` 响应；加固 CI 与发布流水线失败重跑的按 attempt 工件隔离以规避非单调工件 ID 隐患；并补强集成战略月度小队回归测试与 Legacy 协议版本文档。
