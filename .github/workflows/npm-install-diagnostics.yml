@@ -3,11 +3,11 @@ on:
   workflow_dispatch:
     inputs:
       artifact-run:
-        description: Completed run containing an unexpired npm-windows-x64 artifact
+        description: Completed run containing an unexpired npm-windows-x64-attempt-<n> artifact
         type: string
         required: true
       attempt:
-        description: Attempt that uploaded the Windows npm artifact in the source run
+        description: Positive run attempt that uploaded npm-windows-x64-attempt-<n> (legacy unsuffixed names are unsupported)
         type: string
         default: '1'
 permissions:
