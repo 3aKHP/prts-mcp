@@ -557,6 +557,42 @@ async fn read_bounded_body(body: Body, limit: usize) -> Result<Vec<u8>, BodyRead
     Ok(buf)
 }
 
+fn validate_mcp_headers(method: &Method, headers: &HeaderMap) -> Option<Response> {
+    if !origin_allowed(headers) {
+        return Some(transport_error(
+            StatusCode::FORBIDDEN,
+            -32000,
+            "Forbidden: Cross-origin request rejected",
+            Value::Null,
+        ));
+    }
+    if method != Method::POST {
+        return None;
+    }
+    if !content_type_is_json(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+    ) {
+        return Some(transport_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            -32000,
+            "Unsupported Media Type: Content-Type must be application/json",
+            Value::Null,
+        ));
+    }
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    if !accept_allows_event_stream(accept) || !accept_allows_json(accept) {
+        return Some(transport_error(
+            StatusCode::NOT_ACCEPTABLE,
+            -32000,
+            "Not Acceptable: Client must accept both application/json and text/event-stream",
+            Value::Null,
+        ));
+    }
+    None
+}
+
 async fn mcp_endpoint_with_body(
     shared: Arc<Shared>,
     method: Method,
@@ -564,52 +600,14 @@ async fn mcp_endpoint_with_body(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    if !origin_allowed(&headers) {
-        return finish_with_metrics(
-            &shared,
-            &Value::Null,
-            transport_error(
-                StatusCode::FORBIDDEN,
-                -32000,
-                "Forbidden: Cross-origin request rejected",
-                Value::Null,
-            ),
-        );
+    if let Some(response) = validate_mcp_headers(&method, &headers) {
+        return finish_with_metrics(&shared, &Value::Null, response);
     }
     if method != Method::POST {
         return mcp_endpoint_inner(shared, method, query, headers, || {
             Ok(ParsedBody::Valid(Value::Null))
         })
         .await;
-    }
-    if !content_type_is_json(
-        headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-    ) {
-        return finish_with_metrics(
-            &shared,
-            &Value::Null,
-            transport_error(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                -32000,
-                "Unsupported Media Type: Content-Type must be application/json",
-                Value::Null,
-            ),
-        );
-    }
-    if !accept_allows_event_stream(accept) || !accept_allows_json(accept) {
-        return finish_with_metrics(
-            &shared,
-            &Value::Null,
-            transport_error(
-                StatusCode::NOT_ACCEPTABLE,
-                -32000,
-                "Not Acceptable: Client must accept both application/json and text/event-stream",
-                Value::Null,
-            ),
-        );
     }
     let bytes = match read_bounded_body(body, MAX_HTTP_BODY_BYTES).await {
         Ok(bytes) => bytes,
@@ -660,48 +658,25 @@ async fn mcp_endpoint_inner(
     parse: impl FnOnce() -> serde_json::Result<ParsedBody>,
 ) -> Response {
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
-    let prepared = if !origin_allowed(&headers) {
-        Err(transport_error(
-            StatusCode::FORBIDDEN,
-            -32000,
-            "Forbidden: Cross-origin request rejected",
-            Value::Null,
-        ))
-    } else if method != Method::POST {
-        Ok(Value::Null)
-    } else if !content_type_is_json(
-        headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-    ) {
-        Err(transport_error(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            -32000,
-            "Unsupported Media Type: Content-Type must be application/json",
-            Value::Null,
-        ))
-    } else if !accept_allows_event_stream(accept) || !accept_allows_json(accept) {
-        Err(transport_error(
-            StatusCode::NOT_ACCEPTABLE,
-            -32000,
-            "Not Acceptable: Client must accept both application/json and text/event-stream",
-            Value::Null,
-        ))
-    } else {
-        // D-005/D-006: unparseable bodies (including lone UTF-16 surrogates)
-        // get an explicit JSON-RPC parse error; oversized batch arrays are
-        // rejected before allocating past MAX_JSONRPC_BATCH_LEN.
-        match parse() {
-            Ok(ParsedBody::Valid(value)) => Ok(value),
-            Ok(ParsedBody::BatchTooLarge) => {
-                Err(batch_error("Invalid Request: batch length exceeds limit"))
+    let prepared = match validate_mcp_headers(&method, &headers) {
+        Some(response) => Err(response),
+        None if method != Method::POST => Ok(Value::Null),
+        None => {
+            // D-005/D-006: unparseable bodies (including lone UTF-16 surrogates)
+            // get an explicit JSON-RPC parse error; oversized batch arrays are
+            // rejected before allocating past MAX_JSONRPC_BATCH_LEN.
+            match parse() {
+                Ok(ParsedBody::Valid(value)) => Ok(value),
+                Ok(ParsedBody::BatchTooLarge) => {
+                    Err(batch_error("Invalid Request: batch length exceeds limit"))
+                }
+                Err(err) => Err(transport_error(
+                    StatusCode::BAD_REQUEST,
+                    -32700,
+                    &format!("Parse error: {err}"),
+                    Value::Null,
+                )),
             }
-            Err(err) => Err(transport_error(
-                StatusCode::BAD_REQUEST,
-                -32700,
-                &format!("Parse error: {err}"),
-                Value::Null,
-            )),
         }
     };
 

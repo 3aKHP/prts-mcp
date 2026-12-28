@@ -267,28 +267,66 @@ pub fn asset_url(release: &Value, asset_name: &str) -> Option<String> {
     asset_url_with_mirrors(release, asset_name, &[])
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AssetUrlStatus {
+    Found(String),
+    Missing,
+    Rejected,
+}
+
+pub(crate) fn resolve_asset_url_with_mirrors(
+    release: &Value,
+    asset_name: &str,
+    mirrors: &[String],
+) -> AssetUrlStatus {
+    let Some(asset) = release
+        .get("assets")
+        .and_then(Value::as_array)
+        .and_then(|assets| {
+            assets
+                .iter()
+                .find(|asset| asset.get("name").and_then(Value::as_str) == Some(asset_name))
+        })
+    else {
+        return AssetUrlStatus::Missing;
+    };
+    let Some(raw) = asset.get("browser_download_url").and_then(Value::as_str) else {
+        return AssetUrlStatus::Rejected;
+    };
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return AssetUrlStatus::Rejected;
+    };
+    let Some(authority) = rest.split(['/', '?', '#']).next() else {
+        return AssetUrlStatus::Rejected;
+    };
+    if !scheme.eq_ignore_ascii_case("https") || authority.is_empty() || authority.contains('@') {
+        return AssetUrlStatus::Rejected;
+    }
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return AssetUrlStatus::Rejected;
+    };
+    if super::transport::trusted_asset(&url, mirrors) {
+        AssetUrlStatus::Found(url.into())
+    } else {
+        AssetUrlStatus::Rejected
+    }
+}
+
 pub(crate) fn asset_url_with_mirrors(
     release: &Value,
     asset_name: &str,
     mirrors: &[String],
 ) -> Option<String> {
-    let asset = release
-        .get("assets")?
-        .as_array()?
-        .iter()
-        .find(|asset| asset.get("name").and_then(Value::as_str) == Some(asset_name))?;
-    let raw = asset.get("browser_download_url")?.as_str()?;
-    let (scheme, rest) = raw.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if !scheme.eq_ignore_ascii_case("https") || authority.is_empty() || authority.contains('@') {
-        return None;
+    match resolve_asset_url_with_mirrors(release, asset_name, mirrors) {
+        AssetUrlStatus::Found(url) => Some(url),
+        AssetUrlStatus::Missing | AssetUrlStatus::Rejected => None,
     }
-    let url = reqwest::Url::parse(raw).ok()?;
-    super::transport::trusted_asset(&url, mirrors).then(|| url.into())
 }
 
 /// `checkLatestRelease`: the latest data release tag + asset URL, or None on
-/// network failure / no matching release or asset.
+/// network failure / no matching release or asset. Rejected asset URLs and
+/// missing assets on `datarev-*` releases fail closed so callers cannot fall
+/// back to an unverified blind `latest` download.
 pub async fn check_latest_release(
     transport: &dyn Transport,
     spec: &ReleaseSpec,
@@ -305,10 +343,23 @@ pub async fn check_latest_release(
     let Some(tag) = latest.get("tag_name").and_then(|t| t.as_str()) else {
         return Ok(None);
     };
-    let Some(url) = asset_url_with_mirrors(&latest, &spec.asset_name, &transport.mirrors()) else {
-        return Ok(None);
-    };
-    Ok(Some((tag.to_string(), url)))
+    match resolve_asset_url_with_mirrors(&latest, &spec.asset_name, &transport.mirrors()) {
+        AssetUrlStatus::Found(url) => Ok(Some((tag.to_string(), url))),
+        AssetUrlStatus::Rejected => Err(SyncError::Message(format!(
+            "discovered release has untrusted asset URL for {}",
+            spec.asset_name
+        ))),
+        AssetUrlStatus::Missing => {
+            if tag.starts_with("datarev-") {
+                Err(SyncError::Message(format!(
+                    "discovered datarev release is missing asset {}",
+                    spec.asset_name
+                )))
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

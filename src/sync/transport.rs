@@ -162,6 +162,107 @@ fn anonymous(url: &Url) -> bool {
     url.username().is_empty() && url.password().is_none()
 }
 
+fn has_explicit_http_authority(raw: &str) -> bool {
+    if raw.contains('\\') {
+        return false;
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return false;
+    }
+    if rest.starts_with('/') {
+        return false;
+    }
+    let Some(authority) = rest.split(['/', '?', '#']).next() else {
+        return false;
+    };
+    !authority.is_empty()
+        && !authority.contains('@')
+        && !authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+}
+
+fn is_valid_https_domain(host: &str) -> bool {
+    // Allow at most a single trailing FQDN root dot, rejecting empty hosts and empty labels.
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.is_empty()
+        && !host.split('.').any(str::is_empty)
+        && host != "localhost"
+        && !host.ends_with(".localhost")
+}
+
+fn is_supported_mirror_url(url: &Url) -> bool {
+    if !anonymous(url) || url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    if loopback_http(url) {
+        return true;
+    }
+    #[cfg(test)]
+    if matches!(
+        (url.scheme(), url.host_str()),
+        ("http", Some("fixture.invalid" | "one.invalid")) | ("https", Some("two.invalid"))
+    ) {
+        return true;
+    }
+    if url.scheme() != "https" {
+        return false;
+    }
+    url.domain().is_some_and(is_valid_https_domain)
+}
+
+fn describe_rejected_mirror(index: usize, raw: &str) -> String {
+    let authority_has_at = raw
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(raw)
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .is_some_and(|authority| authority.contains('@'));
+    if authority_has_at {
+        return format!(
+            "Ignoring GITHUB_MIRRORS entry #{index}: credentials in mirror URL are not allowed."
+        );
+    }
+    if !has_explicit_http_authority(raw) {
+        return format!(
+            "Ignoring GITHUB_MIRRORS entry #{index}: malformed URL (use https://<domain>[:port][/<prefix>] or loopback http://)."
+        );
+    }
+    match Url::parse(raw) {
+        Ok(url) if !anonymous(&url) => format!(
+            "Ignoring GITHUB_MIRRORS entry #{index}: credentials in mirror URL are not allowed."
+        ),
+        Ok(url) if url.query().is_some() || url.fragment().is_some() => format!(
+            "Ignoring GITHUB_MIRRORS entry #{index}: query strings and fragments are not allowed."
+        ),
+        Ok(_) => format!(
+            "Ignoring GITHUB_MIRRORS entry #{index}: unsupported origin (use https://<domain>[:port][/<prefix>] or loopback http://)."
+        ),
+        Err(_) => format!(
+            "Ignoring GITHUB_MIRRORS entry #{index}: malformed URL (use https://<domain>[:port][/<prefix>] or loopback http://)."
+        ),
+    }
+}
+
+fn filter_supported_mirrors(mirrors: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let mut accepted = Vec::with_capacity(mirrors.len());
+    let mut warnings = Vec::new();
+    for (idx, mirror) in mirrors.into_iter().enumerate() {
+        if has_explicit_http_authority(&mirror)
+            && Url::parse(&mirror).is_ok_and(|url| is_supported_mirror_url(&url))
+        {
+            accepted.push(mirror);
+        } else {
+            warnings.push(describe_rejected_mirror(idx + 1, &mirror));
+        }
+    }
+    (accepted, warnings)
+}
+
 /// Release metadata and redirects may select only HTTPS download origins.
 /// Match configured mirrors by origin (including port), never by suffix.
 pub(super) fn trusted_asset(url: &Url, mirrors: &[String]) -> bool {
@@ -172,10 +273,10 @@ pub(super) fn trusted_asset(url: &Url, mirrors: &[String]) -> bool {
     let Some(host) = url.domain() else {
         return false;
     };
-    let host = host.trim_end_matches('.');
-    if host == "localhost" || host.ends_with(".localhost") {
+    if !is_valid_https_domain(host) {
         return false;
     }
+    let host = host.strip_suffix('.').unwrap_or(host);
     (url.port().is_none()
         && matches!(
             host,
@@ -289,6 +390,10 @@ impl ReqwestTransport {
             .build()
             .map_err(|_| "无法构建同步 HTTP 客户端")?;
         let api = ReleaseApi::new(network.client_builder(), token)?;
+        let (mirrors, warnings) = filter_supported_mirrors(mirrors);
+        for warning in warnings {
+            crate::log_warn(&warning);
+        }
         Ok(Self {
             client,
             mirrors,
@@ -766,5 +871,120 @@ mod tests {
             parse_mirrors("https://a,///,https://b"),
             vec!["https://a", "https://b"]
         );
+    }
+
+    #[test]
+    fn filter_supported_mirrors_warns_without_leaking_credentials_or_paths() {
+        let raw_env = [
+            "https://ghproxy.net",
+            "https://mirror.example:8443/prefix",
+            "https://fqdn.example./prefix",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "http://insecure.example/secret-path?key=1",
+            "https://10.0.0.1:8443/internal",
+            "https://localhost/local",
+            "https://user:supersecret@mirror.example/p",
+            "Sample-Token:sample-password@mirror.example/private",
+            "http:///private-path/file?key=synthetic",
+            "http://\\private-backslash/file",
+            "https://mirror.example/prefix\\sub",
+            "https://test-account:1234\\part@mirror.example/prefix",
+            "http://test-account:1234,part@mirror.example/prefix",
+            "http://test-account:1234/part@mirror.example/prefix",
+            "https://.",
+            "https://..",
+            "https://mirror.example..",
+            "https://mirror..example",
+            "https://mirror.example/prefix#secret-frag",
+            "https://mirror.example/prefix?key=synthetic",
+            "https:mirror.example",
+            "not-a-valid-url-secret-token",
+        ]
+        .join(",");
+        let (accepted, warnings) = filter_supported_mirrors(parse_mirrors(&raw_env));
+        assert_eq!(
+            accepted,
+            vec![
+                "https://ghproxy.net",
+                "https://mirror.example:8443/prefix",
+                "https://fqdn.example./prefix",
+                "http://127.0.0.1:8080",
+                "http://localhost:8080",
+                "http://[::1]:8080",
+            ]
+        );
+        // One entry contains a comma so parse_mirrors splits it into two rejected entries.
+        assert_eq!(warnings.len(), 20);
+        for warning in &warnings {
+            for sensitive in [
+                "insecure.example",
+                "10.0.0.1",
+                "8443",
+                "mirror.example",
+                "supersecret",
+                "secret-path",
+                "secret-token",
+                "key=1",
+                "sample-token",
+                "Sample-Token",
+                "sample-password",
+                "private-path",
+                "private-backslash",
+                "test-account",
+                "1234",
+                "synthetic",
+                "secret-frag",
+            ] {
+                assert!(!warning.contains(sensitive), "{warning}");
+            }
+        }
+        assert!(
+            warnings[0].contains("entry #7") && warnings[0].contains("query strings and fragments")
+        );
+        assert!(warnings[1].contains("entry #8") && warnings[1].contains("unsupported origin"));
+        assert!(warnings[2].contains("entry #9") && warnings[2].contains("unsupported origin"));
+        assert!(warnings[3].contains("entry #10") && warnings[3].contains("credentials"));
+        assert!(warnings[4].contains("entry #11") && warnings[4].contains("credentials"));
+        assert!(warnings[5].contains("entry #12") && warnings[5].contains("malformed URL"));
+        assert!(warnings[6].contains("entry #13") && warnings[6].contains("malformed URL"));
+        assert!(warnings[7].contains("entry #14") && warnings[7].contains("malformed URL"));
+        assert!(warnings[8].contains("entry #15") && warnings[8].contains("malformed URL"));
+        assert!(warnings[9].contains("entry #16") && warnings[9].contains("unsupported origin"));
+        assert!(warnings[10].contains("entry #17") && warnings[10].contains("credentials"));
+        assert!(warnings[11].contains("entry #18") && warnings[11].contains("unsupported origin"));
+        assert!(warnings[12].contains("entry #19") && warnings[12].contains("unsupported origin"));
+        assert!(warnings[13].contains("entry #20") && warnings[13].contains("unsupported origin"));
+        assert!(warnings[14].contains("entry #21") && warnings[14].contains("unsupported origin"));
+        assert!(warnings[15].contains("entry #22") && warnings[15].contains("unsupported origin"));
+        assert!(
+            warnings[16].contains("entry #23")
+                && warnings[16].contains("query strings and fragments")
+        );
+        assert!(
+            warnings[17].contains("entry #24")
+                && warnings[17].contains("query strings and fragments")
+        );
+        assert!(warnings[18].contains("entry #25") && warnings[18].contains("malformed URL"));
+        assert!(warnings[19].contains("entry #26") && warnings[19].contains("malformed URL"));
+
+        let transport = ReqwestTransport::new(
+            vec![
+                "https://ghproxy.net".into(),
+                "http://insecure.example".into(),
+                "https://10.0.0.1".into(),
+                "https://.".into(),
+                "https://mirror..example".into(),
+                "https://user:pass@mirror.example".into(),
+                "https://mirror.example/prefix\\sub".into(),
+                "https://test-account:1234\\part@mirror.example/prefix".into(),
+                "https://mirror.example/prefix#frag".into(),
+                "https://mirror.example/prefix?q=1".into(),
+                "https:mirror.example".into(),
+            ],
+            None,
+        );
+        assert_eq!(transport.mirrors(), vec!["https://ghproxy.net"]);
     }
 }
