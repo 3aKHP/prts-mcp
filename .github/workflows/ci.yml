@@ -175,7 +175,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: rust-validation-evidence
+          name: rust-validation-evidence-attempt-${{ github.run_attempt }}
           path: artifacts/
           retention-days: 14
       - name: Prune local Cargo artifacts before saving cache
