@@ -27,12 +27,11 @@ const ICU_ASCII_ORDER: [u8; 95] = [
 
 fn icu_primary(c: char) -> u32 {
     if c.is_ascii() {
-        let idx = ICU_ASCII_ORDER
-            .iter()
-            .position(|&p| p as char == c)
-            .expect("ASCII table covers all 95 printable chars") as u32;
-        // Controls (including \t\n) sort before everything, as whitespace.
-        idx + 1
+        // Controls (including \t\n) sort before printable ASCII, deterministically by codepoint.
+        match ICU_ASCII_ORDER.iter().position(|&p| p as char == c) {
+            Some(idx) => 128 + idx as u32,
+            None => c as u32,
+        }
     } else {
         1000 + c as u32
     }
@@ -195,6 +194,18 @@ mod tests {
         for (a, b, expect) in probes {
             assert_eq!(&locale_compare(a, b), expect, "localeCompare({a}, {b})");
         }
+    }
+
+    #[test]
+    fn locale_compare_handles_ascii_control_characters_without_panicking() {
+        assert_eq!(locale_compare("\x00", " "), Ordering::Less);
+        assert_eq!(locale_compare("\t", " "), Ordering::Less);
+        assert_eq!(locale_compare("\n", "a"), Ordering::Less);
+        assert_eq!(locale_compare("\x1f", " "), Ordering::Less);
+        assert_eq!(locale_compare("\x7f", " "), Ordering::Less);
+        assert_eq!(locale_compare("\x00", "\x01"), Ordering::Less);
+        assert_eq!(locale_compare("enemy\t1", "enemy 1"), Ordering::Less);
+        assert_eq!(locale_compare("a\x7fb", "a\x7fb"), Ordering::Equal);
     }
 
     #[test]
