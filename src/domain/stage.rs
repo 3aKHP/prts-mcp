@@ -249,8 +249,8 @@ pub fn list_stages(view: &DataView, excel_path: &Path, args: &ListingArgs) -> To
     let total = filtered.len();
     // JS Array.slice(offset, offset + limit): indices clamp to [0, len].
     let start = (args.offset.max(0) as usize).min(total);
-    let end = (args.offset + args.limit).max(0).clamp(0, total as i64) as usize;
-    let page = &filtered[start..end];
+    let end = (args.offset.saturating_add(args.limit).max(0) as usize).min(total);
+    let page = filtered.get(start..end).unwrap_or(&[]);
 
     let mut stage_rows = Vec::new();
     for (_id, e) in page {
@@ -350,11 +350,11 @@ fn render_listing(
             s["stage_id"].as_str().unwrap_or(""),
         ));
     }
-    let start = offset + 1;
-    let end = (offset + limit).min(total as i64);
+    let start = offset.saturating_add(1);
+    let next_offset = offset.saturating_add(limit);
+    let end = next_offset.min(total as i64);
     lines.push(format!(
-        "\n（显示第 {start}–{end} 条，共 {total} 条。使用 offset={} 查看下一页）",
-        offset + limit
+        "\n（显示第 {start}–{end} 条，共 {total} 条。使用 offset={next_offset} 查看下一页）"
     ));
     lines.join("\n")
 }
