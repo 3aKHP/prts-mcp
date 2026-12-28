@@ -10,14 +10,14 @@
 "use strict";
 
 const { spawn } = require("node:child_process");
-const { dirname, join } = require("node:path");
+const { basename, dirname, join } = require("node:path");
 const fs = require("node:fs");
 
 const binDir = dirname(__filename); // <package>/bin
 const packageRoot = dirname(binDir);
 
 // launcher name (prts-mcp-ts.js) maps 1:1 to the native binary name.
-const launcher = __filename.split("/").pop();
+const launcher = basename(__filename);
 const binName = launcher.replace(/\.js$/, "");
 const binary = join(binDir, binName);
 if (!fs.existsSync(binary)) {

@@ -18,7 +18,16 @@ use std::time::Duration;
 
 use crate::storage::digest::Sha256;
 use async_trait::async_trait;
+use reqwest::{redirect::Policy, Response, StatusCode, Url};
 use serde_json::Value;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::time::{timeout_at, Instant};
+
+const MAX_REDIRECTS: usize = 10;
+const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DATA_BYTES: u64 = 512 * 1024 * 1024;
+// Artwork parts can approach the GitHub release asset limit.
+const MAX_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 pub const GITHUB_UA: &str = "PRTS-MCP-Bot/0.1 (Arknights fan-creation helper)";
 
@@ -133,15 +142,117 @@ pub trait Transport: Send + Sync {
 #[derive(Clone, Copy)]
 enum Target<'a> {
     ReleaseList(&'a ReleaseList),
-    Public(&'a str),
+    Public(&'a Url),
 }
 
 impl<'a> Target<'a> {
     fn url(self) -> &'a str {
         match self {
             Self::ReleaseList(list) => list.as_str(),
-            Self::Public(url) => url,
+            Self::Public(url) => url.as_str(),
         }
+    }
+}
+
+fn loopback_http(url: &Url) -> bool {
+    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+fn anonymous(url: &Url) -> bool {
+    url.username().is_empty() && url.password().is_none()
+}
+
+/// Release metadata and redirects may select only HTTPS download origins.
+/// Match configured mirrors by origin (including port), never by suffix.
+pub(super) fn trusted_asset(url: &Url, mirrors: &[String]) -> bool {
+    if url.scheme() != "https" || !anonymous(url) {
+        return false;
+    }
+    // domain() also excludes IP literals, including mapped IPv6 addresses.
+    let Some(host) = url.domain() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") {
+        return false;
+    }
+    (url.port().is_none()
+        && matches!(
+            host,
+            "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+        ))
+        || mirrors.iter().any(|base| {
+            Url::parse(base)
+                .is_ok_and(|mirror| anonymous(&mirror) && mirror.origin() == url.origin())
+        })
+}
+
+fn redirect_target(response: &Response, mirrors: &[String]) -> Result<Url, TransportError> {
+    response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|location| response.url().join(location).ok())
+        .filter(|next| trusted_asset(next, mirrors))
+        .ok_or_else(|| TransportError::Network("invalid release asset redirect".into()))
+}
+
+fn timed_out(_: tokio::time::error::Elapsed) -> TransportError {
+    TransportError::Network("sync request timeout".into())
+}
+
+struct Transfer {
+    response: Response,
+    deadline: Instant,
+}
+
+impl Transfer {
+    fn check_length(&self, limit: u64) -> Result<(), TransportError> {
+        if self.response.content_length().is_some_and(|n| n > limit) {
+            return Err(TransportError::Network(
+                "download exceeds declared length".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reuse the candidate's original deadline across all body chunks.
+    async fn write_to(
+        mut self,
+        mut output: impl AsyncWrite + Unpin,
+        limit: u64,
+        mut hasher: Option<Sha256>,
+    ) -> Result<(u64, Option<String>), TransportError> {
+        timeout_at(self.deadline, async {
+            let mut bytes = 0_u64;
+            while let Some(chunk) = self
+                .response
+                .chunk()
+                .await
+                .map_err(|e| TransportError::Network(e.without_url().to_string()))?
+            {
+                bytes = bytes
+                    .checked_add(chunk.len() as u64)
+                    .filter(|n| *n <= limit)
+                    .ok_or_else(|| {
+                        TransportError::Network("download exceeds declared length".into())
+                    })?;
+                output
+                    .write_all(&chunk)
+                    .await
+                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                if let Some(hash) = &mut hasher {
+                    hash.update(&chunk);
+                }
+            }
+            output
+                .flush()
+                .await
+                .map_err(|e| TransportError::Network(e.to_string()))?;
+            Ok((bytes, hasher.map(Sha256::finish)))
+        })
+        .await
+        .map_err(timed_out)?
     }
 }
 
@@ -168,8 +279,12 @@ impl ReqwestTransport {
         token: Option<GitHubToken>,
         network: &crate::config::network::NetworkConfig,
     ) -> Result<Self, String> {
-        let client = network
-            .client_builder()
+        let builder = network.client_builder().redirect(Policy::none());
+        // Unit tests also exercise plain HTTP through a local authenticated
+        // proxy with reserved .invalid names. The URL checks below still apply.
+        #[cfg(not(test))]
+        let builder = builder.https_only(true);
+        let client = builder
             .user_agent(GITHUB_UA)
             .build()
             .map_err(|_| "无法构建同步 HTTP 客户端")?;
@@ -181,41 +296,96 @@ impl ReqwestTransport {
         })
     }
 
+    // Validate before entering the cascade. A rejected URL must never be
+    // embedded verbatim in a mirror request, even after a direct failure.
+    fn public_url(&self, raw: &str) -> Result<Url, TransportError> {
+        let invalid = || TransportError::Network("invalid release URL".into());
+        let url = Url::parse(raw).map_err(|_| invalid())?;
+        if !anonymous(&url) {
+            return Err(invalid());
+        }
+        let api = url.scheme() == "https"
+            && url.host_str() == Some("api.github.com")
+            && url.port().is_none();
+        #[cfg(test)]
+        let fixture = matches!(
+            (url.scheme(), url.host_str()),
+            ("http", Some("fixture.invalid" | "one.invalid")) | ("https", Some("two.invalid"))
+        );
+        #[cfg(not(test))]
+        let fixture = false;
+        if !loopback_http(&url) && !api && !fixture && !trusted_asset(&url, &self.mirrors) {
+            return Err(invalid());
+        }
+        Ok(url)
+    }
+
+    async fn public_get(&self, mut url: Url) -> Result<Response, TransportError> {
+        for hop in 0..=MAX_REDIRECTS {
+            // Only direct local fixtures/mirrors may use plain HTTP.
+            let request = if hop == 0 && loopback_http(&url) {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(Policy::none())
+                    .user_agent(GITHUB_UA)
+                    .build()
+                    .map_err(|_| TransportError::Network("cannot build loopback client".into()))?
+                    .get(url)
+            } else {
+                self.client.get(url)
+            };
+            let response = request
+                .send()
+                .await
+                .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
+            if !matches!(
+                response.status(),
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) {
+                return Ok(response);
+            }
+            url = redirect_target(&response, &self.mirrors)?;
+        }
+        Err(TransportError::Network(
+            "too many release asset redirects".into(),
+        ))
+    }
+
     /// Each mirror starts with a fresh timeout and an anonymous request.
     async fn attempt(
         &self,
         target: Target<'_>,
         timeout_ms: u64,
-    ) -> Result<reqwest::Response, TransportError> {
-        let timeout = Duration::from_millis(timeout_ms.max(1));
-        tokio::time::timeout(timeout, async {
+    ) -> Result<Transfer, TransportError> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+        let response = timeout_at(deadline, async {
             match target {
                 Target::ReleaseList(list) => self.api.get(list).await,
-                Target::Public(url) => self
-                    .client
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(|e| TransportError::Network(e.without_url().to_string())),
+                Target::Public(url) => self.public_get(url.clone()).await,
             }
         })
         .await
-        .map_err(|_| TransportError::Network(format!("timeout after {timeout_ms}ms")))?
+        .map_err(timed_out)??;
+        Ok(Transfer { response, deadline })
     }
 
     async fn consume(
         &self,
         target: Target<'_>,
         timeout_ms: u64,
-    ) -> Result<reqwest::Response, TransportError> {
+    ) -> Result<Transfer, TransportError> {
         let url = target.url();
         let mut last_error = match self.attempt(target, timeout_ms).await {
-            Ok(response) => {
-                let status = response.status();
+            Ok(transfer) => {
+                let status = transfer.response.status();
                 if status.is_success() {
-                    return Ok(response);
+                    return Ok(transfer);
                 }
-                if status == reqwest::StatusCode::NOT_FOUND {
+                if status == StatusCode::NOT_FOUND {
                     return Err(TransportError::AssetNotFound(url.to_owned()));
                 }
                 if status.is_client_error() {
@@ -226,12 +396,14 @@ impl ReqwestTransport {
             Err(err) => err,
         };
         for mirror in &self.mirrors {
-            match self
-                .attempt(Target::Public(&format!("{mirror}/{url}")), timeout_ms)
-                .await
-            {
-                Ok(response) if response.status().is_success() => return Ok(response),
-                Ok(response) => last_error = TransportError::Http(response.status().as_u16()),
+            let Ok(candidate) = self.public_url(&format!("{mirror}/{url}")) else {
+                continue;
+            };
+            match self.attempt(Target::Public(&candidate), timeout_ms).await {
+                Ok(transfer) if transfer.response.status().is_success() => return Ok(transfer),
+                Ok(transfer) => {
+                    last_error = TransportError::Http(transfer.response.status().as_u16())
+                }
                 Err(err) => last_error = err,
             }
         }
@@ -239,12 +411,11 @@ impl ReqwestTransport {
     }
 
     async fn json(&self, target: Target<'_>, timeout_ms: u64) -> Result<Value, TransportError> {
-        let response = self.consume(target, timeout_ms).await?;
-        let text = response
-            .text()
-            .await
-            .map_err(|e| TransportError::InvalidJson(e.without_url().to_string()))?;
-        serde_json::from_str(&text).map_err(|e| TransportError::InvalidJson(e.to_string()))
+        let transfer = self.consume(target, timeout_ms).await?;
+        transfer.check_length(MAX_JSON_BYTES)?;
+        let mut bytes = Vec::new();
+        transfer.write_to(&mut bytes, MAX_JSON_BYTES, None).await?;
+        serde_json::from_slice(&bytes).map_err(|e| TransportError::InvalidJson(e.to_string()))
     }
 
     async fn stream_file(
@@ -253,51 +424,23 @@ impl ReqwestTransport {
         dest: &Path,
         timeout_ms: u64,
         limit: u64,
-        mut hasher: Option<Sha256>,
+        hasher: Option<Sha256>,
     ) -> Result<(u64, Option<String>), TransportError> {
-        let mut response = self.consume(Target::Public(url), timeout_ms).await?;
-        if response
-            .content_length()
-            .is_some_and(|length| length > limit)
-        {
-            return Err(TransportError::Network(
-                "download exceeds declared length".into(),
-            ));
-        }
+        let transfer = self
+            .consume(Target::Public(&self.public_url(url)?), timeout_ms)
+            .await?;
+        let limit = limit.min(MAX_ASSET_BYTES);
+        transfer.check_length(limit)?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| TransportError::Network(e.to_string()))?;
         }
-        use tokio::io::AsyncWriteExt as _;
-        let mut file = tokio::io::BufWriter::new(
-            tokio::fs::File::create(dest)
-                .await
-                .map_err(|e| TransportError::Network(e.to_string()))?,
-        );
-        let mut bytes: u64 = 0;
-        loop {
-            let chunk = response
-                .chunk()
-                .await
-                .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
-            let Some(chunk) = chunk else { break };
-            bytes = bytes
-                .checked_add(chunk.len() as u64)
-                .filter(|bytes| *bytes <= limit)
-                .ok_or_else(|| {
-                    TransportError::Network("download exceeds declared length".into())
-                })?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| TransportError::Network(e.to_string()))?;
-            if let Some(hasher) = &mut hasher {
-                hasher.update(&chunk);
-            }
-        }
-        file.flush()
+        let file = timeout_at(transfer.deadline, tokio::fs::File::create(dest))
             .await
+            .map_err(timed_out)?
             .map_err(|e| TransportError::Network(e.to_string()))?;
-        drop(file);
-        Ok((bytes, hasher.map(Sha256::finish)))
+        transfer
+            .write_to(tokio::io::BufWriter::new(file), limit, hasher)
+            .await
     }
 }
 
@@ -317,7 +460,8 @@ impl Transport for ReqwestTransport {
     }
 
     async fn fetch_json(&self, url: &str, timeout_ms: u64) -> Result<Value, TransportError> {
-        self.json(Target::Public(url), timeout_ms).await
+        self.json(Target::Public(&self.public_url(url)?), timeout_ms)
+            .await
     }
 
     async fn download(
@@ -326,7 +470,8 @@ impl Transport for ReqwestTransport {
         dest: &Path,
         timeout_ms: u64,
     ) -> Result<DownloadStats, TransportError> {
-        self.download_limited(url, dest, timeout_ms, u64::MAX).await
+        self.download_limited(url, dest, timeout_ms, MAX_DATA_BYTES)
+            .await
     }
 
     async fn download_limited(
@@ -351,7 +496,7 @@ impl Transport for ReqwestTransport {
         dest: &Path,
         timeout_ms: u64,
     ) -> Result<u64, TransportError> {
-        self.stream_file(url, dest, timeout_ms, u64::MAX, None)
+        self.stream_file(url, dest, timeout_ms, MAX_ASSET_BYTES, None)
             .await
             .map(|(bytes, _)| bytes)
     }
@@ -376,6 +521,97 @@ impl Transport for ReqwestTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejected_original_url_never_enters_the_mirror_cascade() {
+        let transport = ReqwestTransport::new(vec!["http://127.0.0.1:0".into()], None);
+        for url in [
+            "https://user:secret@github.com/file",
+            "https://unexpected.example/file",
+        ] {
+            let err = transport.fetch_json(url, 100).await.unwrap_err();
+            assert_eq!(err.to_string(), "invalid release URL");
+        }
+    }
+
+    #[test]
+    fn json_length_limit_is_checked_before_buffering() {
+        let response = axum::http::Response::new(vec![0_u8; MAX_JSON_BYTES as usize + 1]).into();
+        let transfer = Transfer {
+            response,
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        assert!(transfer.check_length(MAX_JSON_BYTES).is_err());
+    }
+
+    #[test]
+    fn redirects_cannot_leave_trusted_https_origins() {
+        use reqwest::ResponseBuilderExt;
+        let redirect = |location: &str| {
+            let response = axum::http::Response::builder()
+                .url(Url::parse("https://github.com/release").unwrap())
+                .status(302)
+                .header("location", location)
+                .body("")
+                .unwrap()
+                .into();
+            redirect_target(
+                &response,
+                &["https://mirror.example".into(), "https://10.0.0.1".into()],
+            )
+        };
+        for target in [
+            "http://github.com/asset",
+            "http://127.0.0.1/a",
+            "//localhost/a",
+            "https://10.0.0.1/a",
+            "https://169.254.169.254/a",
+            "https://[::ffff:127.0.0.1]/a",
+            "//evil.example/a",
+            "https://user@github.com/a",
+        ] {
+            assert!(redirect(target).is_err(), "{target}");
+        }
+        assert_eq!(
+            redirect("/asset").unwrap().as_str(),
+            "https://github.com/asset"
+        );
+        assert!(redirect("https://release-assets.githubusercontent.com/a").is_ok());
+        assert!(redirect("https://mirror.example/a").is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_body_cannot_extend_the_request_deadline() {
+        let stream = tokio_stream::pending::<Result<Vec<u8>, std::io::Error>>();
+        let response = axum::http::Response::new(reqwest::Body::wrap_stream(stream)).into();
+        let start = Instant::now();
+        let transfer = Transfer {
+            response,
+            deadline: start + Duration::from_secs(2),
+        };
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let err = transfer
+            .write_to(Vec::new(), MAX_JSON_BYTES, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timeout"));
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn chunks_are_bounded_even_without_content_length() {
+        let stream = tokio_stream::iter([Ok::<_, std::io::Error>("abc"), Ok("def")]);
+        let response = axum::http::Response::new(reqwest::Body::wrap_stream(stream)).into();
+        let transfer = Transfer {
+            response,
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        let mut output = Vec::new();
+        transfer.check_length(4).unwrap();
+        let err = transfer.write_to(&mut output, 4, None).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds"));
+        assert_eq!(output, b"abc");
+    }
 
     #[test]
     fn parse_mirrors_matches_the_oracle_rules() {

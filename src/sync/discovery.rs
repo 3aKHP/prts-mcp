@@ -264,15 +264,23 @@ pub fn latest_release_by_prefix(
 
 /// `assetUrl`: the browser_download_url for `asset_name` in a release object.
 pub fn asset_url(release: &Value, asset_name: &str) -> Option<String> {
-    let assets = release.get("assets")?.as_array()?;
-    for asset in assets {
-        if asset.get("name").and_then(|n| n.as_str()) == Some(asset_name) {
-            if let Some(url) = asset.get("browser_download_url").and_then(|u| u.as_str()) {
-                return Some(url.to_string());
-            }
-        }
+    asset_url_with_mirrors(release, asset_name, &[])
+}
+
+fn asset_url_with_mirrors(release: &Value, asset_name: &str, mirrors: &[String]) -> Option<String> {
+    let asset = release
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .find(|asset| asset.get("name").and_then(Value::as_str) == Some(asset_name))?;
+    let raw = asset.get("browser_download_url")?.as_str()?;
+    let (scheme, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !scheme.eq_ignore_ascii_case("https") || authority.is_empty() || authority.contains('@') {
+        return None;
     }
-    None
+    let url = reqwest::Url::parse(raw).ok()?;
+    super::transport::trusted_asset(&url, mirrors).then(|| url.into())
 }
 
 /// `checkLatestRelease`: the latest data release tag + asset URL, or None on
@@ -293,7 +301,7 @@ pub async fn check_latest_release(
     let Some(tag) = latest.get("tag_name").and_then(|t| t.as_str()) else {
         return Ok(None);
     };
-    let Some(url) = asset_url(&latest, &spec.asset_name) else {
+    let Some(url) = asset_url_with_mirrors(&latest, &spec.asset_name, &transport.mirrors()) else {
         return Ok(None);
     };
     Ok(Some((tag.to_string(), url)))
@@ -381,8 +389,48 @@ mod tests {
         serde_json::json!({
             "tag_name": tag,
             "created_at": "2026-01-01T00:00:00Z",
-            "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}],
+            "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}],
         })
+    }
+
+    #[test]
+    fn asset_urls_require_anonymous_trusted_https_origins() {
+        let mut release = release_entry("data-test");
+        let mirrors = ["https://mirror.example:8443/prefix".into()];
+        for raw in [
+            "http://github.com/a",
+            "https:github.com/a",
+            "https://@github.com/a",
+            "https://127.0.0.1/a",
+            "https://192.168.0.1/a",
+            "https://[::1]/a",
+            "https://github.com.evil.example/a",
+            "https://github.com:444/a",
+            "https://user:pass@github.com/a",
+            "https://mirror.example/a",
+            "file:///tmp/a",
+        ] {
+            release["assets"][0]["browser_download_url"] = raw.into();
+            assert!(
+                asset_url_with_mirrors(&release, "zh_CN.zip", &mirrors).is_none(),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "https://github.com/a",
+            "https://objects.githubusercontent.com/a",
+            "https://release-assets.githubusercontent.com/a",
+        ] {
+            release["assets"][0]["browser_download_url"] = raw.into();
+            assert_eq!(asset_url(&release, "zh_CN.zip").as_deref(), Some(raw));
+        }
+        let mirror = "https://mirror.example:8443/a";
+        release["assets"][0]["browser_download_url"] = mirror.into();
+        assert!(asset_url(&release, "zh_CN.zip").is_none());
+        assert_eq!(
+            asset_url_with_mirrors(&release, "zh_CN.zip", &mirrors).as_deref(),
+            Some(mirror)
+        );
     }
 
     #[test]

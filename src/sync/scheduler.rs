@@ -269,12 +269,7 @@ pub(crate) async fn run_images_sync(
     )
     .await;
     let repo = cfg.data_source.log_label();
-    let sha = result
-        .commit_sha
-        .as_deref()
-        .map(|s| &s[..s.len().min(8)])
-        .unwrap_or("unknown")
-        .to_string();
+    let sha = sha_prefix(&result);
     match result.status {
         SyncStatus::Updated => {
             log_info(&format!(
@@ -435,6 +430,12 @@ fn start_json_sync(cfg: Arc<RuntimeConfig>, transport: Arc<dyn Transport>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha_prefix_counts_characters() {
+        let result = SyncResult::new(SyncStatus::Updated, Some("版本号🦀12345".into()), None);
+        assert_eq!(sha_prefix(&result), "版本号🦀1234");
+    }
 
     #[test]
     fn interval_parsing_matches_the_oracle() {

@@ -266,7 +266,7 @@ async fn extract_and_activate(
 ) -> Result<SyncResult, SyncError> {
     let _ = transport; // validation is local; downloads happened in sync_release
     let activation_sha =
-        super::activation::archive_activation_sha(spec, release_result.commit_sha.as_deref());
+        super::activation::archive_activation_sha(spec, release_result.commit_sha.as_deref())?;
     let staged: StagedTree = stage_release_tree(spec, &activation_sha)?;
     let staging = staged.staging.clone();
     let result = async {
