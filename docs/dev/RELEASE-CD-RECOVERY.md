@@ -74,7 +74,8 @@ gh run rerun "$release_run_id" --failed
 | **报错 `integrity` / SHA-256 / Docker digest 与远端已有同版本不一致** | 发生了跨 run 重建，或远端已存在不同来源的同名版本。 | **立即停止覆盖尝试**。保留远端已有版本原状，递增版本号发布新版本。 |
 | **npm 报 `401` / `403` 或 OIDC Trusted Publisher 拒绝** | npm 包维护者权限、`rust-release` Environment 名称或工作流文件路径配置不匹配。 | 在 npm 后台核对 Trusted Publisher 绑定配置（仓库 `3aKHP/prts-mcp`、工作流 `release-rust.yml`、环境 `rust-release`），修正后重跑 `--failed`。 |
 | **工作流在入口 `version` 阶段即被拒绝** | Git tag 与 `Cargo.toml` 版本不一致、提交不在允许的发布分支上，或尝试发布正式版时仓库变量 `RUST_STABLE_RELEASE_ENABLED` 未开启。 | 属于发布前置门禁拦截（尚未对外发布任何制品）。修正分支/版本或启用开关后重新走发布流程。 |
-| **构建或 `collect.mjs` 汇总阶段失败** | 某平台编译/探测未通过，或构建产物缺失。 | 此时尚未进入外部发布阶段。修复代码或 CI 问题后，在新提交上重新准备发布。 |
+| **构建阶段单平台因瞬时网络/运行器故障失败（尚未产出 `rust-release-candidate`）** | 某平台 runner 遭遇瞬时 DNS / 网络抖动或偶发单测抖动，可能已上传该平台的局部前置工件（如 `pypi-<platform>-attempt-<n>`、`native-<platform>-attempt-<n>`）。 | 此时尚未汇总候选也未对外发布任何制品。直接在原 run 执行 `gh run rerun <id> --failed` 即可，**无需人工删除先前 attempt 的失败工件**。各平台前置工件均按 `attempt-<n>` 隔离保存（保留失败证据且规避 GitHub 非单调工件 ID 导致误选旧 attempt 的风险），`collect.mjs` 会为每个平台按最高有效 attempt 成组读取同一次运行的全部必需工件；若失败由代码或打包逻辑缺陷引起，则仍须在新提交上修复后重新走发布流程。 |
+| **`collect.mjs` 汇总阶段因校验失败中止** | 某平台产物缺失、提交 SHA 不一致、哈希不匹配，或出现跨 attempt 残缺产物。 | 此时尚未对外发布任何制品。先检查各平台 `*-attempt-<n>` 工件与日志定位根因；确认属瞬时失败可重跑对应失败平台，否则在新提交修复后重新准备发布。**严禁**在已成功产出 `rust-release-candidate` 后覆盖或重建候选快照。 |
 
 > **哈希算法核对提示**：比对校验值时请注意区分算法——仓库 `SHA256SUMS` 与 `.sha256` 文件使用 **SHA-256**（十六进制），npm `dist.integrity` 使用 **SHA-512 SRI**（`sha512-...` Base64），而 `dist.shasum` 为 **SHA-1**，三者不可直接跨算法字面比较。
 

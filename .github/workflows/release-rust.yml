@@ -142,7 +142,7 @@ jobs:
       - name: Retain publication receipt
         uses: actions/upload-artifact@v6
         with:
-          name: pypi-publication
+          name: pypi-publication-attempt-${{ github.run_attempt }}
           path: artifacts/pypi-publication.json
           retention-days: 14
   publish-non-npm:

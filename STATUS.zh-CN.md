@@ -6,8 +6,8 @@
 
 | 分支 / 版本线 | 当前状态 |
 | --- | --- |
-| 公开稳定版（`main`） | [`3.3.1`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.1)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
-| 主开发分支（`develop`） | `3.3.1-dev.0`（根目录原生 Rust Cargo 工程）。 |
+| 公开稳定版（`main`） | [`3.3.2`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.2)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
+| 主开发分支（`develop`） | `3.3.2-dev.0`（根目录原生 Rust Cargo 工程）。 |
 | `lts/2.8` | Python 与 TypeScript 2.8.x 长期维护线（最新补丁版本 `2.8.2`，功能基线 `2.8.1`，24 个工具）。 |
 | `lts/1.7` | Python 与 TypeScript 1.7.x 长期维护线（最新补丁版本 `1.7.3`，功能基线 `1.7.0`，32 个工具）。 |
 | LTS 维护截止日（EOL） | `lts/2.8` 与 `lts/1.7` 均维护至 **2027-07-02**。 |
@@ -22,6 +22,10 @@
   - `prts-mcp-ghcr`（Docker 镜像默认入口，3.2.2+ PyPI Wheel 启动桥同样调用该入口）：保留默认 `stdio`；设置 `PRTS_TRANSPORT=http` 切换为 HTTP。
   - `prtsctl`（3.2.2 新增）：提供管理子命令（`config`、`doctor`、`data`、`service`、`runtime`、`serve`、`completion`），无参数运行时仅输出帮助信息。
 - **仓库目录结构**：根目录包含 `Cargo.toml`、`src/`、`native/`、`vendor/`、`tests/`、`contracts/`、`tools/`、`packaging/` 与 `Dockerfile`。旧 Python 与 TypeScript 实现在 `lts/2.8` 与 `lts/1.7` 分支独立维护（见 [LTS 维护政策](docs/dev/LTS.md)）。源码许可证与第三方内容版权声明分别见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+
+## 3.3.2 — 卫戍协议历史赛季归档、旧版 SSE/Ping 修复与失败重跑加固
+
+新增卫戍协议可选历史退役赛季与版本归档消费支持（`zh_CN/gamedata/excel/_akdp/stronghold_protocol.json`、`prts-mcp-stronghold-archive/v1`，[ADR-0029](docs/dev/adr/ADR-0029-stronghold-historical-archive.md)），在解压 JSON、内置只读 ZIP（`prts-mcp-bundle/v2`）与 SQLite 三种后端统一生效且零 SQLite Schema 变更，支持已退役的 `act1autochess`、`act2autochess` 与撤下的 `AUTOCHESS` 历史版本与活表 `activity_table.json` 无缝共存且不做跨版本元数据拼接。同步修复旧版 Streamable HTTP 空闲 SSE 清理并恢复旧版 HTTP/stdio `ping` 响应，通过按 `attempt-<n>` 隔离汇总前平台工件与 `collect.mjs` 同平台同 attempt 确定性选取加固 `gh run rerun --failed` 恢复链路（保持最终候选快照不可变），补强集成战略同名月度小队与搜索摘要双后端回归测试，并补齐 Legacy 协议版本文档（`2025-11-25`）。
 
 ## 3.3.1 — 卫戍协议多版本 VFS、内置备用数据归档存储与发布链路加固
 

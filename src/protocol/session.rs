@@ -1,15 +1,15 @@
 //! HTTP legacy session table with idle eviction (server.ts semantics):
-//! last-activity refresh on every request, timer re-armed for the remaining
+//! last-activity refresh on POST, timer re-armed for the remaining
 //! idle budget (#193), eviction removes the session exactly once.
 //!
 //! Lock discipline: the mutex only guards the map; message dispatch runs
 //! outside it on cloned state, and results are written back afterwards.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::time::Instant;
 
 use crate::diagnostics::RuntimeMetrics;
@@ -20,6 +20,8 @@ pub struct Session {
     pub state: ConnectionState,
     pub channel: OutputChannel,
     last_activity: Instant,
+    // The only sender. Dropping the map entry wakes all GETs and the watchdog.
+    lifetime: watch::Sender<()>,
     /// (created, last_activity) epoch ms — the /debug/metrics observations.
     observed: (u64, std::sync::atomic::AtomicU64),
 }
@@ -31,11 +33,10 @@ fn epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
-#[derive(Clone)]
 pub struct SessionTable {
     timeout: Option<Duration>,
     timeout_ms: Option<f64>,
-    inner: Arc<Mutex<HashMap<String, Session>>>,
+    inner: Mutex<HashMap<String, Session>>,
     metrics: Option<Arc<RuntimeMetrics>>,
 }
 
@@ -52,7 +53,7 @@ impl SessionTable {
             // Snapshot echoes null when disabled (server.ts passes
             // SESSION_IDLE_TIMEOUT_MS > 0 ? value : null).
             timeout_ms: timeout_ms.filter(|t| *t > 0.0),
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            inner: Mutex::new(HashMap::new()),
             metrics,
         }
     }
@@ -62,12 +63,14 @@ impl SessionTable {
     pub async fn create(self: &Arc<Self>, channel: OutputChannel) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         let now = epoch_ms();
+        let (lifetime, closed) = watch::channel(());
         self.inner.lock().await.insert(
             id.clone(),
             Session {
                 state: ConnectionState::default(),
                 channel,
                 last_activity: Instant::now(),
+                lifetime,
                 observed: (now, std::sync::atomic::AtomicU64::new(now)),
             },
         );
@@ -75,7 +78,12 @@ impl SessionTable {
             metrics.session_initialized();
         }
         if let Some(timeout) = self.timeout {
-            tokio::spawn(idle_watchdog(Arc::clone(self), id.clone(), timeout));
+            tokio::spawn(idle_watchdog(
+                Arc::downgrade(self),
+                id.clone(),
+                timeout,
+                closed,
+            ));
         }
         id
     }
@@ -107,12 +115,23 @@ impl SessionTable {
         self.inner.lock().await.contains_key(id)
     }
 
-    pub async fn remove(&self, id: &str) {
-        if self.inner.lock().await.remove(id).is_some() {
-            if let Some(metrics) = &self.metrics {
-                metrics.session_closed();
-            }
+    /// Check membership and subscribe under one lock, without refreshing idle time.
+    pub async fn subscribe(&self, id: &str) -> Option<watch::Receiver<()>> {
+        self.inner
+            .lock()
+            .await
+            .get(id)
+            .map(|s| s.lifetime.subscribe())
+    }
+
+    pub async fn remove(&self, id: &str) -> bool {
+        if self.inner.lock().await.remove(id).is_none() {
+            return false;
         }
+        if let Some(metrics) = &self.metrics {
+            metrics.session_closed();
+        }
+        true
     }
 
     /// The configured idle timeout (ms), for the metrics snapshot's
@@ -140,12 +159,23 @@ impl SessionTable {
 
 /// Fire at most `timeout` after the last activity; on wake, either evict or
 /// re-arm for whatever budget remains.
-async fn idle_watchdog(table: Arc<SessionTable>, id: String, timeout: Duration) {
+async fn idle_watchdog(
+    table: Weak<SessionTable>,
+    id: String,
+    timeout: Duration,
+    mut closed: watch::Receiver<()>,
+) {
     let mut delay = timeout;
     loop {
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            _ = closed.changed() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        let Some(table) = table.upgrade() else {
+            break;
+        };
         let mut guard = table.inner.lock().await;
-        let Some(session) = guard.get_mut(&id) else {
+        let Some(session) = guard.get(&id) else {
             break;
         };
         let idle = session.last_activity.elapsed();
@@ -164,5 +194,56 @@ async fn idle_watchdog(table: Arc<SessionTable>, id: String, timeout: Duration) 
             break;
         }
         delay = timeout - idle;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn delete_releases_watchdog_and_receivers_before_timeout() {
+        let runtime = tokio::runtime::Handle::current().metrics();
+        let baseline = runtime.num_alive_tasks();
+        let sessions = Arc::new(SessionTable::new(Some(86_400_000.0)));
+        let id = sessions.create(OutputChannel::Content).await;
+        let mut closed = sessions.subscribe(&id).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(runtime.num_alive_tasks(), baseline + 1);
+        assert!(sessions.remove(&id).await);
+        assert!(!sessions.remove(&id).await);
+        assert!(closed.changed().await.is_err());
+        tokio::task::yield_now().await;
+        assert_eq!(runtime.num_alive_tasks(), baseline);
+        assert!(sessions.subscribe(&id).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_post_refreshes_idle_deadline_and_eviction_counts_once() {
+        let metrics = Arc::new(RuntimeMetrics::new([]));
+        let sessions = Arc::new(SessionTable::with_metrics(
+            Some(1000.0),
+            Some(metrics.clone()),
+        ));
+        let id = sessions.create(OutputChannel::Content).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        sessions.touch(&id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut closed = sessions.subscribe(&id).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), closed.changed())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(!sessions.remove(&id).await);
+        let snapshot = metrics.snapshot(
+            crate::SERVER_VERSION,
+            sessions.idle_timeout_ms(),
+            &sessions.observations().await,
+        );
+        assert_eq!(snapshot["sessions"]["active"], 0);
+        assert_eq!(snapshot["sessions"]["closed_total"], 1);
+        assert_eq!(snapshot["sessions"]["evicted_total"], 1);
     }
 }

@@ -2,7 +2,11 @@
 
 [English](ROADMAP.md)
 
-当前公开稳定版为 `3.3.1`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.3.1-dev.0`）。
+当前公开稳定版为 `3.3.2`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.3.2-dev.0`）。
+
+## 3.3.2 — 卫戍协议历史赛季归档、旧版 SSE/Ping 修复与失败重跑加固
+
+完成 AKDP 与 PRTS-MCP 跨仓卫戍协议历史赛季与版本归档交付（`zh_CN/gamedata/excel/_akdp/stronghold_protocol.json`、`prts-mcp-stronghold-archive/v1`，[ADR-0029](docs/dev/adr/ADR-0029-stronghold-historical-archive.md)），在解压 JSON、内置 ZIP 与 SQLite 三后端零 SQLite Schema 变更生效，并通过 `3.3.1`、`lts/2.8`、`lts/1.7` 与两大兼容投影仓全链路验收。同期修复旧版 Streamable HTTP 空闲 SSE 回收与旧版 HTTP/stdio `ping` 兼容，以按 `attempt-<n>` 隔离前置工件与 `collect.mjs` 同平台同 attempt 选取加固失败任务重跑，补强集成战略月度小队与搜索摘要回归覆盖，并补齐 Legacy 协议版本清单（`2025-11-25`）。
 
 ## 3.3.1 — 卫戍协议多版本 VFS、内置备用数据归档存储与发布链路加固
 

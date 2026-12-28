@@ -100,7 +100,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: pypi-${{ matrix.platform }}
+          name: pypi-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
           path: |
             artifacts/pypi/${{ matrix.platform }}/wheels/*.whl
             artifacts/pypi/${{ matrix.platform }}/package.json
@@ -143,7 +143,7 @@ jobs:
         if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@v6
         with:
-          name: docker-${{ matrix.platform }}
+          name: docker-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
           path: |
             artifacts/docker/${{ matrix.platform }}/*.docker.tar.gz
             artifacts/docker/${{ matrix.platform }}/*.sha256
@@ -155,7 +155,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: npm-${{ matrix.platform }}
+          name: npm-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
           path: |
             artifacts/npm/${{ matrix.platform }}/tarballs/*.tgz
             artifacts/npm/${{ matrix.platform }}/packages.json
@@ -168,7 +168,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: native-${{ matrix.platform }}
+          name: native-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
           path: |
             artifacts/native/${{ matrix.platform }}/*.tar.gz
             artifacts/native/${{ matrix.platform }}/*.zip
@@ -190,7 +190,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: candidate-${{ matrix.platform }}
+          name: candidate-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
           path: |
             artifacts/candidate/${{ matrix.platform }}/*-candidate.tar.gz
             artifacts/candidate/${{ matrix.platform }}/*-candidate.zip

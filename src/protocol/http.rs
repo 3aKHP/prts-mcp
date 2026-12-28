@@ -4,16 +4,19 @@
 //! boundary, transport edges, channel captures); every status code and body
 //! shape below cites that evidence.
 
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use serde_json::{json, Map, Value};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{wrappers::WatchStream, StreamExt};
 
 use crate::diagnostics::RuntimeMetrics;
 use crate::protocol::dispatch::{self, ConnectionState, StatusHint, WireOutcome};
@@ -382,26 +385,33 @@ async fn handle_get(
             Value::Null,
         );
     };
-    if !shared.sessions.contains(&session_id).await {
+    let Some(closed) = shared.sessions.subscribe(&session_id).await else {
         return transport_error(
             StatusCode::NOT_FOUND,
             -32002,
             "MCP session lost (server may have restarted for data sync). Please ask the user to disconnect and reconnect the MCP server in the client settings — typically by toggling the MCP connection off and on, or restarting the client application.",
             Value::Null,
         );
+    };
+    let mut response = idle_sse(closed);
+    if let Ok(value) = header::HeaderValue::from_str(&session_id) {
+        response.headers_mut().insert("mcp-session-id", value);
     }
-    // Hold the SSE stream open; the server has nothing to push (no
-    // subscriptions in this protocol slice).
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
-    std::mem::forget(tx); // keep the stream open forever
-    let stream = ReceiverStream::new(rx);
-    let mut response = Response::new(Body::from_stream(stream));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("text/event-stream"),
-    );
     response
+}
+
+fn idle_sse(closed: tokio::sync::watch::Receiver<()>) -> Response {
+    // There are no push events. Axum owns the timer and receiver for the
+    // lifetime of this body, so a disconnect needs no background cleanup.
+    let stream =
+        WatchStream::from_changes(closed).map_while(|()| None::<Result<Event, Infallible>>);
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response()
 }
 
 async fn handle_delete(shared: Arc<Shared>, session_header: Option<String>) -> Response {
@@ -413,7 +423,7 @@ async fn handle_delete(shared: Arc<Shared>, session_header: Option<String>) -> R
             Value::Null,
         );
     };
-    if !shared.sessions.contains(&session_id).await {
+    if !shared.sessions.remove(&session_id).await {
         return transport_error(
             StatusCode::NOT_FOUND,
             -32002,
@@ -421,7 +431,6 @@ async fn handle_delete(shared: Arc<Shared>, session_header: Option<String>) -> R
             Value::Null,
         );
     }
-    shared.sessions.remove(&session_id).await;
     crate::log_info(&format!("Session {session_id} closed."));
     StatusCode::OK.into_response()
 }
@@ -585,5 +594,45 @@ async fn run_fresh_initialize(
     match dispatched.outcome {
         WireOutcome::Response(v) => sse_response(&[v], Some(session_id)),
         WireOutcome::Accepted => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_stream_releases_each_receiver_on_disconnect() {
+        let (lifetime, _) = tokio::sync::watch::channel(());
+        for _ in 0..64 {
+            let mut body = idle_sse(lifetime.subscribe())
+                .into_body()
+                .into_data_stream();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(400), body.next())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(lifetime.receiver_count(), 1);
+            drop(body);
+            assert_eq!(lifetime.receiver_count(), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_comments_do_not_refresh_the_session() {
+        let sessions = Arc::new(SessionTable::new(Some(32_000.0)));
+        let id = sessions.create(OutputChannel::Content).await;
+        let start = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut body = idle_sse(sessions.subscribe(&id).await.unwrap())
+            .into_body()
+            .into_data_stream();
+        for _ in 0..2 {
+            assert_eq!(body.next().await.unwrap().unwrap(), ": keepalive\n\n");
+        }
+        assert!(body.next().await.is_none());
+        assert_eq!(start.elapsed(), Duration::from_secs(32));
+        assert!(!sessions.contains(&id).await);
     }
 }

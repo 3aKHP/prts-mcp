@@ -31,10 +31,11 @@ node tools/release/probe-native.mjs linux-x64
 
 ## 2. 跨平台产物汇总（`collect.mjs`）
 
-在 CI 发布流水线（[`.github/workflows/release-rust.yml`](../../.github/workflows/release-rust.yml)）中，5 个原生平台 runner 与 2 个 Linux Docker runner 完成构建和自检后，由汇总步骤调用 `node tools/release/collect.mjs artifacts/incoming` 生成统一的发布目录 `artifacts/release/`：
+在 CI 发布流水线（[`.github/workflows/release-rust.yml`](../../.github/workflows/release-rust.yml)）中，5 个原生平台 runner 与 2 个 Linux Docker runner 完成构建和自检后，各自按运行次数上传隔离命名的前置工件（`candidate-<platform>-attempt-<n>`、`npm-<platform>-attempt-<n>`、`pypi-<platform>-attempt-<n>`、`docker-<platform>-attempt-<n>`）与独立诊断证据（`native-<platform>-attempt-<n>`，不进入最终发布快照），再由汇总步骤调用 `node tools/release/collect.mjs artifacts/incoming` 生成统一的发布目录 `artifacts/release/`：
 
-1. **一致性与完整性校验**：
-   - 校验 `candidate-<五平台>`、`npm-<五平台>`、`pypi-<五平台>` 与 `docker-<两Linux架构>` 全部来自同一个干净的 Git Commit SHA 与同一个 `Cargo.toml` 版本号；
+1. **同 attempt 成组选择、一致性与完整性校验**：
+   - `collect.mjs` 为每个平台独立选取最高有效运行次数 `attempt-<n>`（未重跑平台沿用 `attempt-1`，仅重跑的失败平台自动切换至成功重跑的 `attempt-k`，规避 GitHub 非单调工件 ID 导致误拉旧 attempt 产物的风险），并要求该平台的 `candidate`、`npm`、`pypi` 与 Linux `docker` 全部来自同一次 attempt，拒绝跨 attempt 混拼或忽略更高 attempt 的残缺上传；
+   - 校验上述全部平台产物均来自同一个干净的 Git Commit SHA 与同一个 `Cargo.toml` 版本号；
    - 校验每份原生归档、npm tarball、PyPI Wheel 与 Docker 镜像的 SHA-256 均与其运行验证回执（`*-evidence.json`）严格绑定；
    - 校验 5 个平台各自生成的共享 npm 包（`prts-mcp`、`prts-mcp-ts`、`@3akhp/prts-mcp-runtime`、`@3akhp/prts-mcp-data`）在归一化可执行权限位与 gzip 头后字节完全一致。
 2. **内部完整快照**：
