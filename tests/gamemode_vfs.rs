@@ -92,7 +92,8 @@ impl Fixture {
                     let ordinal = ordinal as i64;
                     if let Some(name) = data["name"].as_str().filter(|_| id.starts_with("char_")) {
                         db.execute(
-                            "INSERT INTO names VALUES ('character_table',?,?,?)",
+                            "INSERT INTO names VALUES ('character_table',?,?,?)
+                             ON CONFLICT(dataset,name) DO UPDATE SET key=excluded.key",
                             params![name, id, ordinal],
                         )
                         .unwrap();
@@ -281,6 +282,21 @@ fn structured(result: &Value) -> &Value {
     result
         .get("structuredContent")
         .unwrap_or_else(|| panic!("{}", content(result)))
+}
+
+fn assert_search_snippet(result: &Value, evidence: &[&str]) {
+    let text = structured(result)["results"][0]["text"].as_str().unwrap();
+    // The heading echoes the query, and the result bullet includes the path.
+    let snippet = content(result)
+        .lines()
+        .skip(1)
+        .find_map(|line| line.strip_prefix("  "))
+        .expect("missing indented search snippet");
+    assert_eq!(snippet, text);
+    assert!(!text.contains('<'), "unexpected HTML in {text:?}");
+    for expected in evidence {
+        assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+    }
 }
 
 fn paths(results: &Value) -> Vec<&str> {
@@ -669,13 +685,15 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
     const PATH: &str = "/integrated_strategies/rogue_3/monthly_squad/month_team_1";
     let mut source = roguelike();
     let sami = &mut source["details"]["rogue_3"];
+    // Reverse the two Amiyas here so only character-table order determines the winner.
     sami["monthSquad"] = json!({"key": {
         "id":"month_team_1","teamName":"探足","teamSubName":"雪原探索",
         "teamYear":"2023","teamMonth":"07","teamDes":"<b>踏足萨米</b>",
         "zoneId":"zone_1","chatId":"month_chat_rogue_3_1",
         "teamChars":[
             {"teamCharId":"char_248_mgllan"},{"teamCharId":"char_missing"},
-            {"teamCharId":"char_unnamed"},{"teamCharId":"token_10001_test"}
+            {"teamCharId":"char_unnamed"},{"teamCharId":"token_10001_test"},
+            {"teamCharId":"char_1001_amiya2"},{"teamCharId":"char_002_amiya"}
         ]
     }});
     sami["archiveComp"]["chat"] = json!({"chat":{"month_chat_rogue_3_1":{"chatItemList":[
@@ -692,6 +710,8 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
                 CHARACTER_TABLE,
                 r#"{
                     "char_248_mgllan":{"name":"麦哲伦","displayNumber":"RL01"},
+                    "char_002_amiya":{"name":"阿米娅","displayNumber":"R001"},
+                    "char_1001_amiya2":{"name":"阿米娅","displayNumber":"R002"},
                     "char_unnamed":{"name":""},
                     "token_10001_test":{"name":"测试召唤物"}
                 }"#,
@@ -702,13 +722,21 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
     let without_data = Fixture::new(&[(ROGUE_TABLE, &source)], &[]);
     for backend in BACKENDS {
         let app = fixture.app(backend);
-        let search = call(
-            &app,
-            "search",
-            json!({"scope":"modes","pattern":"IS#3.*月度小队.*探足.*month_team_1 踏足萨米"}),
-        )
-        .await;
-        assert_eq!(paths(&structured(&search)["results"]), [PATH]);
+        for pattern in ["IS#3.*月度小队.*探足.*month_team_1 踏足萨米", "阿米娅"] {
+            let search = call(&app, "search", json!({"scope":"modes","pattern":pattern})).await;
+            assert_eq!(paths(&structured(&search)["results"]), [PATH]);
+            assert_search_snippet(
+                &search,
+                &[
+                    "踏足萨米",
+                    "雪原探索",
+                    "麦哲伦 (char_248_mgllan)",
+                    "char_missing",
+                    "阿米娅 (char_1001_amiya2)",
+                    "阿米娅 (char_002_amiya)",
+                ],
+            );
+        }
         let cached_datasets = app.snapshot().datasets.len();
         let result = call(&app, "get_mode_entry", json!({"path":PATH})).await;
         if backend == "sqlite" {
@@ -729,7 +757,9 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
                 "char_248_mgllan",
                 "char_missing",
                 "char_unnamed",
-                "token_10001_test"
+                "token_10001_test",
+                "char_1001_amiya2",
+                "char_002_amiya"
             ])
         );
         assert_eq!(entry["chats"].as_array().unwrap().len(), 4);
@@ -741,7 +771,7 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
         );
         assert!(!content(&result).contains("<b>"));
         let links = entry["links"].as_array().unwrap();
-        assert_eq!(links.len(), 6);
+        assert_eq!(links.len(), 8);
         assert_eq!(
             links[0],
             json!({
@@ -764,25 +794,41 @@ async fn monthly_squads_verify_operator_and_chat_targets() {
         assert_eq!(
             links[4],
             json!({
-                "relation":"monthly_squad_chat","tier":"direct","target_id":CHAT,"label":"第 1 层通讯",
-                "target":{"tool":"read_story","args":{"story_key":CHAT}}
+                "relation":"squad_operator","tier":"direct","target_id":"char_1001_amiya2","label":"阿米娅",
+                "target":{"tool":"get_operator_basic_info","args":{"name":"阿米娅"}}
             })
         );
         assert_eq!(
             links[5],
             json!({
+                "relation":"squad_operator","tier":"direct","target_id":"char_002_amiya","label":"阿米娅"
+            })
+        );
+        assert_eq!(
+            links[6],
+            json!({
+                "relation":"monthly_squad_chat","tier":"direct","target_id":CHAT,"label":"第 1 层通讯",
+                "target":{"tool":"read_story","args":{"story_key":CHAT}}
+            })
+        );
+        assert_eq!(
+            links[7],
+            json!({
                 "relation":"monthly_squad_chat","tier":"direct","target_id":MISSING_CHAT,"label":"第 3 层通讯"
             })
         );
 
-        let operator = call(
-            &app,
-            "get_operator_basic_info",
-            links[0]["target"]["args"].clone(),
-        )
-        .await;
-        assert_eq!(structured(&operator)["display_number"], "RL01");
-        let story = call(&app, "read_story", links[4]["target"]["args"].clone()).await;
+        for (link, number) in [(&links[0], "RL01"), (&links[4], "R002")] {
+            let target = &link["target"];
+            let operator = call(
+                &app,
+                target["tool"].as_str().unwrap(),
+                target["args"].clone(),
+            )
+            .await;
+            assert_eq!(structured(&operator)["display_number"], number);
+        }
+        let story = call(&app, "read_story", links[6]["target"]["args"].clone()).await;
         assert!(content(&story).contains("测试剧情"));
 
         let unavailable = call(
@@ -2430,9 +2476,12 @@ async fn stronghold_links_stay_in_season_and_resolve_elite_members() {
 
 #[tokio::test]
 async fn notes_and_members_find_their_parent_even_without_story_data() {
+    const SQUAD: &str = "/integrated_strategies/rogue_3/monthly_squad/m";
     let mut source = roguelike();
     source["details"]["rogue_3"]["monthSquad"] = json!({"m":{
- "id":"m","teamName":"年长与新生","teamSubName":"故人","teamChars":[{"teamCharId":"char_a"},{"teamCharId":"char_missing"}]}});
+        "id":"m","teamName":"年长与新生","teamSubName":"<b>故人</b>",
+        "teamChars":[{"teamCharId":"char_a"},{"teamCharId":"char_missing"}]
+    }});
     let fixture = Fixture::new(
         &[
             (ROGUE_TABLE, &source.to_string()),
@@ -2442,15 +2491,12 @@ async fn notes_and_members_find_their_parent_even_without_story_data() {
     );
     for backend in BACKENDS {
         let app = fixture.app(backend);
-        for (pattern, path) in [
-            ("十字路口", MIZUKI_ENDING),
-            ("note_2", MIZUKI_ENDING),
-            ("帕拉斯", "/integrated_strategies/rogue_3/monthly_squad/m"),
-            ("故人", "/integrated_strategies/rogue_3/monthly_squad/m"),
-            (
-                "char_missing",
-                "/integrated_strategies/rogue_3/monthly_squad/m",
-            ),
+        for (pattern, path, evidence) in [
+            ("十字路口", MIZUKI_ENDING, "十字路口 (note_1)"),
+            ("note_2", MIZUKI_ENDING, "窃取神迹 (note_2)"),
+            ("帕拉斯", SQUAD, "帕拉斯 (char_a)"),
+            ("故人", SQUAD, "故人"),
+            ("char_missing", SQUAD, "char_missing"),
         ] {
             let prefix = path.rsplit_once('/').unwrap().0;
             let result = call(
@@ -2460,7 +2506,7 @@ async fn notes_and_members_find_their_parent_even_without_story_data() {
             )
             .await;
             assert_eq!(paths(&structured(&result)["results"]), [path], "{pattern}");
-            assert!(content(&result).contains(pattern));
+            assert_search_snippet(&result, &[evidence]);
         }
     }
 }
