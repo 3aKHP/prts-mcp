@@ -10,12 +10,16 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use reqwest::{header, Method, Request, Response, StatusCode, Url};
 use serde_json::Value;
 
 pub const PRTS_API_ENDPOINT: &str = "https://prts.wiki/api.php";
 pub const USER_AGENT: &str = "PRTS-MCP-Bot/0.1 (Arknights fan-creation helper)";
 pub const RATE_LIMIT_INTERVAL_MS: i64 = 1500;
 pub const REQUEST_TIMEOUT_MS: u64 = 15_000;
+const MAX_API_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+const ALLOWED_API_HOSTS: [&str; 1] = ["prts.wiki"];
 
 /// The slot reservation from TS `rateLimit()`: each caller immediately takes
 /// `max(now, next_allowed)` and bumps the cursor, THEN sleeps until its slot.
@@ -88,7 +92,21 @@ impl ReqwestWikiTransport {
         network: &crate::config::network::NetworkConfig,
         max_image_bytes: usize,
     ) -> Self {
-        let mut builder = network.client_builder();
+        Self {
+            client: Self::client_builder(network)
+                .build()
+                .expect("reqwest client builds"),
+            limiter: RateLimiter::new(RATE_LIMIT_INTERVAL_MS),
+            max_image_bytes,
+        }
+    }
+
+    fn client_builder(network: &crate::config::network::NetworkConfig) -> reqwest::ClientBuilder {
+        let mut builder = network
+            .client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(REQUEST_TIMEOUT_MS))
+            .read_timeout(Duration::from_millis(IMAGE_TIMEOUT_MS));
         // Bun honors NODE_EXTRA_CA_CERTS; the replay differential relies on
         // the same env here, and production deployments behind TLS
         // interception get corporate roots for free.
@@ -99,11 +117,7 @@ impl ReqwestWikiTransport {
                 }
             }
         }
-        Self {
-            client: builder.build().expect("reqwest client builds"),
-            limiter: RateLimiter::new(RATE_LIMIT_INTERVAL_MS),
-            max_image_bytes,
-        }
+        builder
     }
 
     async fn sleep_until_slot(&self) {
@@ -113,48 +127,133 @@ impl ReqwestWikiTransport {
         }
     }
 
-    async fn request(
-        &self,
-        method: reqwest::Method,
-        params: &[(String, String)],
-    ) -> Result<Value, String> {
+    async fn request(&self, method: Method, params: &[(String, String)]) -> Result<Value, String> {
         self.sleep_until_slot().await;
         let request = match method {
-            reqwest::Method::POST => {
-                let form = params
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect::<Vec<_>>();
-                self.client
-                    .post(PRTS_API_ENDPOINT)
-                    .header("User-Agent", USER_AGENT)
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .form(&form)
-            }
-            _ => {
-                let query = params
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect::<Vec<_>>();
-                self.client
-                    .get(PRTS_API_ENDPOINT)
-                    .header("User-Agent", USER_AGENT)
-                    .query(&query)
-            }
+            Method::POST => self.client.post(PRTS_API_ENDPOINT).form(params),
+            _ => self.client.get(PRTS_API_ENDPOINT).query(params),
         };
-        let response =
-            tokio::time::timeout(Duration::from_millis(REQUEST_TIMEOUT_MS), request.send())
-                .await
-                .map_err(|_| TIMEOUT_MESSAGE.to_string())?
-                .map_err(|e| map_network_error(&e))?;
-        let status = response.status();
-        if !status.is_success() {
-            // `res.ok` is false for any non-2xx → HTTP <status>.
-            return Err(format!("PRTS API error: HTTP {}", status.as_u16()));
-        }
-        let bytes = response.bytes().await.map_err(|e| map_network_error(&e))?;
+        let bytes = with_deadline(REQUEST_TIMEOUT_MS, async {
+            let response = self
+                .send_with_redirects(request, &ALLOWED_API_HOSTS)
+                .await?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "PRTS API error: HTTP {}",
+                    response.status().as_u16()
+                ));
+            }
+            read_bounded_body(response, MAX_API_BYTES, "PRTS API response").await
+        })
+        .await?;
         serde_json::from_slice::<Value>(&bytes).map_err(|_| INVALID_JSON_MESSAGE.to_string())
     }
+
+    /// The initial URL is the fixed endpoint or a validated image URL. Only
+    /// buffered form bodies are replayed, and only for 307/308 redirects.
+    async fn send_with_redirects(
+        &self,
+        builder: reqwest::RequestBuilder,
+        allowed_hosts: &[&str],
+    ) -> Result<Response, String> {
+        let mut request = builder
+            .header(header::USER_AGENT, USER_AGENT)
+            .build()
+            .map_err(|e| map_network_error(&e))?;
+        let mut hops = 0;
+        loop {
+            let next = request.try_clone().ok_or("cannot replay request body")?;
+            let response = self
+                .client
+                .execute(next)
+                .await
+                .map_err(|e| map_network_error(&e))?;
+            if !apply_redirect(&mut request, &response, allowed_hosts, hops)? {
+                return Ok(response);
+            }
+            hops += 1;
+        }
+    }
+}
+
+fn allowed_url(raw: &str, url: &Url, hosts: &[&str]) -> bool {
+    // The URL parser can repair missing slashes and strip empty userinfo.
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    scheme.eq_ignore_ascii_case("https")
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && !authority.ends_with(':')
+        && !raw.contains(['\\', ' '])
+        && !raw.bytes().any(|b| b.is_ascii_control())
+        && url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|host| hosts.contains(&host))
+}
+
+fn apply_redirect(
+    request: &mut Request,
+    response: &Response,
+    allowed_hosts: &[&str],
+    hops: usize,
+) -> Result<bool, String> {
+    let switch_to_get = match response.status() {
+        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER => true,
+        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => false,
+        _ => return Ok(false),
+    };
+    if hops >= MAX_REDIRECTS {
+        return Err("too many redirects".into());
+    }
+    let mut locations = response.headers().get_all(header::LOCATION).iter();
+    let location = locations
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .ok_or("invalid redirect URL")?;
+    if locations.next().is_some() {
+        return Err("invalid redirect URL".into());
+    }
+    let url = Url::parse(location).map_err(|_| "invalid redirect URL")?;
+    if !allowed_url(location, &url, allowed_hosts) {
+        return Err("redirected to disallowed URL".into());
+    }
+    *request.url_mut() = url;
+    if switch_to_get && request.method() == Method::POST {
+        *request.method_mut() = Method::GET;
+        *request.body_mut() = None;
+        request.headers_mut().remove(header::CONTENT_TYPE);
+        request.headers_mut().remove(header::CONTENT_LENGTH);
+    }
+    Ok(true)
+}
+
+async fn with_deadline(
+    timeout_ms: u64,
+    transfer: impl std::future::Future<Output = Result<Vec<u8>, String>>,
+) -> Result<Vec<u8>, String> {
+    tokio::time::timeout(Duration::from_millis(timeout_ms), transfer)
+        .await
+        .map_err(|_| TIMEOUT_MESSAGE.to_string())?
+}
+
+/// Count decoded chunks regardless of Content-Length or compression.
+async fn read_bounded_body(
+    mut response: Response,
+    limit: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| map_network_error(&e))? {
+        if chunk.len() > limit.saturating_sub(body.len()) {
+            return Err(format!("{label} exceeds {limit} byte cap"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Bun 1.3.14 `fetch` rejection phrasing — pinned by corpus goldens
@@ -163,7 +262,7 @@ const TIMEOUT_MESSAGE: &str = "The operation timed out.";
 const INVALID_JSON_MESSAGE: &str = "Failed to parse JSON";
 
 /// `downloadImageSafe` boundary set (prtsWiki.ts): HTTPS only, the single
-/// allowed image host, final-URL recheck after redirects, MIME allow-list,
+/// allowed image host checked before each hop, MIME allow-list,
 /// and the configured cap counted on the decoded HTTP response body bytes.
 const ALLOWED_IMAGE_HOSTS: [&str; 1] = ["media.prts.wiki"];
 const ALLOWED_IMAGE_MIMES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
@@ -182,67 +281,53 @@ pub fn image_magic_ok(data: &[u8], mime: &str) -> bool {
 /// Map reqwest failures onto the oracle runtime's phrasing (bun 1.3.14
 /// collapses its fetch rejection to this message regardless of the
 /// underlying socket cause; verified against the dead-proxy golden).
-fn map_network_error(_e: &reqwest::Error) -> String {
+fn map_network_error(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        return TIMEOUT_MESSAGE.to_string();
+    }
     "Unable to connect. Is the computer able to access the url?".to_string()
 }
 
 impl ReqwestWikiTransport {
     /// `downloadImageSafe` — full boundary chain with the pinned messages.
     pub async fn download_image_safe(&self, url: &str) -> Result<Vec<u8>, String> {
-        let parsed = reqwest::Url::parse(url).map_err(|_| {
-            format!(
-                "image URL host not allowed: {}",
-                url.split('/').nth(2).unwrap_or("")
-            )
+        let parsed = Url::parse(url).map_err(|_| {
+            let authority = url.split('/').nth(2).unwrap_or("");
+            let host = authority.rsplit('@').next().unwrap_or("");
+            format!("image URL host not allowed: {host}")
         })?;
-        let host = parsed.host_str().unwrap_or("");
-        if parsed.scheme() != "https" || !ALLOWED_IMAGE_HOSTS.contains(&host) {
+        if !allowed_url(url, &parsed, &ALLOWED_IMAGE_HOSTS) {
+            let host = parsed.host_str().unwrap_or("");
             return Err(format!("image URL host not allowed: {host}"));
         }
         self.sleep_until_slot().await;
-        let request = self.client.get(url).header("User-Agent", USER_AGENT);
-        let response =
-            tokio::time::timeout(Duration::from_millis(IMAGE_TIMEOUT_MS), request.send())
-                .await
-                .map_err(|_| TIMEOUT_MESSAGE.to_string())?
-                .map_err(|e| map_network_error(&e))?;
-        if !response.status().is_success() {
-            return Err(format!("image fetch HTTP {}", response.status().as_u16()));
-        }
-        let final_url = response.url().clone();
-        let final_host = final_url.host_str().unwrap_or("");
-        if final_url.scheme() != "https" || !ALLOWED_IMAGE_HOSTS.contains(&final_host) {
-            return Err(format!("redirected to disallowed URL: {final_url}"));
-        }
-        let ctype = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        if !ALLOWED_IMAGE_MIMES.contains(&ctype.as_str()) {
-            return Err(format!("bad content-type: {}\"", ctype));
-        }
-        self.read_image_body(response, &ctype).await
+        with_deadline(IMAGE_TIMEOUT_MS, async {
+            let response = self
+                .send_with_redirects(self.client.get(parsed), &ALLOWED_IMAGE_HOSTS)
+                .await?;
+            if !response.status().is_success() {
+                return Err(format!("image fetch HTTP {}", response.status().as_u16()));
+            }
+            let ctype = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if !ALLOWED_IMAGE_MIMES.contains(&ctype.as_str()) {
+                return Err(format!("bad content-type: {}\"", ctype));
+            }
+            self.read_image_body(response, &ctype).await
+        })
+        .await
     }
 
-    async fn read_image_body(
-        &self,
-        response: reqwest::Response,
-        ctype: &str,
-    ) -> Result<Vec<u8>, String> {
-        let mut stream = response;
-        let mut body: Vec<u8> = Vec::new();
-        while let Some(chunk) = stream.chunk().await.map_err(|e| map_network_error(&e))? {
-            if chunk.len() > self.max_image_bytes.saturating_sub(body.len()) {
-                return Err(format!("image exceeds {} byte cap", self.max_image_bytes));
-            }
-            body.extend_from_slice(&chunk);
-        }
+    async fn read_image_body(&self, response: Response, ctype: &str) -> Result<Vec<u8>, String> {
+        let body = read_bounded_body(response, self.max_image_bytes, "image").await?;
         if !image_magic_ok(&body, ctype) {
             return Err(format!("magic bytes mismatch for \"{ctype}\""));
         }
@@ -253,11 +338,11 @@ impl ReqwestWikiTransport {
 #[async_trait]
 impl WikiTransport for ReqwestWikiTransport {
     async fn get(&self, params: &[(String, String)]) -> Result<Value, String> {
-        self.request(reqwest::Method::GET, params).await
+        self.request(Method::GET, params).await
     }
 
     async fn post(&self, params: &[(String, String)]) -> Result<Value, String> {
-        self.request(reqwest::Method::POST, params).await
+        self.request(Method::POST, params).await
     }
 
     async fn download_image(&self, url: &str) -> Result<Vec<u8>, String> {
@@ -268,6 +353,108 @@ impl WikiTransport for ReqwestWikiTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn redirect(status: u16, location: &str) -> Response {
+        axum::http::Response::builder()
+            .status(status)
+            .header(header::LOCATION, location)
+            .body("")
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn redirect_targets_are_checked_before_changing_the_request() {
+        let endpoint = Url::parse(PRTS_API_ENDPOINT).unwrap();
+        let mut request = Request::new(Method::GET, endpoint.clone());
+        for target in [
+            "/api.php",
+            "//prts.wiki/api.php",
+            "https:prts.wiki",
+            "not a url",
+            "http://prts.wiki/",
+            "https://prts.wiki.example/",
+            "https://media.prts.wiki/",
+            "https://user@prts.wiki/",
+            "https://:pass@prts.wiki/",
+            "https://@prts.wiki/",
+            "https://prts.wiki:/",
+            "https://prts.wiki:8443/",
+        ] {
+            assert!(
+                apply_redirect(&mut request, &redirect(302, target), &ALLOWED_API_HOSTS, 0)
+                    .is_err(),
+                "{target}"
+            );
+            assert_eq!(request.url(), &endpoint);
+        }
+        let mut ambiguous = redirect(302, PRTS_API_ENDPOINT);
+        ambiguous
+            .headers_mut()
+            .append(header::LOCATION, header::HeaderValue::from_static("/other"));
+        assert!(apply_redirect(&mut request, &ambiguous, &ALLOWED_API_HOSTS, 0).is_err());
+        assert!(apply_redirect(
+            &mut request,
+            &redirect(301, PRTS_API_ENDPOINT),
+            &ALLOWED_IMAGE_HOSTS,
+            0
+        )
+        .is_err());
+        let image = redirect(308, "https://media.prts.wiki:443/image.png");
+        assert!(apply_redirect(&mut request, &image, &ALLOWED_IMAGE_HOSTS, 0).unwrap());
+        assert_eq!(request.url().as_str(), "https://media.prts.wiki/image.png");
+    }
+
+    #[test]
+    fn redirects_allow_five_hops_and_only_replay_post_when_required() {
+        let mut request = Request::new(Method::POST, Url::parse(PRTS_API_ENDPOINT).unwrap());
+        *request.body_mut() = Some("action=parse".into());
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        let response = redirect(307, "https://prts.wiki/next?foo=1");
+        for hops in 0..5 {
+            assert!(apply_redirect(&mut request, &response, &ALLOWED_API_HOSTS, hops).unwrap());
+            assert_eq!(request.method(), Method::POST);
+            assert_eq!(request.body().unwrap().as_bytes().unwrap(), b"action=parse");
+        }
+        assert_eq!(
+            apply_redirect(&mut request, &response, &ALLOWED_API_HOSTS, 5).unwrap_err(),
+            "too many redirects"
+        );
+        let see_other = redirect(303, "https://prts.wiki/result");
+        assert!(apply_redirect(&mut request, &see_other, &ALLOWED_API_HOSTS, 0).unwrap());
+        assert_eq!(request.method(), Method::GET);
+        assert!(request.body().is_none());
+        assert!(!request.headers().contains_key(header::CONTENT_TYPE));
+        assert_eq!(request.url().as_str(), "https://prts.wiki/result");
+    }
+
+    #[tokio::test]
+    async fn api_body_limit_accumulates_chunks() {
+        let chunks =
+            tokio_stream::iter([Ok::<_, std::io::Error>(vec![0; MAX_API_BYTES]), Ok(vec![1])]);
+        let response = axum::http::Response::new(reqwest::Body::wrap_stream(chunks)).into();
+        let err = read_bounded_body(response, MAX_API_BYTES, "PRTS API response")
+            .await
+            .unwrap_err();
+        assert_eq!(err, "PRTS API response exceeds 33554432 byte cap");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_includes_waiting_for_body_after_headers() {
+        let start = tokio::time::Instant::now();
+        let result = with_deadline(REQUEST_TIMEOUT_MS, async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let stalled = tokio_stream::pending::<Result<Vec<u8>, std::io::Error>>();
+            let response = axum::http::Response::new(reqwest::Body::wrap_stream(stalled)).into();
+            read_bounded_body(response, MAX_API_BYTES, "PRTS API response").await
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), TIMEOUT_MESSAGE);
+        assert_eq!(start.elapsed(), Duration::from_millis(REQUEST_TIMEOUT_MS));
+    }
 
     #[tokio::test]
     async fn image_body_limit_counts_decoded_bytes_and_preserves_payload() {
@@ -284,7 +471,31 @@ mod tests {
             } else {
                 payload.clone()
             };
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let network = crate::config::network::NetworkConfig::from_lookup(|_| None);
+            let transport = ReqwestWikiTransport::with_image_limit(&network, limit);
+            let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+                Ok(listener) => listener,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // With loopback disabled, feed decoded bytes through the
+                    // same response reader without exercising reqwest's codec.
+                    use std::io::Read;
+                    eprintln!("loopback unavailable ({e}), testing decoded image in memory");
+                    let decoded = if gzip {
+                        let mut out = Vec::new();
+                        flate2::read::GzDecoder::new(&wire[..])
+                            .read_to_end(&mut out)
+                            .unwrap();
+                        out
+                    } else {
+                        wire
+                    };
+                    let response = axum::http::Response::new(decoded).into();
+                    let bytes = transport.read_image_body(response, "image/png").await?;
+                    assert_eq!(bytes, payload);
+                    return Ok(bytes);
+                }
+                Err(e) => panic!("image listener: {e}"),
+            };
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -300,8 +511,6 @@ mod tests {
                 socket.write_all(headers.as_bytes()).await.unwrap();
                 let _ = socket.write_all(&wire).await;
             });
-            let network = crate::config::network::NetworkConfig::from_lookup(|_| None);
-            let transport = ReqwestWikiTransport::with_image_limit(&network, limit);
             let response = transport
                 .client
                 .get(format!("http://{address}/image"))
@@ -333,10 +542,46 @@ mod tests {
         );
     }
 
+    // When loopback is unavailable, observe which host the configured
+    // connector attempts to resolve. No system DNS or socket is needed.
+    async fn check_proxy_resolution() {
+        use reqwest::dns::{Name, Resolve, Resolving};
+        use std::sync::Arc;
+
+        struct Resolver(Mutex<Vec<String>>);
+        impl Resolve for Resolver {
+            fn resolve(&self, name: Name) -> Resolving {
+                self.0.lock().unwrap().push(name.as_str().into());
+                Box::pin(async { Err("fixture resolver".into()) })
+            }
+        }
+        let resolver = Arc::new(Resolver(Mutex::new(Vec::new())));
+        let network = crate::config::network::NetworkConfig::from_lookup(|key| {
+            (key == "HTTP_PROXY").then(|| "http://proxy-fixture.invalid:8080".into())
+        });
+        let client = ReqwestWikiTransport::client_builder(&network)
+            .dns_resolver(resolver.clone())
+            .build()
+            .unwrap();
+        assert!(client
+            .get("http://wiki-fixture.invalid/api")
+            .send()
+            .await
+            .is_err());
+        assert_eq!(*resolver.0.lock().unwrap(), ["proxy-fixture.invalid"]);
+    }
+
     #[tokio::test]
     async fn application_proxy_is_used_by_wiki_client_without_ambient_lookup() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("loopback unavailable ({e}), testing proxy selection via resolver");
+                return check_proxy_resolution().await;
+            }
+            Err(e) => panic!("proxy listener: {e}"),
+        };
         let proxy = format!("http://{}", listener.local_addr().unwrap());
         let network = crate::config::network::NetworkConfig::from_lookup(|key| {
             (key == "HTTP_PROXY").then(|| proxy.clone())

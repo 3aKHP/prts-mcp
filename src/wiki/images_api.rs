@@ -91,12 +91,20 @@ pub struct Imageinfo {
     pub size: Option<i64>,
 }
 
+/// MediaWiki accepts both pipes and the ASCII unit separator in multi-value parameters.
+pub(crate) fn is_single_image_title(title: &str) -> bool {
+    !title.is_empty() && !title.bytes().any(|b| b == b'|' || b.is_ascii_control())
+}
+
 /// `getImageinfo`: one page's first imageinfo entry; None when absent.
 pub async fn get_imageinfo(
     transport: &dyn WikiTransport,
     title: &str,
     width: Option<i64>,
 ) -> Result<Option<Imageinfo>, String> {
+    if !is_single_image_title(title) {
+        return Err("invalid image title".into());
+    }
     let full_title = if title.starts_with("File:") {
         title.to_string()
     } else {
@@ -113,33 +121,43 @@ pub async fn get_imageinfo(
         params.push(("iiurlwidth".into(), width.to_string()));
     }
     let data = transport.get(&params).await?;
-    let pages = data
-        .get("query")
-        .and_then(|q| q.get("pages"))
-        .and_then(|p| p.as_object())
-        .cloned()
-        .unwrap_or_default();
-    for page in pages.values() {
-        if let Some(infos) = page.get("imageinfo").and_then(|i| i.as_array()) {
-            if let Some(info) = infos.first() {
-                return Ok(Some(Imageinfo {
-                    url: info.get("url").and_then(|v| v.as_str()).map(str::to_string),
-                    thumburl: info
-                        .get("thumburl")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    width: info.get("width").and_then(|v| v.as_i64()),
-                    height: info.get("height").and_then(|v| v.as_i64()),
-                    mime: info
-                        .get("mime")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    size: info.get("size").and_then(|v| v.as_i64()),
-                }));
-            }
+    let Some(pages) = data["query"]["pages"].as_object() else {
+        return Ok(None);
+    };
+    if pages.len() != 1 {
+        return Ok(None);
+    }
+    let page = pages.values().next().expect("one page");
+    // Some replay responses omit title. When present, allow localized file
+    // namespaces and MediaWiki's underscore-to-space normalization only.
+    if let Some(returned) = page.get("title") {
+        let Some((namespace, filename)) = returned.as_str().and_then(|t| t.split_once(':')) else {
+            return Ok(None);
+        };
+        let requested = title.strip_prefix("File:").unwrap_or(title);
+        if !matches!(namespace, "File" | "文件" | "檔案" | "档案")
+            || filename.replace('_', " ") != requested.replace('_', " ")
+        {
+            return Ok(None);
         }
     }
-    Ok(None)
+    let Some(info) = page["imageinfo"].as_array().and_then(|infos| infos.first()) else {
+        return Ok(None);
+    };
+    Ok(Some(Imageinfo {
+        url: info.get("url").and_then(|v| v.as_str()).map(str::to_string),
+        thumburl: info
+            .get("thumburl")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        width: info.get("width").and_then(|v| v.as_i64()),
+        height: info.get("height").and_then(|v| v.as_i64()),
+        mime: info
+            .get("mime")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        size: info.get("size").and_then(|v| v.as_i64()),
+    }))
 }
 
 #[cfg(test)]
@@ -220,6 +238,31 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn imageinfo_requires_one_matching_file() {
+        let other = json!({"title":"File:Other.png", "imageinfo":[{"url":"other"}]});
+        let matching = json!({"title":"文件:立绘 阿米娅 1.png", "imageinfo":[{"url":"expected"}]});
+        let t = FakeTransport::new(vec![
+            Ok(json!({"query":{"pages":{"1":other, "2":matching}}})),
+            Ok(json!({"query":{"pages":{"1":other}}})),
+            Ok(json!({"query":{"pages":{"2":matching}}})),
+        ]);
+        for id in [
+            "立绘_阿米娅_1|File:Other.png|x.png",
+            "a\x1fb.png",
+            "a\rb.png",
+        ] {
+            assert!(get_imageinfo(&t, id, None).await.is_err());
+        }
+        assert!(t.calls.lock().unwrap().is_empty());
+        let title = "File:立绘_阿米娅_1.png";
+        for _ in 0..2 {
+            assert!(get_imageinfo(&t, title, None).await.unwrap().is_none());
+        }
+        let info = get_imageinfo(&t, title, None).await.unwrap().unwrap();
+        assert_eq!(info.url.as_deref(), Some("expected"));
     }
 
     #[tokio::test]

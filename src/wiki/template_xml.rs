@@ -6,6 +6,8 @@
 //! elements auto-close at EOF, `garbage <<<<` throws, empty input parses to
 //! an empty document. A strict parser would diverge on the first two.
 
+pub(super) const MAX_XML_DEPTH: usize = 128;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum XmlNode {
     /// `{ "#text": s }` — raw (untrimmed) text with entities decoded.
@@ -18,6 +20,20 @@ pub enum XmlNode {
         attrs: Vec<(String, String)>,
         children: Vec<XmlNode>,
     },
+}
+
+impl Drop for XmlNode {
+    fn drop(&mut self) {
+        // Empty each node before it drops, including trees built outside the parser.
+        if let Self::Element { children, .. } = self {
+            let mut pending = std::mem::take(children);
+            while let Some(mut node) = pending.pop() {
+                if let Self::Element { children, .. } = &mut node {
+                    pending.append(children);
+                }
+            }
+        }
+    }
 }
 
 /// Open element on the parser stack: tag, attributes, children so far.
@@ -140,7 +156,10 @@ pub fn parse_lenient(xml: &str) -> Result<Vec<XmlNode>, XmlParseError> {
                 i = j;
                 continue;
             }
-            // Opening tag.
+            // Count self-closing elements too, even though they never enter the stack.
+            if stack.len() >= MAX_XML_DEPTH {
+                return Err(XmlParseError);
+            }
             let Some((name, after)) = read_tag_name(&chars, i + 1) else {
                 // A bare '<' that starts no construct — probed FXP behavior:
                 // input like `<<<<` throws; a lone '<' followed by a space or
@@ -366,6 +385,24 @@ mod tests {
                 .collect(),
             children,
         }
+    }
+
+    #[test]
+    fn depth_limit_includes_empty_elements_and_implicit_closes() {
+        let prefix = "<a>".repeat(MAX_XML_DEPTH);
+        assert!(parse_lenient(&prefix).is_ok());
+        assert!(parse_lenient(&format!("{prefix}<b/>")).is_err());
+        assert!(parse_lenient(&format!("{prefix}<b>")).is_err());
+        assert!(parse_lenient(&format!("{prefix}</a><b/>")).is_ok());
+    }
+
+    #[test]
+    fn deeply_nested_tree_drops_iteratively() {
+        let mut tree = XmlNode::Text("leaf".into());
+        for _ in 0..5000 {
+            tree = el("a", vec![], vec![tree]);
+        }
+        drop(tree);
     }
 
     #[test]
