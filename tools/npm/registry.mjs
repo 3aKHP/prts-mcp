@@ -32,7 +32,7 @@ export async function startRegistry(out) {
       const platform = Object.entries(targets).find(([id]) => name === `@3akhp/prts-mcp-${id}`);
       if (platform) {
         const [id,t] = platform;
-        const meta = {name,version:receipt.version,os:[t.os],cpu:[t.arch],...(t.os==='linux'?{libc:'glibc'}:{}),
+        const meta = {name,version:receipt.version,os:[t.os],cpu:[t.arch],...(t.os==='linux'?{libc:['glibc']}:{}),
           dist:{tarball:`${url}/foreign/${id}.tgz`}};
         res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({name,'dist-tags':{latest:receipt.version},versions:{[receipt.version]:meta}}));
         return;
