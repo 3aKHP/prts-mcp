@@ -8,13 +8,22 @@
 
 ## [Unreleased]
 
+## [3.3.2] - 2026-12-28
+
+**卫戍协议历史赛季归档、旧版 SSE/Ping 修复与失败重跑工件加固**：新增卫戍协议可选历史退役赛季与版本归档消费支持（`zh_CN/gamedata/excel/_akdp/stronghold_protocol.json`、`prts-mcp-stronghold-archive/v1`、`ADR-0029`），在解压 JSON、内置 ZIP 与 SQLite 三种后端统一生效且零 SQLite Schema 变更；修复旧版 Streamable HTTP 空闲 SSE 泄漏并恢复旧版 HTTP/stdio `ping` 响应；加固 CI 与发布流水线失败重跑的按 attempt 工件隔离以规避非单调工件 ID 隐患；并补强集成战略月度小队回归测试与 Legacy 协议版本文档。
+
 ### 新增
 
-- 卫戍协议 VFS 现支持从 `zh_CN/gamedata/excel/_akdp/stronghold_protocol.json`（`prts-mcp-stronghold-archive/v1`，`ADR-0029`）读取可选的历史退役赛季与版本归档，在解压 JSON、内置 ZIP（`prts-mcp-bundle/v2`）与 SQLite 三种后端统一生效且零 SQLite Schema 变更。活表 `activity_table.json` 中的赛季与版本始终优先，归档条目严格保持独立赛季/版本 `autoChessData` 作用域且不做跨版本拼接；不含归档的旧数据包保持现状，损坏归档触发双层故障隔离。
+- 卫戍协议 VFS 现支持从 `zh_CN/gamedata/excel/_akdp/stronghold_protocol.json`（`prts-mcp-stronghold-archive/v1`，`ADR-0029`）读取可选的历史退役赛季与版本归档，在解压 JSON、内置 ZIP（`prts-mcp-bundle/v2`）与 SQLite 三种后端统一生效且零 SQLite Schema 变更。活表 `activity_table.json` 中的赛季与版本始终优先，归档条目严格保持独立赛季/版本 `autoChessData` 作用域且不做跨版本拼接；不含归档的旧数据包保持现状，损坏归档触发双层故障隔离（#406）。
+
+### 变更
+
+- CI 与发布工作流现将汇总前各平台前置工件（`pypi-*`、`docker-*`、`npm-*`、`native-*`、`candidate-*`）及诊断/发布回执按 `attempt-<n>` 隔离，同时保持 `rust-release-candidate` 与 `cargo-source-candidate` 严格不可变；`tools/release/collect.mjs` 按平台确定性选取最高有效同 attempt 整组产物，确保 `gh run rerun --failed` 不会受 GitHub 非单调工件 ID 影响而误拉旧 attempt 工件（#391、#407）。
+- 在 `tests/gamemode_vfs.rs` 补充集成战略月度小队同名不同 ID 干员夹具与双后端搜索正文摘要真实断言（#405），并在 `docs/user/quick-start.md` 与 `docs/admin/deployment.md` 的 Legacy MCP 协议版本清单中补齐 `2025-11-25`（#403）。
 
 ### 修复
 
-- 旧版 Streamable HTTP 每 15 秒发送一次 SSE 保活注释，不延长会话空闲期限。客户端断开时释放流，会话删除或淘汰时关闭全部关联流并结束空闲计时任务。旧版 HTTP 与 stdio 的 `ping` 请求现返回原 ID 和空结果对象（#401）。
+- 旧版 Streamable HTTP 每 15 秒发送一次 SSE 保活注释，不延长会话空闲期限。客户端断开时释放流，会话删除或淘汰时关闭全部关联流并结束空闲计时任务。旧版 HTTP 与 stdio 的 `ping` 请求现返回原 ID 和空结果对象（#401、#402）。
 
 ## [3.3.1] - 2026-12-26
 

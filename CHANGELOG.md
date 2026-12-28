@@ -8,13 +8,22 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+## [3.3.2] - 2026-12-28
+
+**Stronghold Protocol Historical Season Archive, Legacy SSE/Ping Fixes & Rerun Artifact Hardening**: Adds consumer support for optional retired Stronghold Protocol season and version archives (`zh_CN/gamedata/excel/_akdp/stronghold_protocol.json`, `prts-mcp-stronghold-archive/v1`, `ADR-0029`) across unpacked JSON, bundled ZIP, and SQLite backends with zero SQLite schema changes; restores legacy HTTP/stdio `ping` and cleans up idle SSE streams on session eviction; hardens failed-job CI/release reruns against non-monotonic GitHub Actions artifact IDs; and strengthens Integrated Strategies monthly-squad regression coverage and legacy protocol documentation.
+
 ### Added
 
-- Stronghold Protocol VFS now reads optional retired season and version archives from `zh_CN/gamedata/excel/_akdp/stronghold_protocol.json` (`prts-mcp-stronghold-archive/v1`, `ADR-0029`) across unpacked JSON, bundled ZIP (`prts-mcp-bundle/v2`), and SQLite backends with zero SQLite schema changes. Live `activity_table.json` seasons and versions always take precedence, archived entries keep isolated per-season/per-version `autoChessData` scopes without cross-version splicing, old data packs without the archive continue working unchanged, and malformed archives trigger two-tier provider fault isolation.
+- Stronghold Protocol VFS now reads optional retired season and version archives from `zh_CN/gamedata/excel/_akdp/stronghold_protocol.json` (`prts-mcp-stronghold-archive/v1`, `ADR-0029`) across unpacked JSON, bundled ZIP (`prts-mcp-bundle/v2`), and SQLite backends with zero SQLite schema changes. Live `activity_table.json` seasons and versions always take precedence, archived entries keep isolated per-season/per-version `autoChessData` scopes without cross-version splicing, old data packs without the archive continue working unchanged, and malformed archives trigger two-tier provider fault isolation (#406).
+
+### Changed
+
+- CI and release workflows now isolate pre-collect per-platform artifacts (`pypi-*`, `docker-*`, `npm-*`, `native-*`, `candidate-*`) and diagnostic/publication receipts by `attempt-<n>` while keeping `rust-release-candidate` and `cargo-source-candidate` immutable; `tools/release/collect.mjs` deterministically selects the highest valid same-attempt artifact set per platform so `gh run rerun --failed` never pulls stale attempt artifacts via non-monotonic GitHub artifact IDs (#391, #407).
+- Strengthened Integrated Strategies regression tests in `tests/gamemode_vfs.rs` with same-name distinct-ID monthly-squad operators and real search snippet body assertions across JSON and SQLite (#405), and added `2025-11-25` to the Legacy MCP protocol version lists in `docs/user/quick-start.md` and `docs/admin/deployment.md` (#403).
 
 ### Fixed
 
-- Legacy Streamable HTTP now sends SSE keepalive comments every 15 seconds without extending idle sessions, releases disconnected streams, and closes all streams and the idle timer on session deletion or eviction. Legacy HTTP and stdio `ping` requests now return the original ID and an empty result (#401).
+- Legacy Streamable HTTP now sends SSE keepalive comments every 15 seconds without extending idle sessions, releases disconnected streams, and closes all streams and the idle timer on session deletion or eviction. Legacy HTTP and stdio `ping` requests now return the original ID and an empty result (#401, #402).
 
 ## [3.3.1] - 2026-12-26
 
