@@ -2,7 +2,11 @@
 
 [简体中文](ROADMAP.zh-CN.md)
 
-The current public stable release is `3.3.1`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.2-dev.0`).
+The current public stable release is `3.3.2`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.2-dev.0`).
+
+## 3.3.2 — Stronghold Protocol Historical Season Archive, Legacy SSE/Ping & Rerun Hardening
+
+Completed cross-repo Stronghold Protocol historical season and version archival (`zh_CN/gamedata/excel/_akdp/stronghold_protocol.json`, `prts-mcp-stronghold-archive/v1`, [ADR-0029](docs/dev/adr/ADR-0029-stronghold-historical-archive.md)) across AKDP and PRTS-MCP (JSON unpacked, bundled ZIP, and SQLite) with zero SQLite schema changes and full compatibility across `3.3.1`, `lts/2.8`, `lts/1.7`, and projection repos. Also delivered legacy Streamable HTTP SSE stream cleanup and legacy HTTP/stdio `ping` compatibility, hardened CI/release failed-job reruns with attempt-isolated pre-collect artifacts and same-attempt collection in `collect.mjs`, expanded Integrated Strategies monthly-squad and search-snippet regression tests, and updated Legacy protocol version docs (`2025-11-25`).
 
 ## 3.3.1 — Stronghold Protocol Multi-Version VFS, Archived Bundled Data & Release Hardening
 
