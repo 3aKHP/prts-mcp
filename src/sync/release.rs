@@ -151,7 +151,7 @@ fn release_zip_error(spec: &ReleaseSpec) -> Option<String> {
 }
 
 /// `downloadReleaseAsset`: stream to a temp file (incremental sha256),
-/// validate entries, optionally verify the factory manifest, then atomically
+/// verify the factory manifest when enabled, validate entries, then atomically
 /// replace the zip and persist release metadata. Failures keep the old zip.
 /// `downloadReleaseAsset` — public for interop tests that need the exact
 /// writer (zip + release_meta) the state machine uses.
@@ -178,6 +178,9 @@ pub async fn download_release_asset(
             .download(asset_url, &tmp, timeout_ms)
             .await
             .map_err(|e| SyncError::Message(format!("{e} downloading {}", spec.asset_name)))?;
+        if spec.verify_manifest {
+            verify_release_manifest(transport, spec, tag, stats, timeout_ms).await?;
+        }
         let missing = crate::sync::validation::zip_missing_entries(&tmp, &spec.validator)?;
         if !missing.is_empty() {
             return Err(SyncError::Message(format!(
@@ -185,9 +188,6 @@ pub async fn download_release_asset(
                 spec.asset_name,
                 missing.join(", ")
             )));
-        }
-        if spec.verify_manifest {
-            verify_release_manifest(transport, spec, tag, &tmp, stats, timeout_ms).await?;
         }
         std::fs::rename(&tmp, &spec.local_zip)?;
         // Strip the namespace prefix: data-<vid> → <vid>, datarev-<vid>-rN → <vid>-rN.
@@ -227,7 +227,6 @@ async fn verify_release_manifest(
     transport: &dyn Transport,
     spec: &ReleaseSpec,
     tag: &str,
-    _asset_path: &Path,
     stats: super::transport::DownloadStats,
     timeout_ms: u64,
 ) -> Result<(), SyncError> {
@@ -734,7 +733,7 @@ mod tests {
             Ok(json!([{
                 "tag_name": "data-26-10-01-11-22-33_aabbcc",
                 "created_at": "2026-10-01T00:00:00Z",
-                "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}],
+                "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}],
             }])),
         );
         let result = sync_release(&transport, &spec, true).await;
@@ -880,13 +879,13 @@ mod tests {
             "releases?per_page=100",
             Ok(json!([
                 {"tag_name": format!("data-{VID}"), "created_at": "2026-09-05T00:00:00Z",
-                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
                 {"tag_name": format!("datarev-{VID}-r2"), "created_at": "2026-09-04T00:00:00Z",
-                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
             ])),
         );
         let content = story_zip_bytes();
-        transport.push_download("example.test/asset", Ok(content.clone()));
+        transport.push_download("github.com/asset", Ok(content.clone()));
         let result = sync_release(&transport, &spec, true).await;
         assert_eq!(result.status, SyncStatus::Updated);
         assert_eq!(
@@ -911,9 +910,9 @@ mod tests {
                 "releases?per_page=100",
                 Ok(json!([
                     {"tag_name": format!("data-{vid}"),
-                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
                     {"tag_name": format!("datarev-{vid}-r2"),
-                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
                 ])),
             );
             let before = std::fs::read(&spec.local_zip).unwrap();
@@ -956,7 +955,7 @@ mod tests {
                 "releases?per_page=100",
                 Ok(json!([
                     {"tag_name": format!("data-{vid}"),
-                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
                 ])),
             );
             let result = sync_release(&transport, &spec, true).await;
@@ -987,7 +986,7 @@ mod tests {
                         "releases?per_page=100",
                         Ok(json!([
                             {"tag_name": tag,
-                             "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                             "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
                         ])),
                     ),
                 }
@@ -1012,10 +1011,10 @@ mod tests {
             "releases?per_page=100",
             Ok(json!([
                 {"tag_name": format!("datarev-{VID}-r3"),
-                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
             ])),
         );
-        transport.push_download("example.test/asset", Ok(story_zip_bytes()));
+        transport.push_download("github.com/asset", Ok(story_zip_bytes()));
         let result = sync_release(&transport, &spec, true).await;
         assert_eq!(result.status, SyncStatus::Updated);
         assert_eq!(
@@ -1034,10 +1033,10 @@ mod tests {
             "releases?per_page=100",
             Ok(json!([
                 {"tag_name": format!("data-{VID_HYPHEN}"),
-                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
             ])),
         );
-        transport.push_download("example.test/asset", Ok(story_zip_bytes()));
+        transport.push_download("github.com/asset", Ok(story_zip_bytes()));
         let result = sync_release(&transport, &spec, true).await;
         assert_eq!(result.status, SyncStatus::Updated);
         assert_eq!(result.commit_sha.as_deref(), Some(VID_HYPHEN));
@@ -1210,10 +1209,10 @@ mod tests {
                 "releases?per_page=100",
                 Ok(json!([
                     {"tag_name": format!("datarev-{VID}-r2"),
-                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
                 ])),
             );
-            transport.push_download("example.test/asset", Ok(content.clone()));
+            transport.push_download("github.com/asset", Ok(content.clone()));
             transport.push_json("manifest.json", Ok(case.manifest.clone()));
             let result = sync_release(&transport, &spec, true).await;
             assert_eq!(result.status.as_str(), case.expect, "{}", case.name);
@@ -1246,10 +1245,10 @@ mod tests {
                 "releases?per_page=100",
                 Ok(json!([
                     {"tag_name": tag,
-                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
                 ])),
             );
-            transport.push_download("example.test/asset", Ok(story_zip_bytes()));
+            transport.push_download("github.com/asset", Ok(story_zip_bytes()));
             transport.push_json(
                 "manifest.json",
                 Err(TransportError::AssetNotFound(
@@ -1294,10 +1293,10 @@ mod tests {
                 "releases?per_page=100",
                 Ok(json!([
                     {"tag_name": format!("data-{VID}"),
-                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
                 ])),
             );
-            transport.push_download("example.test/asset", Ok(story_zip_bytes()));
+            transport.push_download("github.com/asset", Ok(story_zip_bytes()));
             transport.push_json("manifest.json", Ok(manifest));
             let result = sync_release(&transport, &spec, true).await;
             assert_eq!(result.status, SyncStatus::OfflineFallback, "{name}");
@@ -1321,10 +1320,10 @@ mod tests {
             "releases?per_page=100",
             Ok(json!([
                 {"tag_name": format!("data-{VID}"),
-                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
             ])),
         );
-        transport.push_download("example.test/asset", Ok(story_zip_bytes()));
+        transport.push_download("github.com/asset", Ok(story_zip_bytes()));
         transport.push_json(
             "manifest.json",
             Ok(json!({
@@ -1340,6 +1339,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manifest_mismatch_precedes_zip_inspection() {
+        let (dir, mut spec) = temp_spec("manifest-before-zip");
+        spec.verify_manifest = true;
+        let transport = FakeTransport::new(vec![]);
+        let payload = b"invalid zip";
+        transport.push_download("github.com/asset", Ok(payload.to_vec()));
+        transport.push_json(
+            "manifest.json",
+            Ok(json!({
+                "contractVersion": "prts-mcp-data/v1",
+                "assets": {"zh_CN.zip": {"size": payload.len(), "sha256": "0".repeat(64)}},
+            })),
+        );
+        let err = download_release_asset(
+            &transport,
+            &spec,
+            "data-test",
+            "https://github.com/asset",
+            1000,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("manifest mismatch"), "{err}");
+        assert_eq!(transport.remaining(), 0);
+        assert_eq!(
+            std::fs::read_dir(spec.local_zip.parent().unwrap())
+                .unwrap()
+                .count(),
+            0
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn downloaded_zip_missing_entries_is_rejected() {
         let (_dir, spec) = temp_spec("download-invalid");
         let transport = FakeTransport::new(vec![]);
@@ -1347,7 +1380,7 @@ mod tests {
             "releases?per_page=100",
             Ok(json!([
                 {"tag_name": format!("data-{VID}"),
-                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://example.test/asset"}]},
+                 "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
             ])),
         );
         // Download serves a zip WITHOUT the required story entries.
@@ -1361,7 +1394,7 @@ mod tests {
             zip.write_all(b"{}").unwrap();
             zip.finish().unwrap();
         }
-        transport.push_download("example.test/asset", Ok(bytes));
+        transport.push_download("github.com/asset", Ok(bytes));
         let result = sync_release(&transport, &spec, true).await;
         assert_eq!(result.status, SyncStatus::NoData);
         assert!(result

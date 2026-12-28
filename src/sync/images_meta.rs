@@ -41,18 +41,26 @@ pub fn save_meta(root: &Path, meta: &Value) -> Result<(), SyncError> {
 pub fn active_generation(image_dir: &Path) -> Option<PathBuf> {
     let meta = load_meta(image_dir)?;
     let rel = meta.get("generation_root")?.as_str()?;
-    if rel.is_empty() {
+    if rel.is_empty()
+        || Path::new(rel).components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+    {
         return None;
     }
-    let base = std::path::absolute(image_dir).ok()?;
-    let gen = base.join(rel);
+    let base = std::fs::canonicalize(image_dir).ok()?;
+    let gen = std::fs::canonicalize(image_dir.join(rel)).ok()?;
     if !gen.starts_with(&base) {
         return None;
     }
     if !gen.is_dir() {
         return None;
     }
-    if !gen.join("index.json").is_file() {
+    let index = std::fs::canonicalize(gen.join("index.json")).ok()?;
+    if !index.starts_with(&gen) || !index.is_file() {
         return None;
     }
     Some(gen)
@@ -307,8 +315,8 @@ mod tests {
 
     #[test]
     fn meta_pointer_round_trip_and_containment() {
-        let dir = std::env::temp_dir().join(format!("prts-imgmeta-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let root = std::env::temp_dir().join(format!("prts-imgmeta-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("images");
         assert_eq!(active_generation(&dir), None);
 
         let gen = dir.join(".releases/gen-1");
@@ -327,16 +335,41 @@ mod tests {
         .unwrap();
         assert_eq!(
             active_generation(&dir),
-            Some(std::path::absolute(&gen).unwrap())
+            Some(std::fs::canonicalize(&gen).unwrap())
         );
 
-        // Escaping pointer is rejected.
+        // An otherwise valid generation outside the image directory is rejected.
+        std::fs::create_dir(root.join("elsewhere")).unwrap();
+        std::fs::write(root.join("elsewhere/index.json"), "{}").unwrap();
         save_meta(&dir, &json!({"generation_root": "../elsewhere"})).unwrap();
         assert_eq!(active_generation(&dir), None);
         // A generation without index.json is not active.
         save_meta(&dir, &json!({"generation_root": ".releases/none"})).unwrap();
         assert_eq!(active_generation(&dir), None);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_and_index_symlinks_cannot_escape() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("prts-imglinks-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("images");
+        let outside = root.join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("index.json"), "{}").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let gen = dir.join("gen");
+        symlink(&outside, &gen).unwrap();
+        save_meta(&dir, &json!({"generation_root": "gen"})).unwrap();
+        assert_eq!(active_generation(&dir), None);
+
+        std::fs::remove_file(&gen).unwrap();
+        std::fs::create_dir(&gen).unwrap();
+        std::fs::write(dir.join("sibling.json"), "{}").unwrap();
+        symlink(dir.join("sibling.json"), gen.join("index.json")).unwrap();
+        assert_eq!(active_generation(&dir), None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

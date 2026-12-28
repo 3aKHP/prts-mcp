@@ -60,6 +60,30 @@ fn lock_age_ms(lock_path: &Path) -> std::io::Result<u128> {
     Ok(mtime_ms(lease.modified()?))
 }
 
+struct LeaseGuard {
+    lock: PathBuf,
+    owner: String,
+    stop: Arc<AtomicBool>,
+    heartbeat: tokio::task::JoinHandle<()>,
+}
+
+impl LeaseGuard {
+    fn stop_heartbeat(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.heartbeat.abort();
+    }
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        self.stop_heartbeat();
+        // A stale-lock successor may already own the original path.
+        if std::fs::read_to_string(self.lock.join("owner")).is_ok_and(|id| id == self.owner) {
+            let _ = std::fs::remove_dir_all(&self.lock);
+        }
+    }
+}
+
 /// Acquire the directory lock at `<lock_dir>/<lock_name>` and run `run`
 /// under it. Mirrors `withArchiveActivationLock` step for step:
 /// mkdir acquisition, ownerless/stale reclaim via rename-to-quarantine,
@@ -160,19 +184,16 @@ where
         })
     };
 
+    let mut lease = LeaseGuard {
+        lock,
+        owner,
+        stop,
+        heartbeat,
+    };
     let result = run().await;
-
-    stop.store(true, Ordering::Relaxed);
-    heartbeat.abort();
-    let _ = heartbeat.await;
-
-    // Release only while still owner — a stale-lock successor owns the
-    // original path by now and must not be deleted by the old owner.
-    if let Ok(current) = std::fs::read_to_string(&owner_path) {
-        if current == owner {
-            let _ = std::fs::remove_dir_all(&lock);
-        }
-    }
+    // Join on the normal path. Drop also covers cancellation during this await.
+    lease.stop_heartbeat();
+    let _ = (&mut lease.heartbeat).await;
     Ok(result)
 }
 
@@ -298,7 +319,7 @@ pub fn safe_extract_zip(zip_path: &Path, local_root: &Path) -> Result<(), SyncEr
     let mut tmp_paths: Vec<PathBuf> = Vec::new();
     let result = (|| -> Result<(), SyncError> {
         for index in 0..zip.len() {
-            let mut entry = zip
+            let entry = zip
                 .by_index(index)
                 .map_err(|e| SyncError::Message(e.to_string()))?;
             if entry.is_dir() {
@@ -318,8 +339,9 @@ pub fn safe_extract_zip(zip_path: &Path, local_root: &Path) -> Result<(), SyncEr
             tmp_name.push(".tmp");
             let tmp = PathBuf::from(tmp_name);
             let mut out = std::fs::File::create(&tmp)?;
-            std::io::copy(&mut entry, &mut out)?;
             tmp_paths.push(tmp.clone());
+            crate::storage::ZipStore::copy_entry(entry, &mut out)?;
+            drop(out);
             std::fs::rename(&tmp, &dest)?;
             tmp_paths.pop();
         }
@@ -409,15 +431,15 @@ pub struct StagedTree {
 
 /// `archiveActivationSha`: the release commitSha when known, else
 /// `local-<sha256 of the zip file>` (streamed, not buffered).
-pub fn archive_activation_sha(spec: &ReleaseArchiveSpec, release_sha: Option<&str>) -> String {
+pub fn archive_activation_sha(
+    spec: &ReleaseArchiveSpec,
+    release_sha: Option<&str>,
+) -> Result<String, SyncError> {
     if let Some(sha) = release_sha {
-        return sha.to_string();
+        return Ok(sha.to_string());
     }
-    use sha2::Digest;
-    let mut file = std::fs::File::open(&spec.local_zip).expect("zip exists (checked by caller)");
-    let mut hasher = sha2::Sha256::new();
-    std::io::copy(&mut file, &mut hasher).expect("zip readable");
-    format!("local-{:x}", hasher.finalize())
+    let digest = crate::storage::digest::hash_file(&spec.local_zip).map_err(SyncError::Message)?;
+    Ok(format!("local-{digest}"))
 }
 
 /// `pruneReleaseTrees`: best-effort retention cleanup that never rolls back
@@ -505,6 +527,49 @@ mod tests {
         assert_eq!(*max_seen.lock().unwrap(), 1);
         assert!(!lock_dir.join(".activation.lock").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_panicking_holder_releases_lease_and_heartbeat() {
+        let (dir, _) = temp_spec("lock-drop");
+        let timing = LockTiming {
+            timeout_ms: 0,
+            ..LockTiming::default()
+        };
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline = metrics.num_alive_tasks();
+        for panic in [false, true] {
+            let holder_dir = dir.clone();
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let holder = tokio::spawn(async move {
+                with_archive_activation_lock(&holder_dir, "lock", timing, || async {
+                    entered.send(()).unwrap();
+                    assert!(!panic, "simulated panic while holding lease");
+                    std::future::pending::<()>().await;
+                })
+                .await
+            });
+            ready.await.unwrap();
+            if !panic {
+                assert!(dir.join("lock/owner").is_file());
+                holder.abort();
+            }
+            let error = holder.await.unwrap_err();
+            assert!(if panic {
+                error.is_panic()
+            } else {
+                error.is_cancelled()
+            });
+            assert!(!dir.join("lock").exists());
+            // This test owns its current-thread runtime. A detached heartbeat
+            // would remain asleep for a minute even if its stop flag was set.
+            tokio::task::yield_now().await;
+            assert_eq!(metrics.num_alive_tasks(), baseline);
+            with_archive_activation_lock(&dir, "lock", timing, || async {})
+                .await
+                .unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -718,8 +783,13 @@ mod tests {
     fn activation_sha_falls_back_to_zip_digest() {
         let (dir, spec) = temp_spec("sha");
         write_levels_zip(&spec, b"content");
-        assert_eq!(archive_activation_sha(&spec, Some("vid-1")), "vid-1");
-        let local = archive_activation_sha(&spec, None);
+        assert_eq!(
+            archive_activation_sha(&spec, Some("vid-1")).unwrap(),
+            "vid-1"
+        );
+        let local = archive_activation_sha(&spec, None).unwrap();
+        std::fs::remove_file(&spec.local_zip).unwrap();
+        assert!(archive_activation_sha(&spec, None).is_err());
         assert!(local.starts_with("local-"));
         assert_ne!(local, "local-content");
         let _ = std::fs::remove_dir_all(&dir);
