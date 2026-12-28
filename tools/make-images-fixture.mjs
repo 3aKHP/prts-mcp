@@ -182,26 +182,26 @@ if (process.argv.includes("--write-replay")) {
       // imageinfo for the get variants.
       {
         match: { method: "GET", query: { action: "query", titles: "File:立绘_阿米娅_1.png", prop: "imageinfo", iiprop: "url|size|mime", iiurlwidth: "1024", format: "json" } },
-        respond: { status: 200, json: { query: { pages: { "7": { imageinfo: [
+        respond: { status: 200, json: { query: { pages: { "7": { title: "File:立绘_阿米娅_1.png", imageinfo: [
           { url: "https://media.prts.wiki/3/31/立绘_阿米娅_1.png", thumburl: "https://media.prts.wiki/thumb/立绘_阿米娅_1.png/1024px-立绘_阿米娅_1.png", width: 2048, height: 2048, mime: "image/png", size: 200000 },
         ] } } } } },
       },
       {
         match: { method: "GET", query: { action: "query", titles: "File:立绘_阿米娅_1.png", prop: "imageinfo", iiprop: "url|size|mime", iiurlwidth: "256", format: "json" } },
-        respond: { status: 200, json: { query: { pages: { "7": { imageinfo: [
+        respond: { status: 200, json: { query: { pages: { "7": { title: "File:立绘_阿米娅_1.png", imageinfo: [
           { url: "https://media.prts.wiki/3/31/立绘_阿米娅_1.png", thumburl: "https://media.prts.wiki/thumb/立绘_阿米娅_1.png/256px-立绘_阿米娅_1.png", width: 2048, height: 2048, mime: "image/png", size: 200000 },
         ] } } } } },
       },
       // Disallowed host comes from imageinfo itself (client-side rejection).
       {
         match: { method: "GET", query: { action: "query", titles: "File:立绘_阿米娅_2.png", prop: "imageinfo", iiprop: "url|size|mime", iiurlwidth: "1024", format: "json" } },
-        respond: { status: 200, json: { query: { pages: { "8": { imageinfo: [
+        respond: { status: 200, json: { query: { pages: { "8": { title: "File:立绘_阿米娅_2.png", imageinfo: [
           { url: "https://evil.example/立绘_阿米娅_2.png", thumburl: "https://evil.example/立绘_阿米娅_2.png", width: 2048, height: 2048, mime: "image/png", size: 1 },
         ] } } } } },
       },
       {
         match: { method: "GET", query: { action: "query", titles: "File:立绘_阿米娅_skin1.png", prop: "imageinfo", iiprop: "url|size|mime", iiurlwidth: "1024", format: "json" } },
-        respond: { status: 200, json: { query: { pages: { "9": { imageinfo: [
+        respond: { status: 200, json: { query: { pages: { "9": { title: "File:立绘_阿米娅_skin1.png", imageinfo: [
           { url: "https://media.prts.wiki/skin1.png", thumburl: "https://media.prts.wiki/thumb/skin1.png/1024px-skin1.png", width: 1024, height: 1024, mime: "image/png", size: 150000 },
         ] } } } } },
       },
@@ -216,19 +216,19 @@ if (process.argv.includes("--write-replay")) {
       // plus an operator with no artworks at all).
       {
         match: { method: "GET", query: { action: "query", titles: "File:立绘_阿米娅_8.png", prop: "imageinfo", iiprop: "url|size|mime", iiurlwidth: "1024", format: "json" } },
-        respond: { status: 200, json: { query: { pages: { "18": { imageinfo: [
+        respond: { status: 200, json: { query: { pages: { "18": { title: "File:立绘_阿米娅_8.png", imageinfo: [
           { url: "https://media.prts.wiki/8.png", thumburl: "https://media.prts.wiki/bad-magic.png", width: 2048, height: 2048, mime: "image/png", size: 1 },
         ] } } } } },
       },
       {
         match: { method: "GET", query: { action: "query", titles: "File:立绘_阿米娅_9.png", prop: "imageinfo", iiprop: "url|size|mime", iiurlwidth: "1024", format: "json" } },
-        respond: { status: 200, json: { query: { pages: { "19": { imageinfo: [
+        respond: { status: 200, json: { query: { pages: { "19": { title: "File:立绘_阿米娅_9.png", imageinfo: [
           { url: "https://media.prts.wiki/9.png", thumburl: "https://media.prts.wiki/bad-mime.png", width: 2048, height: 2048, mime: "image/png", size: 1 },
         ] } } } } },
       },
       {
         match: { method: "GET", query: { action: "query", titles: "File:立绘_阿米娅_7.png", prop: "imageinfo", iiprop: "url|size|mime", iiurlwidth: "1024", format: "json" } },
-        respond: { status: 200, json: { query: { pages: { "17": { imageinfo: [
+        respond: { status: 200, json: { query: { pages: { "17": { title: "File:立绘_阿米娅_7.png", imageinfo: [
           { url: "https://media.prts.wiki/7.png", thumburl: "https://media.prts.wiki/oversize.png", width: 4096, height: 4096, mime: "image/png", size: 999999 },
         ] } } } } },
       },
