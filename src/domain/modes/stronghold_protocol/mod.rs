@@ -1,5 +1,6 @@
 //! Stronghold Protocol formal-season projection.
 
+mod archive;
 mod categories;
 mod metadata;
 mod mounted;
@@ -40,15 +41,10 @@ impl ModeProvider for StrongholdProtocol {
     }
 
     fn load(&self, view: &DataView) -> Result<Option<Arc<dyn MountedMode>>, String> {
-        let Some(table) = read_mode_table::<ActivityTable>(view, "activity_table.json")? else {
-            return Ok(None);
-        };
-        let Some(activity) = table.activity else {
-            return Ok(None);
-        };
-        let metadata = table.auto_chess_data.unwrap_or_default();
-        let mut sources = activity.into_sources();
-        sources.remove("act1vautochess");
+        let table =
+            read_mode_table::<ActivityTable>(view, "activity_table.json")?.unwrap_or_default();
+        let mut sources = table.into_sources();
+        archive::supplement(view, &mut sources)?;
         if sources.is_empty() {
             return Ok(None);
         }
@@ -58,17 +54,13 @@ impl ModeProvider for StrongholdProtocol {
         let mut version_records = BTreeMap::new();
         let mut operator_names = BTreeMap::new();
 
-        for (season_id, source) in sources {
+        for (season_id, (info, source)) in sources {
             if !valid_segment(&season_id) {
                 return Err(format!(
                     "玩法数据 /stronghold_protocol 包含无效 ID：{season_id:?}。"
                 ));
             }
-            let base_name = table
-                .basic_info
-                .get(&season_id)
-                .and_then(|info| nonempty(info.name.as_deref()))
-                .unwrap_or(MOUNT_NAME);
+            let base_name = nonempty(info.name.as_deref()).unwrap_or(MOUNT_NAME);
             let default_topic = format!("{base_name} ({season_id})");
             let season_path = format!("/stronghold_protocol/{season_id}");
 
@@ -85,7 +77,7 @@ impl ModeProvider for StrongholdProtocol {
                         default_records: &mut default_records,
                         version_records: None,
                     };
-                    (*season).mount(&mut mount, view, &mut operator_names, &metadata)?;
+                    season.mount(&mut mount, view, &mut operator_names)?;
                     MountedSeason {
                         summary: ModeNodeSummary {
                             path: season_path,
@@ -103,6 +95,10 @@ impl ModeProvider for StrongholdProtocol {
                     ordered.sort_by(|(a, _), (b, _)| compare_version_keys(a, b));
                     let latest = ordered.len() - 1;
                     let latest_id = ordered[latest].0.clone();
+                    let subtitle = ordered[latest]
+                        .1
+                        .metadata
+                        .subtitle(&season_id, Some(&latest_id));
                     let versions_path = format!("{season_path}/versions");
 
                     let mut season_version_records = Vec::new();
@@ -130,7 +126,11 @@ impl ModeProvider for StrongholdProtocol {
                             default_records: &mut default_records,
                             version_records: Some(&mut records),
                         };
-                        season.mount(&mut mount, view, &mut operator_names, &metadata)?;
+                        let version_subtitle =
+                            season
+                                .metadata
+                                .version_subtitle(&season_id, &version_id, is_default);
+                        season.mount(&mut mount, view, &mut operator_names)?;
                         records.sort_unstable_by(|a, b| a.path.cmp(&b.path));
                         season_version_records.extend(records);
 
@@ -138,11 +138,7 @@ impl ModeProvider for StrongholdProtocol {
                             path: version_path,
                             kind: ModeNodeType::Dir,
                             name: version_id.clone(),
-                            subtitle: metadata.version_subtitle(
-                                &season_id,
-                                &version_id,
-                                is_default,
-                            ),
+                            subtitle: version_subtitle,
                             count: Some(mounted.category_count()),
                         };
                         by_id.insert(version_id, index);
@@ -171,7 +167,7 @@ impl ModeProvider for StrongholdProtocol {
                             path: season_path,
                             kind: ModeNodeType::Dir,
                             name: default_topic.clone(),
-                            subtitle: metadata.subtitle(&season_id, Some(&latest_id)),
+                            subtitle,
                             count: Some(default_count),
                         },
                         default_topic,
@@ -196,7 +192,7 @@ impl ModeProvider for StrongholdProtocol {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ActivityTable {
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -205,7 +201,7 @@ struct ActivityTable {
     auto_chess_data: Option<metadata::Metadata>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct ActivityInfo {
     name: Option<String>,
 }
@@ -218,27 +214,50 @@ struct ActivityBlocks {
     versioned_seasons: Option<BTreeMap<String, BTreeMap<String, Season>>>,
 }
 
-enum SeasonSource {
-    Unversioned(Box<Season>),
-    Versioned(BTreeMap<String, Season>),
+// All live payloads share a single metadata table. Each archived payload owns its snapshot.
+struct ScopedSeason {
+    payload: Season,
+    metadata: Arc<metadata::Metadata>,
 }
 
-impl ActivityBlocks {
-    fn into_sources(self) -> BTreeMap<String, SeasonSource> {
-        let mut merged: BTreeMap<String, SeasonSource> = self
-            .seasons
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, season)| (id, SeasonSource::Unversioned(Box::new(season))))
-            .collect();
-        if let Some(versioned) = self.versioned_seasons {
-            for (season_id, versions) in versioned {
-                if !versions.is_empty() {
-                    merged.insert(season_id, SeasonSource::Versioned(versions));
-                }
+enum SeasonSource {
+    Unversioned(Box<ScopedSeason>),
+    Versioned(BTreeMap<String, ScopedSeason>),
+}
+
+impl ActivityTable {
+    fn into_sources(mut self) -> BTreeMap<String, (ActivityInfo, SeasonSource)> {
+        let mut sources = BTreeMap::new();
+        let Some(activity) = self.activity else {
+            return sources;
+        };
+        let metadata = Arc::new(self.auto_chess_data.unwrap_or_default());
+        let live = |payload| ScopedSeason {
+            payload,
+            metadata: Arc::clone(&metadata),
+        };
+        for (id, versions) in activity.versioned_seasons.unwrap_or_default() {
+            if id == "act1vautochess" || versions.is_empty() {
+                continue;
             }
+            let info = self.basic_info.remove(&id).unwrap_or_default();
+            let versions = versions
+                .into_iter()
+                .map(|(key, payload)| (key, live(payload)))
+                .collect();
+            sources.insert(id, (info, SeasonSource::Versioned(versions)));
         }
-        merged
+        for (id, season) in activity.seasons.unwrap_or_default() {
+            if id == "act1vautochess" || sources.contains_key(&id) {
+                continue;
+            }
+            let info = self.basic_info.remove(&id).unwrap_or_default();
+            sources.insert(
+                id,
+                (info, SeasonSource::Unversioned(Box::new(live(season)))),
+            );
+        }
+        sources
     }
 }
 
@@ -286,23 +305,23 @@ struct Season {
     mode_data_dict: BTreeMap<String, categories::Mode>,
 }
 
-impl Season {
+impl ScopedSeason {
     fn mount(
-        mut self,
+        self,
         mount: &mut SeasonMount<'_>,
         view: &DataView,
         operator_names: &mut BTreeMap<String, Option<String>>,
-        metadata: &metadata::Metadata,
     ) -> Result<(), String> {
-        categories::prepare(&mut self, &mut mount.relations);
+        let mut season = self.payload;
+        categories::prepare(&mut season, &mut mount.relations);
         stages::mount(
             mount,
-            std::mem::take(&mut self.stage_datas_dict),
-            &self.mode_data_dict,
+            std::mem::take(&mut season.stage_datas_dict),
+            &season.mode_data_dict,
         )?;
-        operators::mount(mount, &mut self, view, operator_names)?;
-        metadata.mount(mount, &mut self, view)?;
-        categories::mount(mount, self)
+        operators::mount(mount, &mut season, view, operator_names)?;
+        self.metadata.mount(mount, &mut season, view)?;
+        categories::mount(mount, season)
     }
 }
 

@@ -8,6 +8,10 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+### Added
+
+- Stronghold Protocol VFS now reads optional retired season and version archives from `zh_CN/gamedata/excel/_akdp/stronghold_protocol.json` (`prts-mcp-stronghold-archive/v1`, `ADR-0029`) across unpacked JSON, bundled ZIP (`prts-mcp-bundle/v2`), and SQLite backends with zero SQLite schema changes. Live `activity_table.json` seasons and versions always take precedence, archived entries keep isolated per-season/per-version `autoChessData` scopes without cross-version splicing, old data packs without the archive continue working unchanged, and malformed archives trigger two-tier provider fault isolation.
+
 ### Fixed
 
 - Legacy Streamable HTTP now sends SSE keepalive comments every 15 seconds without extending idle sessions, releases disconnected streams, and closes all streams and the idle timer on session deletion or eviction. Legacy HTTP and stdio `ping` requests now return the original ID and an empty result (#401).

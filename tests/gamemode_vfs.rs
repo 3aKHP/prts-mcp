@@ -17,6 +17,7 @@ use zip::{write::SimpleFileOptions, ZipWriter};
 
 const ROGUE_TABLE: &str = "roguelike_topic_table.json";
 const ACTIVITY_TABLE: &str = "activity_table.json";
+const STRONGHOLD_ARCHIVE: &str = "_akdp/stronghold_protocol.json";
 const CHARACTER_TABLE: &str = "character_table.json";
 const STAGE_TABLE: &str = "stage_table.json";
 const MIZUKI_ENDING: &str = "/integrated_strategies/rogue_2/ending/ro2_ending_1";
@@ -46,7 +47,9 @@ impl Fixture {
             fs::write(fixture.excel_dir().join(name), "{}").unwrap();
         }
         for (name, contents) in excel {
-            fs::write(fixture.excel_dir().join(name), contents).unwrap();
+            let target = fixture.excel_dir().join(name);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, contents).unwrap();
         }
         if !stories.is_empty() {
             let mut zip = ZipWriter::new(File::create(fixture.story_zip()).unwrap());
@@ -115,6 +118,47 @@ impl Fixture {
              INSERT INTO search_blocks VALUES ('modes',0,0,0,CAST('残破合影' AS BLOB));",
         )
         .unwrap();
+    }
+
+    fn apps_with_bundle(&self) -> impl Iterator<Item = AppHandle> + '_ {
+        BACKENDS
+            .into_iter()
+            .map(|backend| self.app(backend))
+            .chain(std::iter::once_with(|| self.bundled_app()))
+    }
+
+    fn bundled_app(&self) -> AppHandle {
+        let bundle = self.root.join("bundle");
+        let archive = bundle.join("gamedata/zh_CN-excel.zip");
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let mut zip = ZipWriter::new(File::create(&archive).unwrap());
+        let mut dirs = vec![self.excel_dir()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    zip.start_file_from_path(
+                        path.strip_prefix(&self.root).unwrap(),
+                        SimpleFileOptions::default(),
+                    )
+                    .unwrap();
+                    zip.write_all(&fs::read(path).unwrap()).unwrap();
+                }
+            }
+        }
+        zip.finish().unwrap();
+
+        let mut config = RuntimeConfig::from_lookup(|key| match key {
+            "PRTS_DATA_BACKEND" => Some("json".into()),
+            "GAMEDATA_PATH" => Some(self.root.join("absent").to_string_lossy().into_owned()),
+            _ => None,
+        });
+        config.bundle_root = Some(bundle);
+        let app = AppHandle::from_config(&config);
+        assert_eq!(app.snapshot().excel_root.as_ref(), Some(&archive));
+        app
     }
 
     fn app(&self, backend: &str) -> AppHandle {
@@ -3411,55 +3455,537 @@ async fn stronghold_corrupt_or_invalid_version_isolates_fault_from_healthy_provi
         );
         for backend in BACKENDS {
             let app = fixture.app(backend);
-            // Root listing keeps healthy Integrated Strategies provider and exposes warning
-            let root = call(&app, "list_modes", json!({})).await;
-            assert!(content(&root).contains("警告"));
-            assert_eq!(
-                paths(&structured(&root)["items"]),
-                ["/integrated_strategies"]
-            );
-            let errors = structured(&root)["errors"].as_array().unwrap();
-            assert_eq!(errors.len(), 1);
-            assert_eq!(errors[0]["path"], "/stronghold_protocol");
-            assert!(errors[0]["message"]
-                .as_str()
-                .unwrap()
-                .contains(expected_err));
+            assert_stronghold_fault(&app, expected_err).await;
+        }
+    }
+}
 
-            // Global search still returns healthy provider results + warning
-            let global_search = call(
-                &app,
-                "search",
-                json!({"scope": "modes", "pattern": "残破合影"}),
-            )
-            .await;
-            assert_eq!(structured(&global_search)["total"], 2);
-            assert_eq!(structured(&global_search)["errors"], json!(errors));
+async fn assert_stronghold_fault(app: &AppHandle, expected_err: &str) {
+    // Root listing keeps healthy Integrated Strategies provider and exposes warning
+    let root = call(app, "list_modes", json!({})).await;
+    assert!(content(&root).contains("警告"));
+    assert_eq!(
+        paths(&structured(&root)["items"]),
+        ["/integrated_strategies"]
+    );
+    let errors = structured(&root)["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["path"], "/stronghold_protocol");
+    assert!(errors[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains(expected_err));
 
-            // Direct access to broken stronghold mount or its versions returns explicit error
-            for (tool, args) in [
-                ("list_modes", json!({"path": "/stronghold_protocol"})),
-                (
-                    "list_modes",
-                    json!({"path": "/stronghold_protocol/act3autochess/versions"}),
-                ),
-                (
-                    "get_mode_entry",
-                    json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1_1/stages/m01"}),
-                ),
-                (
-                    "search",
-                    json!({"scope": "modes", "path_prefix": "/stronghold_protocol/act3autochess/versions", "pattern": "m01"}),
-                ),
-            ] {
-                let direct = call(&app, tool, args).await;
-                assert!(direct.get("structuredContent").is_none());
-                assert!(
-                    content(&direct).contains(expected_err),
-                    "{tool}: {}",
-                    content(&direct)
-                );
+    let healthy = call(app, "list_modes", json!({"path":"/integrated_strategies"})).await;
+    assert!(structured(&healthy)["total"].as_u64().unwrap() > 0);
+
+    // Global search still returns healthy provider results + warning
+    let global_search = call(
+        app,
+        "search",
+        json!({"scope": "modes", "pattern": "残破合影"}),
+    )
+    .await;
+    assert_eq!(structured(&global_search)["total"], 2);
+    assert!(content(&global_search).contains("警告"));
+    assert_eq!(structured(&global_search)["errors"], json!(errors));
+
+    // Direct access to broken stronghold mount or its versions returns explicit error
+    for (tool, args) in [
+        ("list_modes", json!({"path": "/stronghold_protocol"})),
+        (
+            "list_modes",
+            json!({"path": "/stronghold_protocol/act3autochess/versions"}),
+        ),
+        (
+            "get_mode_entry",
+            json!({"path": "/stronghold_protocol/act3autochess/versions/V3_1_1/stages/m01"}),
+        ),
+        (
+            "search",
+            json!({"scope": "modes", "path_prefix": "/stronghold_protocol/act3autochess/versions", "pattern": "m01"}),
+        ),
+    ] {
+        let direct = call(app, tool, args).await;
+        assert!(direct.get("structuredContent").is_none());
+        assert!(
+            content(&direct).contains(expected_err),
+            "{tool}: {}",
+            content(&direct)
+        );
+    }
+}
+
+fn archive(seasons: Value) -> String {
+    json!({"schemaVersion":"prts-mcp-stronghold-archive/v1", "seasons":seasons}).to_string()
+}
+
+fn provenance() -> Value {
+    json!({
+        "releaseTag":"datarev-test-r1", "versionId":"test", "publicationRevision":1,
+        "activityTableSha256":"a".repeat(64), "firstCaptured":"2026-01-01", "lastVerified":"2026-01-02"
+    })
+}
+
+fn scoped_metadata(version: &str, label: &str) -> Value {
+    json!({
+        "versionInfoDict":{(version):{"activityId":"act3autochess","versionId":version,"seasonName":label}},
+        "bandDataDict":{"band_bldsk":{"bandName":label}},
+        "bossInfoDict":{"boss_1":{"enemyId":format!("combat_{label}"),"handbookEnemyId":format!("enemy_{label}")}}
+    })
+}
+
+fn historical_season(season: &str) -> Value {
+    let table = stronghold_categories();
+    json!({
+        "kind":"AUTOCHESS_SEASON", "source":provenance(),
+        "basicInfo":table["basicInfo"][season],
+        "autoChessData":scoped_metadata("legacy", season),
+        "season":table["activity"]["AUTOCHESS_SEASON"][season]
+    })
+}
+
+fn historical_version(version: &str, label: &str, weight: i64) -> Value {
+    json!({
+        "source":provenance(), "autoChessData":scoped_metadata(version, label),
+        "payload":{
+            "stageDatasDict":{"shared_stage":{"weight":weight}},
+            "bandDataListDict":{"band_bldsk":{}},
+            "bossInfoDict":{"boss_1":{}}
+        }
+    })
+}
+
+fn historical_versions(versions: Value) -> Value {
+    json!({"kind":"AUTOCHESS","basicInfo":{"name":"归档赛季"},"versions":versions})
+}
+
+async fn stronghold_dirs(app: &AppHandle, suffix: &str) -> Value {
+    let listing = call(
+        app,
+        "list_modes",
+        json!({"path":format!("/stronghold_protocol{suffix}")}),
+    )
+    .await;
+    structured(&listing)["items"].clone()
+}
+
+#[tokio::test]
+async fn stronghold_archive_coexists_with_live_seasons_and_preserves_old_packs() {
+    let live = json!({
+        "basicInfo":{"act3autochess":{"name":"规程"},"act1autochess":{"name":"过期名称"}},
+        "autoChessData":scoped_metadata("V3_1_1","live"),
+        "activity":{"AUTOCHESS":{
+            "act1vautochess":{"V1":{}},
+            "act3autochess":{
+                "V3_1":version_payload(10,"初版","初版炎",21,false),
+                "V3_1_1":version_payload(20,"新版","新版炎",22,true)
             }
+        }}
+    })
+    .to_string();
+    let old = Fixture::new(&[(ACTIVITY_TABLE, &live)], &[]);
+    let history = archive(json!({
+        "act1autochess":historical_season("act1autochess"),
+        "act2autochess":historical_season("act2autochess")
+    }));
+    let fixture = Fixture::new(
+        &[
+            (ACTIVITY_TABLE, &live),
+            (STRONGHOLD_ARCHIVE, &history),
+            (
+                CHARACTER_TABLE,
+                r#"{"char_test":{"name":"见行者","displayNumber":"LT01"}}"#,
+            ),
+            (
+                STAGE_TABLE,
+                r#"{"stages":{"act1autochess_m01":{"name":"测试关卡"}}}"#,
+            ),
+            (
+                "enemy_handbook_table.json",
+                r#"{"enemyData":{"enemy_act1autochess":{"enemyId":"enemy_act1autochess","name":"现存首领"}}}"#,
+            ),
+        ],
+        &[],
+    );
+
+    for (before, app) in old.apps_with_bundle().zip(fixture.apps_with_bundle()) {
+        let old_seasons = stronghold_dirs(&before, "").await;
+        assert_eq!(paths(&old_seasons), ["/stronghold_protocol/act3autochess"]);
+        let seasons = stronghold_dirs(&app, "").await;
+        assert_eq!(
+            paths(&seasons),
+            [
+                "/stronghold_protocol/act1autochess",
+                "/stronghold_protocol/act2autochess",
+                "/stronghold_protocol/act3autochess"
+            ]
+        );
+        assert_eq!(seasons[2], old_seasons[0]);
+        let versions = stronghold_dirs(&app, "/act3autochess/versions").await;
+        assert_eq!(
+            versions,
+            stronghold_dirs(&before, "/act3autochess/versions").await
+        );
+        assert_eq!(
+            paths(&versions),
+            [
+                "/stronghold_protocol/act3autochess/versions/V3_1",
+                "/stronghold_protocol/act3autochess/versions/V3_1_1"
+            ]
+        );
+        let search = call(
+            &app,
+            "search",
+            json!({"scope":"modes","pattern":"act1autochess_m01"}),
+        )
+        .await;
+        let hits = &structured(&search)["results"];
+        assert_eq!(hits.as_array().unwrap().len(), 2);
+        for (index, (season, weight)) in [("act1autochess", 60), ("act2autochess", 50)]
+            .into_iter()
+            .enumerate()
+        {
+            let dirs = stronghold_dirs(&app, &format!("/{season}")).await;
+            assert_eq!(paths(&dirs).len(), 9);
+            assert!(!paths(&dirs).iter().any(|p| p.ends_with("/versions")));
+            assert_eq!(hits[index]["topic"], format!("卫戍协议:盟约 ({season})"));
+            let stage = stronghold_entry(&app, season, "stages/act1autochess_m01").await;
+            assert_eq!(structured(&stage)["path"], hits[index]["path"]);
+            assert_eq!(structured(&stage)["weight"], weight);
+            assert_eq!(
+                structured(&stage)["links"][0]["target"]["tool"],
+                "get_stage_info"
+            );
+            let band = stronghold_entry(&app, season, "bands/band_bldsk").await;
+            assert_eq!(structured(&band)["band_name"], season);
+        }
+        for (entry, tool) in [
+            ("operators/shop_a", "get_operator_basic_info"),
+            ("bosses/boss_1", "get_enemy_info"),
+        ] {
+            let detail = stronghold_entry(&app, "act1autochess", entry).await;
+            assert_eq!(structured(&detail)["links"][0]["target"]["tool"], tool);
+        }
+        for (season, entry, name, id) in [
+            (
+                "act1autochess",
+                "operators/shop_missing",
+                "char_missing",
+                "char_missing",
+            ),
+            (
+                "act1autochess",
+                "stages/act1autochess_m02",
+                "act1autochess_m02",
+                "act1autochess_m02",
+            ),
+            (
+                "act2autochess",
+                "bosses/boss_1",
+                "boss_1",
+                "enemy_act2autochess",
+            ),
+        ] {
+            let detail = stronghold_entry(&app, season, entry).await;
+            let row = structured(&detail);
+            assert_eq!(row["name"], name);
+            assert_eq!(row["links"][0]["target_id"], id);
+            assert!(row["links"][0].get("target").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn stronghold_archive_live_precedence_and_scoped_version_metadata() {
+    let mut live = stronghold_version_fixture(
+        json!({"V3_2":historical_version("V3_2","live",20)["payload"]}),
+        scoped_metadata("V3_2", "live"),
+    );
+    // A matching live version row must not override an archived version's own metadata.
+    live["autoChessData"]["versionInfoDict"]["V3_1"] =
+        scoped_metadata("V3_1", "stale")["versionInfoDict"]["V3_1"].take();
+    live["activity"]["AUTOCHESS"]["act4autochess"] = json!({"V4_1":{"modeDataDict":{"live":{}}}});
+    let mut sparse = historical_version("V3_1_1", "unused", 11);
+    sparse["autoChessData"] = json!({});
+    live["autoChessData"]["versionInfoDict"]["V3_1_1"] =
+        scoped_metadata("V3_1_1", "stale")["versionInfoDict"]["V3_1_1"].take();
+    let history = archive(json!({
+        "act1autochess":historical_season("act2autochess"),
+        "act2autochess":historical_versions(json!({"V2_1":historical_version("V2_1","ignored",99)})),
+        "act3autochess":historical_versions(json!({
+            "V3_1":historical_version("V3_1","retired",10),
+            "V3_1_1":sparse,
+            "V3_2":historical_version("V3_2","ignored",99),
+            "V3_10":historical_version("V3_10","latest",100)
+        })),
+        "act4autochess":historical_season("act1autochess")
+    }));
+    let fixture = Fixture::new(
+        &[
+            (ACTIVITY_TABLE, &live.to_string()),
+            (STRONGHOLD_ARCHIVE, &history),
+        ],
+        &[],
+    );
+    for app in fixture.apps_with_bundle() {
+        for (id, weight) in [("act1autochess", 60), ("act2autochess", 50)] {
+            let stage = stronghold_entry(&app, id, "stages/act1autochess_m01").await;
+            assert_eq!(structured(&stage)["weight"], weight);
+            let dirs = stronghold_dirs(&app, &format!("/{id}")).await;
+            assert_eq!(
+                paths(&dirs),
+                [
+                    format!("/stronghold_protocol/{id}/modes"),
+                    format!("/stronghold_protocol/{id}/stages")
+                ]
+            );
+        }
+        assert_eq!(
+            paths(&stronghold_dirs(&app, "/act4autochess").await),
+            [
+                "/stronghold_protocol/act4autochess/modes",
+                "/stronghold_protocol/act4autochess/versions"
+            ]
+        );
+        let seasons = stronghold_dirs(&app, "").await;
+        assert_eq!(seasons[2]["name"], "卫戍协议:规程 (act3autochess)");
+        assert_eq!(seasons[2]["subtitle"], "V3_10 · latest");
+        let versions = stronghold_dirs(&app, "/act3autochess/versions").await;
+        assert_eq!(
+            paths(&versions),
+            [
+                "/stronghold_protocol/act3autochess/versions/V3_1",
+                "/stronghold_protocol/act3autochess/versions/V3_1_1",
+                "/stronghold_protocol/act3autochess/versions/V3_2",
+                "/stronghold_protocol/act3autochess/versions/V3_10"
+            ]
+        );
+        assert_eq!(versions[0]["subtitle"], "retired");
+        assert!(versions[1].get("subtitle").is_none());
+        assert_eq!(versions[2]["subtitle"], "live");
+        assert_eq!(versions[3]["subtitle"], "默认 · latest");
+        let sparse = "act3autochess/versions/V3_1_1";
+        let band = stronghold_entry(&app, sparse, "bands/band_bldsk").await;
+        assert!(structured(&band)["band_name"].is_null());
+        let boss = stronghold_entry(&app, sparse, "bosses/boss_1").await;
+        assert!(structured(&boss)["enemy_id"].is_null());
+        assert_eq!(structured(&boss)["links"], json!([]));
+        for (path, label, weight) in [
+            ("act3autochess/versions/V3_1", "retired", 10),
+            ("act3autochess/versions/V3_2", "live", 20),
+            ("act3autochess/versions/V3_10", "latest", 100),
+            ("act3autochess", "latest", 100),
+        ] {
+            let stage = stronghold_entry(&app, path, "stages/shared_stage").await;
+            assert_eq!(structured(&stage)["weight"], weight);
+            let band = stronghold_entry(&app, path, "bands/band_bldsk").await;
+            assert_eq!(structured(&band)["band_name"], label);
+            let boss = stronghold_entry(&app, path, "bosses/boss_1").await;
+            assert_eq!(structured(&boss)["enemy_id"], format!("combat_{label}"));
+            assert_eq!(
+                structured(&boss)["links"][0]["target_id"],
+                format!("enemy_{label}")
+            );
+        }
+        let default = call(
+            &app,
+            "search",
+            json!({"scope":"modes","pattern":"shared_stage"}),
+        )
+        .await;
+        assert_eq!(
+            paths(&structured(&default)["results"]),
+            ["/stronghold_protocol/act3autochess/stages/shared_stage"]
+        );
+        let prefix = "/stronghold_protocol/act3autochess/versions";
+        let explicit = call(
+            &app,
+            "search",
+            json!({"scope":"modes","pattern":"shared_stage","path_prefix":prefix}),
+        )
+        .await;
+        assert_eq!(
+            paths(&structured(&explicit)["results"]),
+            ["V3_1", "V3_1_1", "V3_2", "V3_10"]
+                .map(|version| format!("{prefix}/{version}/stages/shared_stage"))
+        );
+        let retired = call(
+            &app,
+            "search",
+            json!({"scope":"modes","pattern":"retired","path_prefix":format!("{prefix}/V3_1/bands")}),
+        ).await;
+        assert_eq!(structured(&retired)["total"], 1);
+        assert_eq!(
+            structured(&retired)["results"][0]["topic"],
+            "卫戍协议:规程 (act3autochess · V3_1)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stronghold_archive_only_mounts_without_live_formal_seasons() {
+    // Lookup-only keys are not VFS entry IDs.
+    let mut legacy = historical_season("act1autochess");
+    for field in [
+        "charChessDataDict",
+        "effectDescParamDataDict",
+        "effectBuffInfoDataDict",
+    ] {
+        legacy["season"][field]["lookup/key"] = json!({});
+    }
+    let history = archive(json!({
+        "act1autochess":legacy,
+        "act3autochess":historical_versions(json!({"V3_1":historical_version("V3_1","retired",10)}))
+    }));
+    for live in [
+        None,
+        Some(json!({"activity":null})),
+        Some(json!({
+            "basicInfo":{"act3autochess":{"name":"孤立名称"}},
+            "activity":{"AUTOCHESS":{"act3autochess":{}},"AUTOCHESS_SEASON":{"act1vautochess":{}}}
+        })),
+    ] {
+        let live = live.map(|value| value.to_string());
+        let mut excel = vec![(STRONGHOLD_ARCHIVE, history.as_str())];
+        if let Some(table) = &live {
+            excel.push((ACTIVITY_TABLE, table));
+        }
+        let fixture = Fixture::new(&excel, &[]);
+        for app in fixture.apps_with_bundle() {
+            let seasons = stronghold_dirs(&app, "").await;
+            assert_eq!(
+                paths(&seasons),
+                [
+                    "/stronghold_protocol/act1autochess",
+                    "/stronghold_protocol/act3autochess"
+                ]
+            );
+            assert_eq!(seasons[1]["name"], "归档赛季 (act3autochess)");
+            assert_eq!(seasons[1]["subtitle"], "V3_1 · retired");
+            for id in ["act3autochess", "act3autochess/versions/V3_1"] {
+                let band = stronghold_entry(&app, id, "bands/band_bldsk").await;
+                assert_eq!(structured(&band)["band_name"], "retired");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn stronghold_archive_validates_all_entry_ids_before_live_precedence() {
+    let live = stronghold_version_fixture(json!({"V3_1":{}}), json!({})).to_string();
+    let rogue = roguelike().to_string();
+    for (season, version, field, bad_id) in [
+        // Live whole season shadows the archived whole season.
+        ("act1autochess", None, "stageDatasDict", "../invalid"),
+        ("act1autochess", None, "bandDataListDict", ""),
+        ("act1autochess", None, "bossInfoDict", "a/b"),
+        // Live version shadows its archived duplicate.
+        ("act3autochess", Some("V3_1"), "charShopChessDatas", ""),
+        ("act3autochess", Some("V3_1"), "garrisonDataDict", ".."),
+        ("act3autochess", Some("V3_1"), "bondInfoDict", "a/b"),
+        // Incompatible kinds, in both directions.
+        (
+            "act2autochess",
+            Some("V2_1"),
+            "trapChessDataDict",
+            "../invalid",
+        ),
+        ("act2autochess", Some("V2_1"), "effectInfoDataDict", "a\\b"),
+        ("act3autochess", None, "modeDataDict", "."),
+    ] {
+        let mut row = if let Some(key) = version {
+            historical_versions(json!({(key):historical_version(key, "retired", 10)}))
+        } else {
+            historical_season("act1autochess")
+        };
+        let payload = match version {
+            Some(key) => &mut row["versions"][key]["payload"],
+            None => &mut row["season"],
+        };
+        payload[field][bad_id] = json!({"weight":1});
+        let history = archive(json!({(season):row}));
+        let fixture = Fixture::new(
+            &[
+                (ACTIVITY_TABLE, &live),
+                (ROGUE_TABLE, &rogue),
+                (STRONGHOLD_ARCHIVE, &history),
+            ],
+            &[],
+        );
+        for app in fixture.apps_with_bundle() {
+            assert_stronghold_fault(&app, &format!("包含无效 ID：{bad_id:?}")).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn stronghold_archive_rejects_malformed_data_even_when_shadowed_by_live() {
+    let legacy = historical_season("act1autochess");
+    let version = historical_version("V3_1", "retired", 10);
+    let versioned = historical_versions(json!({"V3_1":version}));
+    let mut invalid = vec![
+        "{".to_string(),
+        r#"["prts-mcp-stronghold-archive/v1",{}]"#.to_string(),
+        r#"{"schemaVersion":"prts-mcp-stronghold-archive/v1","seasons":[]}"#.to_string(),
+        r#"{"schemaVersion":"v2","seasons":{}}"#.to_string(),
+        archive(json!({"act1vautochess":legacy})),
+        archive(json!({"../evil":legacy})),
+        archive(json!({"act1autochess":historical_versions(json!({}))})),
+        archive(json!({"act1autochess":historical_versions(json!({"../evil":version}))})),
+    ];
+    for field in ["kind", "season", "basicInfo", "autoChessData", "source"] {
+        let mut row = legacy.clone();
+        row.as_object_mut().unwrap().remove(field);
+        invalid.push(archive(json!({"act1autochess":row})));
+    }
+    for field in ["payload", "autoChessData", "source"] {
+        let mut row = versioned.clone();
+        row["versions"]["V3_1"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        invalid.push(archive(json!({"act3autochess":row})));
+    }
+    for (field, value) in [
+        ("releaseTag", json!(null)),
+        ("versionId", json!("")),
+        ("activityTableSha256", json!(false)),
+        ("firstCaptured", json!(123)),
+        ("lastVerified", json!("   ")),
+        ("publicationRevision", json!(0)),
+        ("publicationRevision", json!(-1)),
+        ("publicationRevision", json!("1")),
+    ] {
+        let mut row = versioned.clone();
+        row["versions"]["V3_1"]["source"][field] = value;
+        invalid.push(archive(json!({"act3autochess":row})));
+    }
+    for (field, value) in [
+        ("kind", json!("UNKNOWN")),
+        ("source", json!(null)),
+        ("source", json!({"versionId":"incomplete"})),
+        ("basicInfo", json!(["name"])),
+        ("autoChessData", json!([{}, {}, {}])),
+        ("season", json!([])),
+    ] {
+        let mut row = legacy.clone();
+        row[field] = value;
+        invalid.push(archive(json!({"act1autochess":row})));
+    }
+    let live = stronghold_version_fixture(json!({"V3_1":{}}), json!({})).to_string();
+    let rogue = roguelike().to_string();
+    for history in invalid {
+        let fixture = Fixture::new(
+            &[
+                (ACTIVITY_TABLE, &live),
+                (ROGUE_TABLE, &rogue),
+                (STRONGHOLD_ARCHIVE, &history),
+            ],
+            &[],
+        );
+        for app in fixture.apps_with_bundle() {
+            assert_stronghold_fault(&app, STRONGHOLD_ARCHIVE).await;
         }
     }
 }

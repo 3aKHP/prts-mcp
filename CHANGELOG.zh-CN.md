@@ -8,6 +8,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 卫戍协议 VFS 现支持从 `zh_CN/gamedata/excel/_akdp/stronghold_protocol.json`（`prts-mcp-stronghold-archive/v1`，`ADR-0029`）读取可选的历史退役赛季与版本归档，在解压 JSON、内置 ZIP（`prts-mcp-bundle/v2`）与 SQLite 三种后端统一生效且零 SQLite Schema 变更。活表 `activity_table.json` 中的赛季与版本始终优先，归档条目严格保持独立赛季/版本 `autoChessData` 作用域且不做跨版本拼接；不含归档的旧数据包保持现状，损坏归档触发双层故障隔离。
+
 ### 修复
 
 - 旧版 Streamable HTTP 每 15 秒发送一次 SSE 保活注释，不延长会话空闲期限。客户端断开时释放流，会话删除或淘汰时关闭全部关联流并结束空闲计时任务。旧版 HTTP 与 stdio 的 `ping` 请求现返回原 ID 和空结果对象（#401）。
