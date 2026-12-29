@@ -6,8 +6,8 @@
 
 | Line / Branch | Current State |
 | --- | --- |
-| Public stable (`main`) | [`3.3.2`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.2) (native Rust), published on npm (`latest`), PyPI, crates.io, GitHub Releases, and GHCR (`:latest`, `:3`). |
-| Active development (`develop`) | `3.3.3-dev.0` (native Rust Cargo project at the repository root). |
+| Public stable (`main`) | [`3.3.3`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.3) (native Rust), published on npm (`latest`), PyPI, crates.io, GitHub Releases, and GHCR (`:latest`, `:3`). |
+| Active development (`develop`) | `3.3.4-dev.0` (native Rust Cargo project at the repository root). |
 | `lts/2.8` | Python and TypeScript 2.8.x maintenance branch (latest patch `2.8.2`, `2.8.1` feature baseline, 24 tools). |
 | `lts/1.7` | Python and TypeScript 1.7.x maintenance branch (latest patch `1.7.3`, `1.7.0` feature baseline, 32 tools). |
 | LTS End of Life | Both `lts/2.8` and `lts/1.7` are supported through **2027-07-02**. |
@@ -22,6 +22,10 @@
   - `prts-mcp-ghcr` (Docker image entrypoint, also used by the 3.2.2+ PyPI wheel bridge) preserves default `stdio`; set `PRTS_TRANSPORT=http` for HTTP mode.
   - `prtsctl` (added on the 3.2.2 line) provides management subcommands (`config`, `doctor`, `data`, `service`, `runtime`, `serve`, `completion`) without starting the server when invoked with no arguments.
 - **Repository Structure**: The root directory holds `Cargo.toml`, `src/`, `native/`, `vendor/`, `tests/`, `contracts/`, `tools/`, `packaging/`, and `Dockerfile`. Legacy Python and TypeScript implementations are maintained on `lts/2.8` and `lts/1.7` (see [LTS Policy](docs/dev/LTS.md)). Code and third-party content licensing are documented in [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## 3.3.3 — Native Regex, Transport, Sync & Input-Boundary Security Hardening
+
+Delivers comprehensive security and stability hardening across the 3.x Rust server while preserving `HOST=0.0.0.0` defaults, SQLite schema compatibility, and the frozen v2.8.1 tool contract (#410–#416): sizes `native/regexp.c` capture/register slots to QuickJS `libregexp`'s 765-slot maximum with pre-exec `lre_get_alloc_count` and `c_int::MAX / 2` UTF-16 checks and fixes `vendor/quickjs-regexp/libunicode.c` OOM cleanup (`SOURCE.json` updated); enforces JavaScript `MAX_SAFE_INTEGER` bounds, non-nullable `read_activity.page`, and overflow-safe pagination slicing; fixes MediaWiki artwork LRU cache eviction indexing and hardens Wiki redirects, body limits, 128-level XML nesting depth, and `get_imageinfo` title matching; hardens sync activation leases (RAII `LeaseGuard`), mirror filtering with redacted warnings, stalled-body mirror fallback with isolated `.part` atomic commits, fail-closed discovery on untrusted or missing `datarev-*` assets, manifest-before-ZIP verification, 128 MiB game-data ZIP/SQLite decompression bounds, and canonical image-generation containment; caps HTTP `/mcp` request bodies (2 MiB), JSON-RPC batches (64 items / 32 MiB batch response budget), and Legacy sessions (1,024 LRU, even when idle timeout is disabled) with an RFC 6454 `/mcp` `Origin` guard (requiring public `Host`/`X-Forwarded-Host` and `X-Forwarded-Proto` forwarding on HTTPS reverse proxies serving browser clients) and resilient Unix/Windows control-plane accept loops; and hardens release workflows with 40-char Action SHA pins, verified `rustup-init` `1.29.4` and `npm@11.21.0` installers, `native-v6-*` C/FFI cache invalidation, and Linux npm `libc: ['glibc']` array metadata.
 
 ## 3.3.2 — Stronghold Protocol Historical Season Archive, Legacy SSE/Ping & Rerun Hardening
 
