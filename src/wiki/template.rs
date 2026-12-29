@@ -11,7 +11,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::client::WikiTransport;
-use super::template_xml::{parse_lenient, XmlNode};
+use super::template_xml::{parse_lenient, XmlNode, MAX_XML_DEPTH};
 
 /// Tool-facing failure; the message is the TS error text.
 #[derive(Debug)]
@@ -63,17 +63,26 @@ fn children_of(node: &XmlNode) -> &[XmlNode] {
 /// Concatenate text of this subtree, skipping comments: both XML-level
 /// `#comment` nodes and wikitext `<comment>` elements are excluded (the TS
 /// skip list names both), every other element child is entered.
-fn text_without_comments(content: &[XmlNode]) -> String {
+fn text_without_comments(content: &[XmlNode]) -> Result<String, TemplateRenderError> {
     let mut text = String::new();
-    for node in content {
-        match node {
-            XmlNode::Text(t) => text.push_str(t),
-            XmlNode::Comment(_) => {}
-            XmlNode::Element { tag, children, .. } if tag == "comment" => {}
-            XmlNode::Element { children, .. } => text.push_str(&text_without_comments(children)),
+    let mut stack = vec![content.iter()];
+    while let Some(nodes) = stack.last_mut() {
+        match nodes.next() {
+            Some(XmlNode::Text(t)) => text.push_str(t),
+            Some(XmlNode::Comment(_)) => {}
+            Some(XmlNode::Element { tag, .. }) if tag == "comment" => {}
+            Some(XmlNode::Element { children, .. }) => {
+                if stack.len() > MAX_XML_DEPTH {
+                    return Err(TemplateRenderError::invalid_format());
+                }
+                stack.push(children.iter());
+            }
+            None => {
+                stack.pop();
+            }
         }
     }
-    text
+    Ok(text)
 }
 
 fn has_attr(node: &XmlNode, name: &str) -> bool {
@@ -82,17 +91,17 @@ fn has_attr(node: &XmlNode, name: &str) -> bool {
 
 // --- wikitext reconstruction --------------------------------------------------
 
-fn part_to_wikitext(part: &XmlNode) -> Result<String, TemplateRenderError> {
+fn part_to_wikitext(part: &XmlNode, depth: usize) -> Result<String, TemplateRenderError> {
     let content = children_of(part);
     let value = first_element(content, "value")
         .ok_or_else(|| TemplateRenderError("模板字段缺少 value 节点。".to_string()))?;
-    let rendered_value = content_to_wikitext(children_of(value))?;
+    let rendered_value = content_to_wikitext(children_of(value), depth + 1)?;
     let name = first_element(content, "name");
     match name {
         None => Ok(format!("|{rendered_value}")),
         Some(n) if has_attr(n, "index") => Ok(format!("|{rendered_value}")),
         Some(n) => {
-            let rendered_name = text_without_comments(children_of(n)).trim().to_string();
+            let rendered_name = text_without_comments(children_of(n))?.trim().to_string();
             if rendered_name.is_empty() {
                 Ok(format!("|{rendered_value}"))
             } else {
@@ -102,7 +111,11 @@ fn part_to_wikitext(part: &XmlNode) -> Result<String, TemplateRenderError> {
     }
 }
 
-fn element_to_wikitext(tag: &str, content: &[XmlNode]) -> Result<String, TemplateRenderError> {
+fn element_to_wikitext(
+    tag: &str,
+    content: &[XmlNode],
+    depth: usize,
+) -> Result<String, TemplateRenderError> {
     match tag {
         "template" | "tplarg" => {
             // Oracle quirk (probed on the dist build): a tplarg OPENS with
@@ -110,7 +123,9 @@ fn element_to_wikitext(tag: &str, content: &[XmlNode]) -> Result<String, Templat
             let open = if tag == "template" { "{{" } else { "{{{" };
             let close = "}}";
             let name = first_element(content, "title")
-                .map(|t| text_without_comments(children_of(t)).trim().to_string())
+                .map(|t| text_without_comments(children_of(t)))
+                .transpose()?
+                .map(|text| text.trim().to_string())
                 .unwrap_or_default();
             if name.is_empty() {
                 return Err(TemplateRenderError(if tag == "template" {
@@ -121,14 +136,16 @@ fn element_to_wikitext(tag: &str, content: &[XmlNode]) -> Result<String, Templat
             }
             let mut out = format!("{open}{name}");
             for part in elements(content, "part") {
-                out.push_str(&part_to_wikitext(part)?);
+                out.push_str(&part_to_wikitext(part, depth + 1)?);
             }
             out.push_str(close);
             Ok(out)
         }
         "link" => {
             let target_text = match first_element(content, "target") {
-                Some(t) => content_to_wikitext(children_of(t))?.trim().to_string(),
+                Some(t) => content_to_wikitext(children_of(t), depth + 1)?
+                    .trim()
+                    .to_string(),
                 None => String::new(),
             };
             if target_text.is_empty() {
@@ -136,7 +153,7 @@ fn element_to_wikitext(tag: &str, content: &[XmlNode]) -> Result<String, Templat
             }
             let mut out = format!("[[{target_text}");
             for part in elements(content, "part") {
-                out.push_str(&part_to_wikitext(part)?);
+                out.push_str(&part_to_wikitext(part, depth + 1)?);
             }
             out.push_str("]]");
             Ok(out)
@@ -147,7 +164,10 @@ fn element_to_wikitext(tag: &str, content: &[XmlNode]) -> Result<String, Templat
     }
 }
 
-fn content_to_wikitext(content: &[XmlNode]) -> Result<String, TemplateRenderError> {
+fn content_to_wikitext(content: &[XmlNode], depth: usize) -> Result<String, TemplateRenderError> {
+    if depth > MAX_XML_DEPTH {
+        return Err(TemplateRenderError::invalid_format());
+    }
     let mut text = String::new();
     for node in content {
         match node {
@@ -161,11 +181,11 @@ fn content_to_wikitext(content: &[XmlNode]) -> Result<String, TemplateRenderErro
             // (their text content, comments stripped).
             XmlNode::Element { tag, children, .. } if tag == "comment" => {
                 text.push_str("<!--");
-                text.push_str(&text_without_comments(children));
+                text.push_str(&text_without_comments(children)?);
                 text.push_str("-->");
             }
             XmlNode::Element { tag, children, .. } => {
-                text.push_str(&element_to_wikitext(tag, children)?);
+                text.push_str(&element_to_wikitext(tag, children, depth + 1)?);
             }
         }
     }
@@ -200,12 +220,16 @@ fn parse_templates(xml: &str) -> Result<Vec<TemplateEntry>, TemplateRenderError>
         let Some(title) = first_element(content, "title") else {
             continue;
         };
-        let name = text_without_comments(children_of(title)).trim().to_string();
+        let name = text_without_comments(children_of(title))?
+            .trim()
+            .to_string();
         if name.is_empty() {
             continue;
         }
         let comment = first_element(children_of(title), "comment")
-            .map(|c| text_without_comments(children_of(c)).trim().to_string())
+            .map(|c| text_without_comments(children_of(c)))
+            .transpose()?
+            .map(|text| text.trim().to_string())
             .unwrap_or_default();
         let mut parts = Vec::new();
         for part in elements(content, "part") {
@@ -217,7 +241,7 @@ fn parse_templates(xml: &str) -> Result<Vec<TemplateEntry>, TemplateRenderError>
             let name_element = first_element(part_content, "name");
             let part_name = match name_element {
                 Some(n) if !has_attr(n, "index") => {
-                    let trimmed = text_without_comments(children_of(n)).trim().to_string();
+                    let trimmed = text_without_comments(children_of(n))?.trim().to_string();
                     if trimmed.is_empty() {
                         None
                     } else {
@@ -234,9 +258,9 @@ fn parse_templates(xml: &str) -> Result<Vec<TemplateEntry>, TemplateRenderError>
                     && !matches!(n, XmlNode::Element { tag, .. } if tag == "comment")
             });
             let raw_value = if needs_render {
-                content_to_wikitext(value_children)?
+                content_to_wikitext(value_children, 0)?
             } else {
-                text_without_comments(value_children)
+                text_without_comments(value_children)?
             };
             let normalized = raw_value.trim().to_string();
             if !normalized.is_empty() {
@@ -474,6 +498,35 @@ mod tests {
 
     fn parsetree(inner: &str) -> String {
         format!("<root>{inner}</root>")
+    }
+
+    #[test]
+    fn excessive_nesting_returns_the_normal_format_error() {
+        let xml = parsetree(&format!(
+            "{}{}",
+            "<template><title>a</title>".repeat(5000),
+            "</template>".repeat(5000)
+        ));
+        assert_eq!(
+            parse_templates(&xml).unwrap_err().0,
+            "页面模板数据格式无效。"
+        );
+    }
+
+    #[test]
+    fn traversal_limits_also_apply_to_hand_built_trees() {
+        let mut nodes = vec![XmlNode::Text("leaf".into())];
+        for _ in 0..=MAX_XML_DEPTH {
+            for tag in ["target", "link"] {
+                nodes = vec![XmlNode::Element {
+                    tag: tag.into(),
+                    attrs: vec![],
+                    children: nodes,
+                }];
+            }
+        }
+        assert!(text_without_comments(&nodes).is_err());
+        assert!(content_to_wikitext(&nodes, 0).is_err());
     }
 
     #[test]

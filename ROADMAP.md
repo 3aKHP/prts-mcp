@@ -2,7 +2,11 @@
 
 [简体中文](ROADMAP.zh-CN.md)
 
-The current public stable release is `3.3.2`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.2-dev.0`).
+The current public stable release is `3.3.3`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.3-dev.0`).
+
+## 3.3.3 — Native Regex, Transport, Sync & Input-Boundary Security Hardening
+
+Completed comprehensive security and crash-safety hardening across the 3.x native Rust server (#410–#416) while preserving `HOST=0.0.0.0` defaults, SQLite schema compatibility, and the frozen v2.8.1 tool contract: hardened the native C FFI regex capture/register buffer (765 slots + `lre_get_alloc_count` + `c_int::MAX / 2` UTF-16 cap) and vendored `libunicode.c` OOM cleanup, enforced `MAX_SAFE_INTEGER` tool bounds and overflow-safe pagination, fixed MediaWiki artwork LRU eviction indexing and hardened Wiki redirects/body limits/XML depth/title matching, hardened sync activation leases (`LeaseGuard`), mirror validation with redacted warnings, stalled-body mirror fallback, fail-closed discovery on untrusted or missing `datarev-*` assets, manifest-before-ZIP verification, 128 MiB game-data ZIP/SQLite decompression bounds, and canonical generation containment, bounded HTTP `/mcp` request bodies (2 MiB), JSON-RPC batches (64 items / 32 MiB batch response budget), and Legacy sessions (1,024 LRU, even when idle timeout is disabled) with an RFC 6454 `/mcp` `Origin` guard (requiring `Host`/`X-Forwarded-Host` and `X-Forwarded-Proto` forwarding on HTTPS browser reverse proxies; see `docs/admin/deployment.md`) and resilient control-plane listeners, and pinned release workflow Actions/installers alongside `native-v6-*` C/FFI cache invalidation.
 
 ## 3.3.2 — Stronghold Protocol Historical Season Archive, Legacy SSE/Ping & Rerun Hardening
 

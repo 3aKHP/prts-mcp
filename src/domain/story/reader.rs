@@ -682,9 +682,16 @@ pub fn read_activity_from_store(
             if page < 1 {
                 return Err("page 参数必须 >= 1".to_string());
             }
-            let start = ((page - 1) * page_size).max(0) as usize;
-            let end = start + page_size as usize;
-            let selected = summaries.get(start..end.min(total)).unwrap_or(&[]).to_vec();
+            let start = (page - 1)
+                .checked_mul(page_size)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(usize::MAX);
+            let end = start.saturating_add(page_size as usize);
+            let selected = if start >= total {
+                Vec::new()
+            } else {
+                summaries.get(start..end.min(total)).unwrap_or(&[]).to_vec()
+            };
             let has_more = end < total;
             let out = total > 0 && start >= total;
             (selected, has_more, out)
@@ -816,5 +823,50 @@ mod projection_tests {
         }
         assert_eq!(compact["wrong_chapters"], table["wrong_chapters"]);
         assert_eq!(compact["scalar"], table["scalar"]);
+    }
+
+    #[test]
+    fn read_activity_extreme_page_marks_out_of_range_without_wraparound() {
+        let dir =
+            std::env::temp_dir().join(format!("prts-reader-extreme-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("story.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file("zh_CN/gamedata/excel/story_review_table.json", opts)
+                .unwrap();
+            std::io::Write::write_all(
+                &mut writer,
+                r#"{
+                  "act_test": {
+                    "id": "act_test",
+                    "name": "测试活动",
+                    "entryType": "ACTIVITY",
+                    "infoUnlockDatas": [
+                      {"storyTxt": "obt/test/ch1", "storyCode": "T-1", "storyName": "第一章", "storySort": 1}
+                    ]
+                  }
+                }"#
+                .as_bytes(),
+            )
+            .unwrap();
+            writer.finish().unwrap();
+        }
+        let store = ZipStore::new(&zip_path);
+        for extreme_page in [i64::MAX, crate::tools::zodish::MAX_SAFE_INTEGER] {
+            let res = read_activity_from_store(&store, "act_test", true, Some(extreme_page), 5)
+                .expect("must not error or wrap");
+            assert!(
+                res.page_out_of_range,
+                "page {extreme_page} must be out of range"
+            );
+            assert!(!res.has_more);
+            assert!(res.chapters.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

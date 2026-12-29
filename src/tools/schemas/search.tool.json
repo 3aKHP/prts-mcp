@@ -1,6 +1,6 @@
 {
  "name": "search",
- "description": "在指定数据域中执行全文正则搜索。 scope 选择搜索域：operators（名称/属性/档案/语音）、enemies（图鉴）、stages（关卡）、items（物品/材料）、building_skills（干员基建技能，可按设施/效果/技能名跨干员反查）、skills（干员战斗技能，可按效果关键词跨干员反查）、modes（玩法条目，默认检索最新版本，可配合 path_prefix 查多版本）。 返回带域标签的匹配结果，玩法结果附条目路径。剧情台词搜索见 search_stories。",
+ "description": "在指定数据域中执行全文正则搜索。返回带域标签的匹配结果，玩法结果附条目路径，默认检索最新版本并可配合 path_prefix 查多版本。剧情台词搜索请使用 search_stories。",
  "inputSchema": {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
@@ -16,7 +16,7 @@
      "skills",
      "modes"
     ],
-    "description": "搜索域（必填）：operators / enemies / stages / items / building_skills / skills / modes。"
+    "description": "搜索域（必填）：operators（名称/属性/档案/语音）/ enemies（图鉴）/ stages（关卡）/ items（物品/材料）/ building_skills（干员基建技能）/ skills（干员战斗技能）/ modes（玩法条目，默认最新视图，可配 path_prefix 查多版本）。"
    },
    "pattern": {
     "type": "string",

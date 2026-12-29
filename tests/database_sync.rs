@@ -71,8 +71,8 @@ impl Transport for Fake {
         if url.contains("api.github.com") {
             Ok(
                 json!([{"tag_name":format!("datarev-{VERSION}-r{}",self.manifest["publicationRevision"].as_u64().unwrap()),"assets":[
-                    {"name":"manifest.json","browser_download_url":"https://artifact/manifest.json"},
-                    {"name":"zh_CN.sqlite.gz","browser_download_url":"https://artifact/zh_CN.sqlite.gz"},
+                    {"name":"manifest.json","browser_download_url":"https://github.com/artifact/manifest.json"},
+                    {"name":"zh_CN.sqlite.gz","browser_download_url":"https://github.com/artifact/zh_CN.sqlite.gz"},
                     {"name":"zh_CN-excel.zip","browser_download_url":"https://forbidden/raw.zip"}
                 ]}]),
             )
@@ -87,7 +87,7 @@ impl Transport for Fake {
         _: u64,
     ) -> Result<DownloadStats, TransportError> {
         self.requested.lock().unwrap().push(url.into());
-        assert_eq!(url, "https://artifact/zh_CN.sqlite.gz");
+        assert_eq!(url, "https://github.com/artifact/zh_CN.sqlite.gz");
         let pause = self.pause.lock().unwrap().clone();
         if let Some((entered, release)) = pause {
             std::fs::write(dest, b"partial").unwrap();
@@ -427,11 +427,10 @@ async fn gc_keeps_previous_across_polls_and_every_pinned_generation() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "helper child process invoked by receipt_lease_blocks_prune"]
 async fn receipt_lease_child() {
     use std::io::Read;
-    let Some(root) = std::env::var_os("PRTS_TEST_RECEIPT_ROOT").map(PathBuf::from) else {
-        return;
-    };
+    let root = PathBuf::from(std::env::var_os("PRTS_TEST_RECEIPT_ROOT").expect("helper root"));
     let fake = Fake {
         manifest: serde_json::from_slice(&std::fs::read(root.join("child-manifest.json")).unwrap())
             .unwrap(),
@@ -448,7 +447,7 @@ async fn receipt_lease_child() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn shared_volume_gc_respects_another_process_verification_receipt() {
+async fn receipt_lease_blocks_prune() {
     use std::{
         io::Write,
         process::{Child, Command, Stdio},
@@ -470,7 +469,7 @@ async fn shared_volume_gc_respects_another_process_verification_receipt() {
     .unwrap();
     let mut child = ChildGuard(
         Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "receipt_lease_child", "--nocapture"])
+            .args(["--ignored", "--exact", "receipt_lease_child", "--nocapture"])
             .env("PRTS_TEST_RECEIPT_ROOT", &temp.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

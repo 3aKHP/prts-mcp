@@ -21,7 +21,7 @@ PRTS-MCP 3.x 的核心服务为单一原生 Rust 二进制（静态链接 C 正�
 | **PyPI 安装（`prts-mcp`）** | Python 生态环境下的本地或容器化接入 | `3.2.2+` 提供五平台原生 Rust Wheel（要求 `Python >= 3.11`，不含内置备用数据）。 | `prts-mcp` 与 `python -m prts_mcp.server` 默认 `stdio`；设 `PRTS_TRANSPORT=http` 切为 HTTP。 |
 | **从源码编译** | 自定义构建或不受预编译归档支持的系统 | 需安装 Rust 工具链（`>= 1.89`）与 C 编译器；源码构建不含内置备用数据，依赖启动后自动同步或挂载本地数据。 | 同原生二进制。 |
 
-> **版本标签说明**：当前公开稳定版为 `3.3.2`（npm `latest`、PyPI、`crates.io`、GitHub Releases，以及 GHCR `:latest` 与 `:3`）。继续使用 2.8.x 的部署可固定 npm `prts-mcp-ts@lts-2.8`、PyPI `prts-mcp>=2.8,<2.9` 或 GHCR `:2`。生产环境建议始终固定具体版本号（如 `3.3.2`）或镜像 digest。各平台 ABI 审计细节见 [`NATIVE-PLATFORMS.md`](../dev/NATIVE-PLATFORMS.md)。
+> **版本标签说明**：当前公开稳定版为 `3.3.3`（npm `latest`、PyPI、`crates.io`、GitHub Releases，以及 GHCR `:latest` 与 `:3`）。继续使用 2.8.x 的部署可固定 npm `prts-mcp-ts@lts-2.8`、PyPI `prts-mcp>=2.8,<2.9` 或 GHCR `:2`。生产环境建议始终固定具体版本号（如 `3.3.3`）或镜像 digest。各平台 ABI 审计细节见 [`NATIVE-PLATFORMS.md`](../dev/NATIVE-PLATFORMS.md)。
 
 ---
 
@@ -30,7 +30,7 @@ PRTS-MCP 3.x 的核心服务为单一原生 Rust 二进制（静态链接 C 正�
 ### 2.1 拉取镜像
 
 ```bash
-docker pull ghcr.io/3akhp/prts-mcp:3.3.2
+docker pull ghcr.io/3akhp/prts-mcp:3.3.3
 ```
 
 容器使用 `tini` 作为 PID 1（`ENTRYPOINT ["tini", "-g", "--", "/app/bin/prts-mcp-ghcr"]`），可正确转发 `SIGTERM` / `SIGINT` 信号并回收子进程，确保 `docker stop` 立即优雅退出。
@@ -40,11 +40,13 @@ docker pull ghcr.io/3akhp/prts-mcp:3.3.2
 作为供局域网或多客户端共享的 HTTP 服务运行时，需显式设置 `-e PRTS_TRANSPORT=http` 并挂载 `/data` 持久化卷：
 
 ```bash
-docker run -d --name prts-mcp --restart unless-stopped -p 127.0.0.1:3000:3000 -v prts-data:/data -e PRTS_TRANSPORT=http ghcr.io/3akhp/prts-mcp:3.3.2
+docker run -d --name prts-mcp --restart unless-stopped -p 127.0.0.1:3000:3000 -v prts-data:/data -e PRTS_TRANSPORT=http ghcr.io/3akhp/prts-mcp:3.3.3
 ```
 
 - **监听地址与端点**：容器内默认监听 `0.0.0.0:3000`（可通过 `HOST` / `PORT` 调整），MCP 端点为 `/mcp`，健康检查端点为 `/health`。
-- **反向代理与网络安全**：上方命令将端口仅绑定在宿主机回环地址 `127.0.0.1:3000`。如需对跨机或公网暴露，建议前置 Nginx / Caddy / Traefik 等反向代理，配置 TLS 与访问控制，并确保反向代理支持流式响应（关闭针对 `/mcp` 的响应缓冲，同时**切勿将 `/debug/*` 路径暴露至公网**）。
+- **反向代理、Origin 校验与请求限额**：上方命令将端口仅绑定在宿主机回环地址 `127.0.0.1:3000`。如需对跨机或公网暴露，建议前置 Nginx / Caddy / Traefik 等反向代理，配置 TLS 与访问控制，并确保反向代理关闭针对 `/mcp` 的响应缓冲，同时**切勿将 `/debug/*` 路径暴露至公网**。
+  - **跨源（`Origin`）保护与反代请求头转发**：不携带 `Origin` 请求头的标准非浏览器 MCP 客户端不受影响；携带 `Origin` 请求头的浏览器端请求须与目标来源（协议、主机与端口）一致，本机回环地址（`127.0.0.1`、`localhost`、`[::1]`）之间的跨端口/跨协议访问默认放行。当反向代理负责 TLS 终止时，**务必在代理层覆盖并转发对外 `Host`（或 `X-Forwarded-Host`）与 `X-Forwarded-Proto: https`**（同时剥离客户端伪造的 `X-Forwarded-*` 头），否则未收到 `X-Forwarded-Proto` 时服务端会按 `http` 比对来源，导致浏览器端 HTTPS 请求被拒绝（`403`）。
+  - **单请求与批处理限额**：`/mcp` 单次 `POST` 请求体上限为 **2 MiB**（超限返回 `413`），JSON-RPC 批处理最多允许 **64 条请求**（超限返回 `400`），批处理聚合响应体上限为 **32 MiB**（含 JSON 分隔符或 SSE 帧封装，超限返回 `400`；单条非批处理请求不受该批处理聚合成帧上限约束）。
 
 ### 2.3 多客户端并发混连与两代 MCP 协议自适应（Legacy & Modern）
 
@@ -53,13 +55,14 @@ docker run -d --name prts-mcp --restart unless-stopped -p 127.0.0.1:3000:3000 -v
 1. **按请求自动分流两代协议**：
    - **传统有状态会话客户端（Legacy，`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`）**：客户端通过 `POST /mcp` 发送 `initialize` 创建会话，服务端分配唯一 UUID 并通过响应头 `Mcp-Session-Id` 返回；后续请求携带该 Header 即可复用独立会话状态与输出通道设置。
    - **现代无状态客户端（Modern，`2026-07-28`）**：客户端不发送 `Mcp-Session-Id`，而是在每条 JSON-RPC 请求的 `_meta` 中携带现代协议信封（及 `MCP-Protocol-Version` / `Mcp-Method` 请求头），服务端直接以无状态模式处理并返回 JSON。
-   - **并发隔离**：任意数量的 Legacy 客户端与 Modern 客户端可**同时连接同一个 `/mcp` 端点**，各自还可通过 `?output_channel=` 查询参数或 `x-prts-output-channel` 请求头独立指定返回 `content`、`structured` 或 `both`。
+   - **并发隔离**：多个 Legacy 客户端（受下方 1,024 并发会话容量上限约束）与任意数量的 Modern 客户端可**同时连接同一个 `/mcp` 端点**，各自还可通过 `?output_channel=` 查询参数或 `x-prts-output-channel` 请求头独立指定返回 `content`、`structured` 或 `both`。
    - **严格的协议边界防呆**：若请求声明了 `MCP-Protocol-Version` 等现代协议头却遗漏了必需的 `_meta` 信封（或未带 `Mcp-Method`），服务端会明确返回 `400 Bad Request`（错误码 `-32602` / `-32020`），而不会静默误路由到 Legacy 分支。
 
-2. **Legacy 会话生命周期、空闲驱逐与重连恢复**：
+2. **Legacy 会话生命周期、空闲/容量驱逐与重连恢复**：
    - **空闲超时驱逐（`SESSION_IDLE_TIMEOUT_MS`）**：为防止断开后未发送 `DELETE /mcp` 的 Legacy 客户端无限占用内存，服务端对每个 Legacy 会话启动独立的空闲看门狗。默认空闲满 **24 小时（`86400000` 毫秒）** 即自动驱逐该会话。仅进入该会话的 `POST /mcp` 请求会刷新最后活跃时间。`GET /mcp` 建立的 SSE 流及每 15 秒发送的保活注释均不会延长会话寿命。会话删除或驱逐后，关联的 SSE 流随即关闭。若需调整超时时间，可配置 `SESSION_IDLE_TIMEOUT_MS`（设为 `<= 0` 或非数值则禁用空闲驱逐）。
+   - **并发容量上限（1,024 LRU）**：服务端最多同时保留 **1,024** 个 Legacy 有状态会话；达到上限后新建会话会按最近最少使用（LRU）顺序驱逐最旧会话。**即使设置 `SESSION_IDLE_TIMEOUT_MS <= 0` 禁用空闲驱逐，该 1,024 容量上限依然生效。**
    - **会话丢失时的客户端行为与自动重初始化**：
-     - 当容器重启或会话因空闲超时被驱逐后，旧的 `Mcp-Session-Id` 失效。
+     - 当容器重启、会话因空闲超时被驱逐或因超出 1,024 并发容量上限被 LRU 驱逐后，旧的 `Mcp-Session-Id` 失效。
      - 若客户端携带已失效的 `Mcp-Session-Id` 发起普通调用（如 `tools/call`），服务端会返回 **HTTP `404 Not Found`（JSON-RPC `-32002`）**，并在错误消息中提示客户端/用户重连。
      - 若客户端携带失效的 `Mcp-Session-Id` 重新发送 `initialize` 握手，服务端会**自动放行重初始化**并签发全新的 `Mcp-Session-Id`；对于不会自动重发 `initialize` 的客户端，用户在客户端设置中关闭再打开 MCP 开关即可恢复。
 
@@ -73,7 +76,7 @@ docker run -d --name prts-mcp --restart unless-stopped -p 127.0.0.1:3000:3000 -v
 2. **兼容 2.x 的多子卷挂载**：
    - 若从 2.x 升级且原有部署使用了 3 个或 4 个独立子目录命名卷，无需迁移数据，原挂载命令可直接沿用：
      ```bash
-     docker run -d --name prts-mcp -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v prts-mcp-data:/data/gamedata -v prts-mcp-levels:/data/gamedata-levels -v prts-mcp-storyjson:/data/storyjson ghcr.io/3akhp/prts-mcp:3.3.2
+     docker run -d --name prts-mcp -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v prts-mcp-data:/data/gamedata -v prts-mcp-levels:/data/gamedata-levels -v prts-mcp-storyjson:/data/storyjson ghcr.io/3akhp/prts-mcp:3.3.3
      ```
    - 在分卷挂载下，容器重建后会根据各子卷内的 `archives/extract_meta.json` 自动恢复激活状态。
    - 3.2 起默认使用 SQLite 后端，DB 写入 `/data/database`。沿用上面的分卷命令时，该目录不在任何卷中，每次重建容器都要重新下载约 130 MiB 的 DB，下载完成前服务使用 JSON 备用数据。二选一处理：
@@ -93,7 +96,7 @@ docker run -d --name prts-mcp --restart unless-stopped -p 127.0.0.1:3000:3000 -v
 mkdir -p /srv/prts-data
 chown -R 10001:10001 /srv/prts-data
 
-docker run -d --name prts-mcp --user 10001:10001 --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v /srv/prts-data:/data ghcr.io/3akhp/prts-mcp:3.3.2
+docker run -d --name prts-mcp --user 10001:10001 --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v /srv/prts-data:/data ghcr.io/3akhp/prts-mcp:3.3.3
 ```
 
 > **注意**：若在 `--read-only` 模式下使用 4 个独立子目录分卷挂载（而非整卷挂载 `/data`），还需额外添加 `--tmpfs /data:rw,nosuid,nodev,mode=1777`，以便父目录 `/data` 能够写入跨进程同步锁与 `.gamedata_pair.json`。这种情况下默认 SQLite 后端会把 DB 写进 tmpfs：单代约 320 MiB，更新后保留两代，更新期间峰值约 1.1 GiB，全部占用内存且重启即丢失，请同时为 `/data/database` 挂载一个卷，或设置 `PRTS_DATA_BACKEND=json`。
@@ -104,22 +107,22 @@ docker run -d --name prts-mcp --user 10001:10001 --read-only --tmpfs /tmp:rw,nos
 
 ### 3.1 解压与目录结构要求
 
-从 [3.3.2 Release](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.2) 下载对应平台的归档包与 `SHA256SUMS` 校验清单：
+从 [3.3.3 Release](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.3) 下载对应平台的归档包与 `SHA256SUMS` 校验清单：
 
 ```bash
 sha256sum --ignore-missing -c SHA256SUMS
 sudo mkdir -p /opt/prts-mcp
-sudo tar -xzf prts-mcp-3.3.2-linux-x64.tar.gz -C /opt/prts-mcp
+sudo tar -xzf prts-mcp-3.3.3-linux-x64.tar.gz -C /opt/prts-mcp
 ```
 
 > **切勿破坏目录相对结构**：`/opt/prts-mcp/bin/prts-mcp` 启动时会自动从相邻的 `../data`（即 `/opt/prts-mcp/data`）定位内置只读备用数据。如果只把 `bin/prts-mcp` 单独复制到 `/usr/local/bin`，程序将无法找到内置备用数据。
 
 ### 3.1.1 Cargo 安装
 
-通过 `crates.io` 同时安装 `3.3.2` 服务端与管理 CLI：
+通过 `crates.io` 同时安装 `3.3.3` 服务端与管理 CLI：
 
 ```bash
-cargo install prts-mcp --version 3.3.2 --locked --bin prts-mcp --bin prtsctl
+cargo install prts-mcp --version 3.3.3 --locked --bin prts-mcp --bin prtsctl
 ```
 
 将 `systemd` 的 `ExecStart` 指向安装后的 `prts-mcp` 绝对路径，并确保服务用户拥有执行权限。生产升级时建议保留上一版本二进制、unit 文件与配置，并继续复用原有数据目录。由于源码安装不包含内置备用数据，首次部署需要联网完成同步或预先准备本地数据。
@@ -196,11 +199,11 @@ curl -fsS http://127.0.0.1:3000/health
 
 ```bash
 # 安装 3.x 主包（提供 prts-mcp 命令，默认启动 HTTP）
-npm install -g prts-mcp@3.3.2
+npm install -g prts-mcp@3.3.3
 prts-mcp
 
 # 若需保留 2.x 旧启动脚本中的命令名，可同时或单独安装兼容包：
-npm install -g prts-mcp-ts@3.3.2
+npm install -g prts-mcp-ts@3.3.3
 ```
 
 - **切勿使用 `--omit=optional`**：平台对应的预编译 Rust 二进制通过 `optionalDependencies` 分发，禁用可选依赖会导致启动失败。

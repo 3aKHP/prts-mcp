@@ -21,6 +21,11 @@ fn denied(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
+pub(super) fn transient_accept_error(error: &io::Error) -> bool {
+    // ENFILE and EMFILE on the supported Linux and Darwin targets.
+    matches!(error.raw_os_error(), Some(23 | 24))
+}
+
 impl Listener {
     pub async fn bind(path: &Path) -> io::Result<Self> {
         if !path.is_absolute() {
@@ -99,22 +104,7 @@ impl Listener {
     }
 
     pub async fn accept(&self) -> io::Result<UnixStream> {
-        let (stream, _) = loop {
-            match self.inner.accept().await {
-                Ok(accepted) => break accepted,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let (stream, _) = self.inner.accept().await?;
         // Darwin may discard peer credentials when a client closes before
         // accept. Reject that connection without stopping the listener.
         let peer = stream

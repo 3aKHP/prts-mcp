@@ -71,7 +71,7 @@ docker logs --tail 100 -f prts-mcp
 sudo journalctl -u prts-mcp -f
 
 # 调试一次性 stdio 容器时，仅将 stderr 重定向到文件（切勿使用 2>&1）
-docker run -i --rm -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.3.2 2>prts-stderr.log
+docker run -i --rm -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.3.3 2>prts-stderr.log
 ```
 
 **公开提交 Issue 前的日志脱敏检查**：虽然服务端自身不会将 `GITHUB_TOKEN` 或 `PRTS_DEBUG_TOKEN` 打印到日志中，但在贴出启动命令、环境变量列表或系统报错前，请务必手动隐去私有 Token、内部代理地址与个人敏感路径。若确需仅向维护者提供无法完全公开的非凭据诊断片段（例如内部代理/镜像地址或本机路径），可在剔除全部凭据后，按[贡献指南](../../CONTRIBUTING.zh-CN.md#4-提交-issue)中的 `issue-seal` 加密方式生成密文块再附入 Issue。
@@ -86,7 +86,8 @@ docker run -i --rm -v prts-data:/data ghcr.io/3akhp/prts-mcp:3.3.2 2>prts-stderr
 | **启动失败** | Linux 下原生二进制报 `GLIBC_2.28 not found` 或动态链接错误 | 宿主机 `glibc` 低于 2.28，或属于 Alpine（`musl`）系统。请改用官方 Docker 镜像运行。 |
 | **启动失败** | HTTP 模式下报端口占用（`Address already in use`）或非法 `PORT` | 检查是否有旧实例或僵尸进程占用了 `3000` 端口；通过 `PORT=<新端口>` 更换端口，并确保 `PORT` 为合法的 `1..65535` 整数。 |
 | **协议连接** | `stdio` 客户端启动后立刻报 `Connection closed` 或 JSON 解析错误 | 1. 若直接调用 `prts-mcp` 主命令，检查是否漏设了 `PRTS_TRANSPORT=stdio`（未设置时默认启动 HTTP 监听）。<br>2. 若使用 Docker，确认命令包含 `-i` 且**未包含 `-t`**（TTY 会混入控制字符破坏 JSON-RPC）。 |
-| **HTTP 会话** | 客户端报 HTTP `404` / JSON-RPC `-32002: MCP session lost` | 发生在 Legacy 有状态协议下：服务端进程/容器曾重启，或该会话连续空闲超过 `SESSION_IDLE_TIMEOUT_MS`（默认 24 小时）已被驱逐（`stderr` 日志可见 `Session <id> idle for ...s — evicting.`）。<br>**恢复方式**：客户端直接重发 `initialize`（服务端支持带旧 `Mcp-Session-Id` 直接重初始化），或让用户在客户端设置中关闭再重开 MCP 连接开关。 |
+| **HTTP 会话** | 客户端报 HTTP `404` / JSON-RPC `-32002: MCP session lost` | 发生在 Legacy 有状态协议下：服务端进程/容器曾重启、该会话连续空闲超过 `SESSION_IDLE_TIMEOUT_MS`（默认 24 小时）被驱逐（`stderr` 日志可见 `Session <id> idle for ...s — evicting.`），或并发会话数达到 **1,024** 上限触发 LRU 驱逐（即使禁用空闲驱逐也会生效）。<br>**恢复方式**：客户端直接重发 `initialize`（服务端支持带旧 `Mcp-Session-Id` 直接重初始化），或让用户在客户端设置中关闭再重开 MCP 连接开关。 |
+| **HTTP 安全与限额** | 浏览器客户端报 HTTP `403`（`Cross-origin request rejected`），或请求报 `413` / `400`（超限） | 1. **HTTP `403`**：携带 `Origin` 请求头的浏览器请求与目标来源不匹配。若前置了 HTTPS 反向代理，请确认代理层已覆盖并转发对外 `Host`（或 `X-Forwarded-Host`）与 `X-Forwarded-Proto: https`（不携带 `Origin` 的非浏览器客户端及本机回环地址互访不受限制）。<br>2. **HTTP `413` / `400`**：单次 `POST /mcp` 请求体超过 **2 MiB**（返回 `413`）、JSON-RPC 批处理超过 **64 条请求**（返回 `400`），或批处理聚合响应（含 JSON 分隔符 / SSE 帧封装）超过 **32 MiB**（返回 `400`）；请拆分请求批次。 |
 | **HTTP 协议** | 客户端报 HTTP `400` / `-32000: Bad Request: Server not initialized` | Legacy 客户端在未执行 `initialize` 握手且未携带 `Mcp-Session-Id` 的情况下直接调用了 `tools/list` 或 `tools/call`。请确认客户端按标准 MCP Streamable HTTP 流程先完成 `initialize`，或改用携带 `_meta` 信封的 `2026-07-28` 现代无状态模式。 |
 | **HTTP 协议** | 客户端报 HTTP `400` / `-32602`（缺少 `_meta`）或 `-32020`（缺少 `Mcp-Method`） | 客户端发送了 `2026-07-28` 现代协议请求头（`MCP-Protocol-Version`）或现代信封，但请求头与请求体信封不完整。请核对客户端是否完整遵循 `2026-07-28` 规范（详见 [2.5 → 2.6 迁移指南](../migration-2.5-to-2.6.md)）。 |
 | **数据同步** | 日志未见自动同步，或新干员/新活动未更新 | 1. 使用 JSON 后端时，检查是否误设了环境变量 `GAMEDATA_PATH`（**哪怕设为空值 `GAMEDATA_PATH=` 也会禁用自动同步**）或 `STORYJSON_PATH`。<br>2. 检查 `stderr` 是否提示 GitHub API `403 rate limit exceeded`，若是请配置 `GITHUB_TOKEN`。<br>3. 若 GitHub Release 下载超时，请配置 `GITHUB_MIRRORS` 或 `HTTPS_PROXY`。 |

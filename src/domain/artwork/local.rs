@@ -8,10 +8,11 @@ use super::format::{
     artwork_list_item, build_artwork_label, normalized_artwork_form_name, render_list, CharSkins,
 };
 use crate::app::DataView;
+use crate::config::RuntimeConfig;
 use crate::domain::operator;
 use crate::storage::projection::Projection;
 use crate::storage::JsonStore;
-use crate::sync::images_meta::{parse_index, ImagesIndex, VARIANT_ORDER};
+use crate::sync::images_meta::{active_generation, parse_index, ImagesIndex, VARIANT_ORDER};
 
 /// Forms that deliberately share the base character's display name.
 pub const ARTWORK_FORM_CHAR_IDS: [(&str, &str); 2] = [
@@ -110,8 +111,35 @@ pub fn get_char_skins(view: &DataView) -> std::sync::Arc<CharSkins> {
     skins.unwrap_or_else(|_: String| std::sync::Arc::new(CharSkins::new()))
 }
 
+/// Resolve one generation per call. A legacy unmarked directory may become
+/// bound to a custom source between the initial check and pointer resolution.
+fn verified_generation(config: &RuntimeConfig) -> Result<Option<PathBuf>, String> {
+    let root = &config.images_path;
+    let verify = || {
+        crate::sync::source_guard::verify(root, &config.data_source).map_err(|error| {
+            crate::log_warn(&error);
+            "本地立绘数据源与配置不一致，请使用独立数据目录。".to_string()
+        })
+    };
+    verify()?;
+    let Some(generation) = active_generation(root) else {
+        return Ok(None);
+    };
+    if config.data_source.is_default() {
+        verify()?;
+    }
+    Ok(contained_path(root, &generation))
+}
+
+fn contained_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let path = path.canonicalize().ok()?;
+    path.starts_with(root).then_some(path)
+}
+
 fn load_index(gen_dir: &Path) -> Option<ImagesIndex> {
-    let raw = std::fs::read_to_string(gen_dir.join("index.json")).ok()?;
+    let index = contained_path(gen_dir, &gen_dir.join("index.json"))?;
+    let raw = std::fs::read_to_string(index).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
     parse_index(&value)
 }
@@ -148,8 +176,12 @@ pub enum ArtworkOutcome {
 pub fn list_artworks_local(
     view: &DataView,
     operator_name: &str,
-    gen_dir: Option<&Path>,
+    config: &RuntimeConfig,
 ) -> ArtworkOutcome {
+    let gen_dir = match verified_generation(config) {
+        Ok(dir) => dir,
+        Err(message) => return ArtworkOutcome::Message(message),
+    };
     let char_id = match resolve_artwork_char_id(view, operator_name) {
         Ok(id) => id,
         Err(_) => return ArtworkOutcome::Message(data_not_ready_message()),
@@ -159,7 +191,7 @@ pub fn list_artworks_local(
             "找不到干员「{operator_name}」。建议先用 search_prts 确认准确的中文名称。"
         ));
     };
-    let Some(gen_dir) = gen_dir else {
+    let Some(gen_dir) = gen_dir.as_deref() else {
         return ArtworkOutcome::Message(data_not_ready_message());
     };
     let Some(index) = load_index(gen_dir) else {
@@ -229,34 +261,10 @@ pub fn list_artworks_local(
 /// guard: both paths canonicalized, the relative check on the resolved
 /// paths, and the read operating on the verified path.
 fn read_contained_png(gen_dir: &Path, rel_file: &str) -> Result<Vec<u8>, String> {
-    let png_path = gen_dir.join(rel_file);
-    let contained = (|| -> Option<PathBuf> {
-        let gen_real = std::fs::canonicalize(gen_dir).ok()?;
-        let png_real = std::fs::canonicalize(&png_path).ok()?;
-        let rel = pathdiff(&gen_real, &png_real)?;
-        let ok =
-            rel != ".." && !rel.starts_with("../") && !rel.starts_with('/') && png_real.is_file();
-        ok.then_some(png_real)
-    })()
-    .ok_or_else(|| format!("图片文件缺失：{rel_file}。同步可能不完整，请稍后重试。"))?;
+    let contained = contained_path(gen_dir, &gen_dir.join(rel_file))
+        .filter(|path| path.is_file())
+        .ok_or_else(|| format!("图片文件缺失：{rel_file}。同步可能不完整，请稍后重试。"))?;
     std::fs::read(&contained).map_err(|err| format!("读取图片文件失败：{err}"))
-}
-
-fn pathdiff(base: &Path, target: &Path) -> Option<String> {
-    let b: Vec<_> = base.components().collect();
-    let t: Vec<_> = target.components().collect();
-    let mut common = 0;
-    while common < b.len() && common < t.len() && b[common] == t[common] {
-        common += 1;
-    }
-    let mut parts: Vec<String> = Vec::new();
-    for _ in common..b.len() {
-        parts.push("..".into());
-    }
-    for c in &t[common..] {
-        parts.push(c.as_os_str().to_string_lossy().into_owned());
-    }
-    Some(parts.join("/"))
 }
 
 pub fn get_artwork_local(
@@ -264,10 +272,14 @@ pub fn get_artwork_local(
     operator_name: &str,
     artwork_id: &str,
     variant: Option<&str>,
-    gen_dir: Option<&Path>,
+    config: &RuntimeConfig,
 ) -> ArtworkOutcome {
+    let gen_dir = match verified_generation(config) {
+        Ok(dir) => dir,
+        Err(message) => return ArtworkOutcome::Message(message),
+    };
     let chosen = variant.unwrap_or("large");
-    let Some(gen_dir) = gen_dir else {
+    let Some(gen_dir) = gen_dir.as_deref() else {
         return ArtworkOutcome::Message(data_not_ready_message());
     };
     let Some(index) = load_index(gen_dir) else {
@@ -354,6 +366,18 @@ mod tests {
     }
 
     #[test]
+    fn source_mismatch_precedes_missing_generation() {
+        let mut config = RuntimeConfig::from_lookup(|_| None);
+        config.images_path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        config.data_source = crate::config::DataSource::parse(Some("team/assets")).unwrap();
+        assert_eq!(
+            verified_generation(&config).unwrap_err(),
+            "本地立绘数据源与配置不一致，请使用独立数据目录。"
+        );
+        assert!(!config.images_path.exists());
+    }
+
+    #[test]
     fn path_containment_rejects_escape() {
         let dir = std::env::temp_dir().join("prts-artwork-contain-test");
         let _ = std::fs::remove_dir_all(&dir);
@@ -370,6 +394,8 @@ mod tests {
         assert!(read_contained_png(&dir, "chararts/missing.png").is_err());
         #[cfg(unix)]
         {
+            std::os::unix::fs::symlink(&outside, dir.join("index.json")).unwrap();
+            assert!(contained_path(&dir, &dir.join("index.json")).is_none());
             let err = read_contained_png(&dir, "chararts/evil.png").unwrap_err();
             assert!(err.starts_with("图片文件缺失"), "{err}");
         }

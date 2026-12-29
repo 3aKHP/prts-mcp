@@ -288,9 +288,12 @@ impl GameDb {
             )
             .map_err(err)?;
         let mut decoded = Vec::new();
-        ZlibDecoder::new(body.as_slice())
-            .read_to_end(&mut decoded)
-            .map_err(err)?;
+        super::store::copy_bounded(
+            ZlibDecoder::new(body.as_slice()),
+            &mut decoded,
+            super::store::MAX_ZIP_ENTRY_BYTES,
+        )
+        .map_err(err)?;
         Ok(decoded)
     }
 

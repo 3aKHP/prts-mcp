@@ -6,16 +6,22 @@
 //! that into "{basename} is not a valid zip: …").
 
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::Path;
 
 use serde_json::Value;
 
+use crate::storage::ZipStore;
 use crate::sync::types::{SyncError, ZipValidator};
 
 fn open_archive(zip_path: &Path) -> Result<zip::ZipArchive<std::fs::File>, String> {
     let file = std::fs::File::open(zip_path).map_err(|e| not_a_zip(zip_path, &e.to_string()))?;
-    zip::ZipArchive::new(file).map_err(|e| not_a_zip(zip_path, &e.to_string()))
+    let archive = zip::ZipArchive::new(file).map_err(|e| not_a_zip(zip_path, &e.to_string()))?;
+    // Also reject oversized declarations for members only checked by name.
+    for index in 0..archive.len() {
+        let entry = archive.by_index_data(index).map_err(|e| e.to_string())?;
+        ZipStore::check_entry_size(entry.size()).map_err(|e| e.to_string())?;
+    }
+    Ok(archive)
 }
 
 fn not_a_zip(zip_path: &Path, message: &str) -> String {
@@ -42,11 +48,11 @@ fn entry_names(archive: &mut zip::ZipArchive<std::fs::File>) -> Result<Vec<Strin
 }
 
 fn read_entry(archive: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result<Vec<u8>, String> {
-    let mut entry = archive
+    let entry = archive
         .by_name(name)
         .map_err(|_| format!("entry {name} missing"))?;
     let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    ZipStore::copy_entry(entry, &mut bytes).map_err(|e| e.to_string())?;
     Ok(bytes)
 }
 
@@ -192,6 +198,39 @@ mod tests {
         let zip_path = dir.join("pack.zip");
         write_zip_entries(&zip_path, entries).unwrap();
         zip_path
+    }
+
+    #[test]
+    fn oversized_zip_member_is_rejected_before_publication_or_read() {
+        use crate::storage::JsonStore;
+        let path = temp_zip("oversize", &[("required.json", b"{}")]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Patch the uncompressed length in both local and central headers.
+        let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        for offset in [22, central + 24] {
+            bytes[offset..offset + 4].copy_from_slice(&(128_u32 * 1024 * 1024 + 1).to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let validator = ZipValidator::Archive(vec!["required.json".into()]);
+        let root = path.parent().unwrap();
+        let errors = [
+            zip_missing_entries(&path, &validator)
+                .unwrap_err()
+                .to_string(),
+            super::super::activation::safe_extract_zip(&path, root)
+                .unwrap_err()
+                .to_string(),
+            ZipStore::new(&path)
+                .read_json("required.json")
+                .unwrap_err()
+                .to_string(),
+        ];
+        for error in errors {
+            assert!(error.contains("byte limit"), "{error}");
+        }
+        assert!(!root.join("required.json").exists());
+        assert!(!root.join("required.json.tmp").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

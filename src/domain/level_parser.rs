@@ -66,8 +66,12 @@ pub fn spawn_counts(level: &Value) -> OrderedMap<i64> {
                 } else {
                     1.0
                 };
-                let count = count.max(1.0) as i64;
-                let next = counts.get(key).copied().unwrap_or(0) + count;
+                let count = count.clamp(1.0, i64::MAX as f64) as i64;
+                let next = counts
+                    .get(key)
+                    .copied()
+                    .unwrap_or(0_i64)
+                    .saturating_add(count);
                 counts.insert(key, next);
             }
         }
@@ -150,5 +154,24 @@ mod tests {
             "obt/main/level_main_00-01.json"
         );
         assert_eq!(level_path("A\\B"), "a/b.json");
+    }
+
+    #[test]
+    fn spawn_counts_saturate_on_extreme_counts_without_overflow() {
+        let level = json!({
+            "waves": [{
+                "fragments": [{
+                    "actions": [
+                        {"actionType": "SPAWN", "key": "e1", "count": 9_000_000_000_000_000_000_i64},
+                        {"actionType": "SPAWN", "key": "e1", "count": 9_000_000_000_000_000_000_i64},
+                        {"actionType": "SPAWN", "key": "e2", "count": 1e30},
+                        {"actionType": "SPAWN", "key": "e2", "count": 5},
+                    ]
+                }]
+            }]
+        });
+        let counts = spawn_counts(&level);
+        assert_eq!(counts.get("e1"), Some(&i64::MAX));
+        assert_eq!(counts.get("e2"), Some(&i64::MAX));
     }
 }

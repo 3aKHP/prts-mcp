@@ -83,11 +83,22 @@ impl JsRegex {
             )
         };
         if ptr.is_null() {
+            // SAFETY: `error` is NUL-initialized and `lre_compile` writes a
+            // NUL-terminated message within `error.len()`.
             return Err(unsafe { CStr::from_ptr(error.as_ptr()) }
                 .to_string_lossy()
                 .into_owned());
         }
-        let bytecode = unsafe { std::slice::from_raw_parts(ptr, length as usize) }.to_vec();
+        let Ok(bytecode_len) = usize::try_from(length) else {
+            // SAFETY: `ptr` was allocated by `lre_compile` and must be freed even on invalid length.
+            unsafe { prts_re_free(ptr.cast()) };
+            return Err(format!(
+                "Native regular expression returned invalid bytecode length ({length})"
+            ));
+        };
+        // SAFETY: `ptr` is non-null and valid for `bytecode_len` bytes until `prts_re_free`.
+        let bytecode = unsafe { std::slice::from_raw_parts(ptr, bytecode_len) }.to_vec();
+        // SAFETY: `ptr` was allocated by `lre_compile` and is no longer referenced.
         unsafe { prts_re_free(ptr.cast()) };
         let (prefix, complete_literal) = Self::literal_prefix(&bytecode, flags);
         let block_filterable = match &prefix {
@@ -110,20 +121,29 @@ impl JsRegex {
         if flags != IGNORE_CASE | UNICODE {
             return (None, false);
         }
+        let Ok(bc_len) = i32::try_from(bytecode.len()) else {
+            return (None, false);
+        };
         let mut points = [0u32; 32];
         let (mut insensitive, mut complete) = (0, 0);
         // SAFETY: bytecode comes solely from the pinned compiler; output buffer capacity is exact.
         let n = unsafe {
             prts_re_prefix(
                 bytecode.as_ptr(),
-                bytecode.len() as i32,
+                bc_len,
                 points.as_mut_ptr(),
                 points.len() as i32,
                 &mut insensitive,
                 &mut complete,
             )
         };
-        let chars: Option<String> = points[..n as usize]
+        let Ok(prefix_len) = usize::try_from(n) else {
+            return (None, false);
+        };
+        if prefix_len > points.len() {
+            return (None, false);
+        }
+        let chars: Option<String> = points[..prefix_len]
             .iter()
             .map(|&c| char::from_u32(c))
             .collect();
@@ -203,9 +223,24 @@ impl JsRegex {
         Ok(self.find_utf16(&buffer, 0)?.is_some())
     }
 
+    /// QuickJS `lre_exec` shifts UTF-16 `clen` and `cindex` left by 1 (`cbuf_type = 1`)
+    /// in signed `c_int`, so inputs longer than `c_int::MAX / 2` code units would overflow.
+    const MAX_UTF16_CODE_UNITS: usize = (c_int::MAX / 2) as usize;
+
+    fn validate_utf16_range(len: usize, start: usize) -> Result<Option<(c_int, c_int)>, String> {
+        if len > Self::MAX_UTF16_CODE_UNITS {
+            return Err("Regular expression input too long".into());
+        }
+        if start > len {
+            return Ok(None);
+        }
+        Ok(Some((len as c_int, start as c_int)))
+    }
+
     fn find_utf16(&self, buffer: &[u16], start: usize) -> Result<Option<(usize, usize)>, String> {
-        let length =
-            i32::try_from(buffer.len()).map_err(|_| "Regular expression input too long")?;
+        let Some((length, start)) = Self::validate_utf16_range(buffer.len(), start)? else {
+            return Ok(None);
+        };
         let (mut from, mut to) = (0, 0);
         // SAFETY: buffer is aligned UTF-16, bytecode is compiler-owned immutable data;
         // captures remain inside the buffer and the bridge returns offsets only.
@@ -214,7 +249,7 @@ impl JsRegex {
                 self.bytecode.as_ptr(),
                 buffer.as_ptr(),
                 length,
-                start as i32,
+                start,
                 &mut from,
                 &mut to,
                 super::cancellation::cancelled,
@@ -222,7 +257,14 @@ impl JsRegex {
             )
         } {
             0 => Ok(None),
-            1 => Ok(Some((from as usize, to as usize))),
+            1 => {
+                if from < 0 || to < from || to > length {
+                    return Err(format!(
+                        "Native regular expression returned out-of-range match ({from}..{to}, len={length})"
+                    ));
+                }
+                Ok(Some((from as usize, to as usize)))
+            }
             error => Err(format!(
                 "Native regular expression execution failed ({error})"
             )),
@@ -457,6 +499,35 @@ mod tests {
     #[test]
     fn deeply_nested_patterns_fail_without_overflowing_the_native_stack() {
         assert!(JsRegex::compile(&"(".repeat(10_000)).is_err());
+    }
+
+    #[test]
+    fn max_captures_with_counted_quantifiers_do_not_overflow_capture_registers() {
+        // 254 explicit capture groups (+ full match = 255 captures = 510 slots)
+        // combined with counted/nested quantifiers allocating register slots
+        // beyond index 510 in QuickJS libregexp.
+        let mut pattern = String::new();
+        for _ in 0..254 {
+            pattern.push_str("(a?)");
+        }
+        pattern.push_str("(?:b{1,3}(?:c{1,2}){1,2}){1,2}");
+        let re = JsRegex::compile(&pattern).expect("compile 254 captures + counted quantifiers");
+        assert!(re.is_match("bcc").expect("match succeeds"));
+        assert!(!re.is_match("zzz").expect("non-match succeeds"));
+    }
+
+    #[test]
+    fn utf16_range_validation_enforces_signed_shift_bound() {
+        assert_eq!(
+            JsRegex::validate_utf16_range(
+                JsRegex::MAX_UTF16_CODE_UNITS,
+                JsRegex::MAX_UTF16_CODE_UNITS
+            )
+            .unwrap(),
+            Some((c_int::MAX / 2, c_int::MAX / 2))
+        );
+        assert_eq!(JsRegex::validate_utf16_range(10, 11).unwrap(), None);
+        assert!(JsRegex::validate_utf16_range(JsRegex::MAX_UTF16_CODE_UNITS + 1, 0).is_err());
     }
 
     #[test]

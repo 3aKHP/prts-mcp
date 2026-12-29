@@ -6,6 +6,9 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - build.rs
+      - native/**
+      - vendor/**
       - packaging/native/targets.json
       - tools/native/build.mjs
       - tools/native/common.mjs
@@ -48,8 +51,8 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
       - name: Configure Windows compiler and SDK
@@ -67,7 +70,7 @@ jobs:
         run: rustup show
       - name: Restore native Cargo cache
         id: native-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -76,11 +79,10 @@ jobs:
             .native-cache/cargo/git
             .native-cache/msrv-target
             target
-          # Start clean after switching to CARGO_PROFILE_DEV_DEBUG=0 and removing
-          # .native-cache/msrv-target on non-representative platforms (linux-arm64, darwin-x64),
-          # so native-v4- fallback restores cannot drag back old debuginfo or obsolete MSRV outputs.
-          key: native-v5-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
-          restore-keys: native-v5-${{ matrix.platform }}-
+          # Start clean after adding build.rs, native/**, and vendor/** to the
+          # native Cargo cache key so C/FFI changes always rebuild cleanly.
+          key: native-v6-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs', 'native/**', 'vendor/**', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
+          restore-keys: native-v6-${{ matrix.platform }}-
       - name: Warm native Cargo dependency cache
         id: warm-build
         if: steps.native-cache.outputs.cache-hit != 'true'
@@ -91,7 +93,7 @@ jobs:
         run: node tools/ci/prune-cargo-cache.mjs --target target --target .native-cache/msrv-target --cargo-home ~/.cargo --cargo-home .native-cache/cargo
       - name: Save pruned Cargo cache
         if: github.ref_type != 'tag' && steps.native-cache.outputs.cache-hit != 'true' && steps.warm-build.outcome == 'success' && steps.prune-cache.outcome == 'success'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -100,4 +102,4 @@ jobs:
             .native-cache/cargo/git
             .native-cache/msrv-target
             target
-          key: native-v5-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}
+          key: native-v6-${{ matrix.platform }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'build.rs', 'native/**', 'vendor/**', 'packaging/native/targets.json', 'tools/native/build.mjs', 'tools/native/common.mjs', 'tools/native/linux-build.sh') }}

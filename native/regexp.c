@@ -53,7 +53,12 @@ void prts_re_free(void *ptr) { free(ptr); }
 int prts_re_exec(const uint8_t *bytecode, const uint16_t *text, int length,
                  int start, int *match_start, int *match_end,
                  int (*cancel)(void *), void *cancel_opaque) {
-    uint8_t *captures[510] = {0}; /* max 255 captures, including the full match */
+    /* max 255 captures (2 slots each) + max 255 quantifier/advance registers */
+    uint8_t *captures[2 * 255 + 255] = {0};
+    int alloc_count = lre_get_alloc_count(bytecode);
+    if (alloc_count < 2 || alloc_count > (int)(sizeof(captures) / sizeof(captures[0]))) {
+        return LRE_RET_BYTECODE_ERROR;
+    }
     RegexCall call = { stack_position(), cancel, cancel_opaque };
     int result = lre_exec(captures, bytecode, (const uint8_t *)text,
                           start, length, 1, &call);

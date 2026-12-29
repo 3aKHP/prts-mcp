@@ -6,8 +6,8 @@
 
 | 分支 / 版本线 | 当前状态 |
 | --- | --- |
-| 公开稳定版（`main`） | [`3.3.2`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.2)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
-| 主开发分支（`develop`） | `3.3.2-dev.0`（根目录原生 Rust Cargo 工程）。 |
+| 公开稳定版（`main`） | [`3.3.3`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.3)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
+| 主开发分支（`develop`） | `3.3.3-dev.0`（根目录原生 Rust Cargo 工程）。 |
 | `lts/2.8` | Python 与 TypeScript 2.8.x 长期维护线（最新补丁版本 `2.8.2`，功能基线 `2.8.1`，24 个工具）。 |
 | `lts/1.7` | Python 与 TypeScript 1.7.x 长期维护线（最新补丁版本 `1.7.3`，功能基线 `1.7.0`，32 个工具）。 |
 | LTS 维护截止日（EOL） | `lts/2.8` 与 `lts/1.7` 均维护至 **2027-07-02**。 |
@@ -22,6 +22,10 @@
   - `prts-mcp-ghcr`（Docker 镜像默认入口，3.2.2+ PyPI Wheel 启动桥同样调用该入口）：保留默认 `stdio`；设置 `PRTS_TRANSPORT=http` 切换为 HTTP。
   - `prtsctl`（3.2.2 新增）：提供管理子命令（`config`、`doctor`、`data`、`service`、`runtime`、`serve`、`completion`），无参数运行时仅输出帮助信息。
 - **仓库目录结构**：根目录包含 `Cargo.toml`、`src/`、`native/`、`vendor/`、`tests/`、`contracts/`、`tools/`、`packaging/` 与 `Dockerfile`。旧 Python 与 TypeScript 实现在 `lts/2.8` 与 `lts/1.7` 分支独立维护（见 [LTS 维护政策](docs/dev/LTS.md)）。源码许可证与第三方内容版权声明分别见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+
+## 3.3.3 — 原生正则、传输、同步与输入边界安全加固
+
+围绕 3.x 原生 Rust 服务端落地全链路安全与稳定性加固，保留 `HOST=0.0.0.0` 默认值、SQLite Schema 兼容性与冻结的 v2.8.1 工具契约（#410–#416）：将 `native/regexp.c` 捕获/寄存器缓冲区扩大至 QuickJS `libregexp` 完整的 765 槽位并补齐 `lre_get_alloc_count` 与 `c_int::MAX / 2` UTF-16 边界检查，修补 `vendor/quickjs-regexp/libunicode.c` 分配失败清理逻辑并同步更新 `SOURCE.json`；全量强制 JavaScript `MAX_SAFE_INTEGER` 工具整型上界、对齐 `read_activity.page` 非空语义并改为防溢出分页切片；修复 MediaWiki 立绘 LRU 缓存淘汰下标错位，收紧 Wiki 重定向、全链路读体超时/上限、XML 128 层嵌套深度与 `get_imageinfo` 返回标题核验；加固同步激活锁 RAII 租约、`GITHUB_MIRRORS` 合法源校验与脱敏告警、读体超时镜像回退（独立 `.part` 原子提交）、不可信/缺失 `datarev-*` 资产默认拒绝、先验清单再解 ZIP、游戏数据 ZIP 与 SQLite 128 MiB 解压上限与双端 `canonicalize` 立绘目录隔离；为 HTTP `/mcp` 增设 2 MiB 请求体上限、64 项 / 32 MiB 批处理上限、1,024 会话 LRU 上限（禁用空闲超时时仍生效）、RFC 6454 `Origin` 校验（HTTPS 反代服务浏览器客户端时须转发对外 `Host`/`X-Forwarded-Host` 与 `X-Forwarded-Proto`）及 Unix/Windows 控制面瞬态错误退避恢复；同时完成发布工作流 40 位 Action SHA 锁定、`rustup-init` `1.29.4` 与 `npm@11.21.0` 完整性校验、`native-v6-*` C/FFI 缓存键补齐与 Linux npm `libc: ['glibc']` 数组修正。
 
 ## 3.3.2 — 卫戍协议历史赛季归档、旧版 SSE/Ping 修复与失败重跑加固
 

@@ -44,7 +44,7 @@
 |------|--------|------|
 | `PRTS_DATA_SOURCE_REPO` | `3aKHP/arknights-data-pipeline` | 数据与图片自动同步的 GitHub 源仓库，格式为 `owner/repo`。去除首尾空白，空值按默认源处理；非法格式启动失败。仓库身份不区分大小写。自定义源使用独立数据目录，已有显式同步目录须为空或已绑定同一源；详见[自定义数据源](data-and-sync.md#自定义-github-数据源)。 |
 | `GITHUB_TOKEN` | 空 | GitHub Personal Access Token，用于提升 Release 列表查询限额。每页仅在首次请求 `https://api.github.com` 时发送，重定向、镜像及资产下载均不携带。值须为不含空白的可打印 ASCII 字符串。 |
-| `GITHUB_MIRRORS` | 空 | 逗号分隔的 GitHub 下载镜像前缀列表（例如 `https://ghproxy.net`）。直连原地址失败后会按顺序尝试 `<mirror>/<original_url>`（首尾空白与末尾斜杠会自动归一化）。 |
+| `GITHUB_MIRRORS` | 空 | 逗号分隔的 GitHub 下载镜像前缀列表（例如 `https://ghproxy.net`）。直连原地址失败后会按顺序尝试 `<mirror>/<original_url>`（首尾空白与末尾斜杠会自动归一化）。自 `3.3.3` 起仅接受显式带 `://` 权威段、不含内嵌凭据、反斜杠、查询参数或片段的 `https://<域名>[:端口][/<前缀>]` 镜像（不含 IP 字面量与 `localhost`），以及本机回环调试地址（`http://127.0.0.1`、`http://localhost`、`http://[::1]`）；不符合格式或含凭据的条目会被忽略并在 `stderr` 记录仅含序号与固定原因的脱敏告警（不回显输入内容）。 |
 | `PRTS_AUTO_SYNC_INTERVAL_SECONDS` | `3600` | 后台轮询检查 GitHub Release 更新的间隔秒数。有效范围为 `60..604800`（1 分钟至 7 天）；设为 `0` 时仅在服务启动时执行一次同步检查，关闭后续周期轮询；超出范围或非法值回退为默认值 `3600`。 |
 | `HTTP_PROXY` / `HTTPS_PROXY` | 未设置 | 数据同步与 PRTS Wiki 请求使用的 HTTP(S) 代理（同时支持小写 `http_proxy` / `https_proxy`）。 |
 | `ALL_PROXY` / `NO_PROXY` | 未设置 | 通用回退代理与免代理主机列表（同时支持小写形式）。注意：环境变量代理设置不会改变操作系统内核级路由或 TUN 虚拟网卡行为。 |
@@ -79,7 +79,7 @@
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `SESSION_IDLE_TIMEOUT_MS` | `86400000`（24 小时） | HTTP 有状态会话（legacy 模式）的最大空闲超时毫秒数；设为 `<= 0` 或非法值时禁用空闲会话自动清理。 |
+| `SESSION_IDLE_TIMEOUT_MS` | `86400000`（24 小时） | HTTP 有状态会话（legacy 模式）的最大空闲超时毫秒数；设为 `<= 0` 或非法值时禁用空闲会话自动清理（1,024 并发会话的 LRU 容量上限仍生效）。 |
 | `PRTS_DEBUG_TOKEN` | 未设置 | 访问 `/debug/cache` 与 `/debug/metrics` 诊断端点的必需 Bearer Token。未设置或请求头令牌不匹配时直接返回 `404 Not Found`（即默认关闭）。请勿将诊断端点暴露至公网，也不要将 Token 写入共享日志或客户端配置。 |
 | `PRTS_METRICS_ENABLED` | `false` | 必须设为精确的小写字符串 `true`（且已配置 `PRTS_DEBUG_TOKEN`）才会开启 `/debug/metrics`。返回的 JSON 遵循 Rust 指标结构（批准差异 `D-002`），仅包含聚合计数与内存指标，不记录用户查询参数、响应正文或会话 ID。 |
 

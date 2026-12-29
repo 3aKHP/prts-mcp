@@ -59,6 +59,26 @@ fn normalize_path(path: &str) -> Result<String, StoreError> {
 /// while bounding memory against malformed archives or ZIP bombs.
 pub(crate) const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Count actual decoder output even when the archive understates its size.
+pub(super) fn copy_bounded(
+    reader: impl Read,
+    output: &mut impl std::io::Write,
+    limit: u64,
+) -> std::io::Result<()> {
+    let bytes = std::io::copy(&mut reader.take(limit + 1), output)?;
+    if bytes > limit {
+        return Err(entry_too_large(limit));
+    }
+    Ok(())
+}
+
+fn entry_too_large(limit: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("Decompressed entry exceeds {limit}-byte limit"),
+    )
+}
+
 fn normalize_zip_member_name(name: &str) -> Result<String, StoreError> {
     if name.contains('\0') {
         return Err(StoreError::UnsafePath(name.to_string()));
@@ -406,6 +426,21 @@ pub struct ZipStore {
 }
 
 impl ZipStore {
+    pub(crate) fn check_entry_size(size: u64) -> std::io::Result<()> {
+        if size > MAX_ZIP_ENTRY_BYTES {
+            return Err(entry_too_large(MAX_ZIP_ENTRY_BYTES));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_entry(
+        entry: zip::read::ZipFile<'_, std::fs::File>,
+        output: &mut impl std::io::Write,
+    ) -> std::io::Result<()> {
+        Self::check_entry_size(entry.size())?;
+        copy_bounded(entry, output, MAX_ZIP_ENTRY_BYTES)
+    }
+
     pub(crate) fn uses_database(&self) -> bool {
         self.database.is_some() || super::sqlite::is_database(&self.zip_path)
     }
@@ -505,17 +540,17 @@ impl JsonStore for ZipStore {
                 message: e.to_string(),
             });
         }
-        let text = self.with_archive(|archive| {
-            let mut entry = archive
+        let bytes = self.with_archive(|archive| {
+            let entry = archive
                 .by_name(&inner)
                 .map_err(|_| StoreError::ZipEntryNotFound(path.to_string()))?;
-            let mut text = String::new();
-            entry.read_to_string(&mut text).map_err(StoreError::Io)?;
-            Ok(text)
+            let mut bytes = Vec::new();
+            Self::copy_entry(entry, &mut bytes)?;
+            Ok(bytes)
         })?;
         // Only ZIP access needs serialization. Independent chapter JSON can
         // parse concurrently without retaining the archive mutex.
-        serde_json::from_str(&text).map_err(|e| StoreError::BadJson {
+        serde_json::from_slice(&bytes).map_err(|e| StoreError::BadJson {
             path: path.to_string(),
             message: e.to_string(),
         })
@@ -928,6 +963,23 @@ mod tests {
         assert!(err.to_string().contains("Duplicate ZIP entry"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompression_stops_at_one_byte_over_the_limit() {
+        use flate2::read::{ZlibDecoder, ZlibEncoder};
+        for size in [64, 65, 4096] {
+            let compressed =
+                ZlibEncoder::new(std::io::repeat(0).take(size), flate2::Compression::fast());
+            let mut output = Vec::new();
+            let result = copy_bounded(ZlibDecoder::new(compressed), &mut output, 64);
+            assert_eq!(output.len() as u64, size.min(65));
+            if size == 64 {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            }
+        }
     }
 
     #[test]

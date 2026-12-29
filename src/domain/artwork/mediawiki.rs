@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::format::{normalized_artwork_form_name, render_list, BASE_ILLUST_LABELS};
 use crate::wiki::client::WikiTransport;
-use crate::wiki::images_api::{get_imageinfo, list_allimages};
+use crate::wiki::images_api::{get_imageinfo, is_single_image_title, list_allimages};
 use crate::wiki::page::get_template_data;
 use crate::wiki::page::WikiError;
 
@@ -77,12 +77,20 @@ impl LruCache {
         self.total += data.len();
         self.entries.push_back((key.clone(), data));
         self.index.insert(key, self.entries.len() - 1);
-        while self.total > self.max_bytes && !self.entries.is_empty() {
+        let mut evicted = 0;
+        while self.total > self.max_bytes {
             let Some((oldest_key, oldest)) = self.entries.pop_front() else {
                 break;
             };
             self.index.remove(&oldest_key);
             self.total -= oldest.len();
+            evicted += 1;
+        }
+        // Every survivor shifted by the same number of front removals.
+        if evicted != 0 {
+            for pos in self.index.values_mut() {
+                *pos -= evicted;
+            }
         }
     }
 }
@@ -168,7 +176,7 @@ fn mediawiki_fashion_label(rest: &str, charinfo: &Value) -> String {
 }
 
 pub fn label_from_filename(filename: &str, charinfo: &Value) -> Option<String> {
-    if !filename.ends_with(".png") {
+    if !is_single_image_title(filename) || !filename.ends_with(".png") {
         return None;
     }
     let base = &filename[..filename.len() - 4];
@@ -444,21 +452,59 @@ mod tests {
         assert!(!artwork_belongs_to_operator("随便.png", "阿米娅"));
     }
 
+    #[tokio::test]
+    async fn multi_title_tokens_fail_before_lookup() {
+        let transport = crate::wiki::search::tests::FakeTransport::new(vec![]);
+        for id in [
+            "立绘_阿米娅_1|File:Other.png|x.png",
+            "立绘_阿米娅_1\x1fFile:Other.png",
+            "立绘_阿米娅_1\n.png",
+            "立绘_阿米娅_1\x7f.png",
+        ] {
+            assert!(!artwork_belongs_to_operator(id, "阿米娅"));
+            assert!(matches!(
+                get_artwork_mediawiki(&transport, "阿米娅", id, None, true).await,
+                ArtworkOutcome::Message(message) if message.contains("不属于干员")
+            ));
+        }
+        assert!(transport.calls.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn lru_eviction_order() {
         let mut cache = LruCache::with_limit(250);
-        cache.put("a".into(), vec![0u8; 100]);
-        cache.put("b".into(), vec![0u8; 100]);
-        cache.get("a"); // a is now most recent
-        cache.put("c".into(), vec![0u8; 100]); // evicts b (oldest)
-        assert!(cache.get("b").is_none());
-        assert!(cache.get("a").is_some());
-        assert!(cache.get("c").is_some());
-        assert_eq!(cache.total, 300 - 100);
+        cache.put("a".into(), vec![1; 100]);
+        cache.put("b".into(), vec![2; 90]);
+        assert_eq!(cache.get("a"), Some(vec![1; 100]));
+        cache.put("c".into(), vec![3; 80]); // evicts b (oldest)
+        assert_eq!(cache.get("b"), None);
+        assert_eq!(cache.get("a"), Some(vec![1; 100]));
+        assert_eq!(cache.get("c"), Some(vec![3; 80]));
+        assert_eq!(cache.total_bytes(), 180);
         // An oversized insertion evicts everything older, then itself.
-        cache.put("big".into(), vec![0u8; 400]);
-        assert!(cache.get("a").is_none());
-        assert!(cache.get("c").is_none());
-        assert_eq!(cache.total, 0);
+        cache.put("big".into(), vec![4; 400]);
+        assert_eq!(cache.get("a"), None);
+        assert_eq!(cache.get("c"), None);
+        assert_eq!(cache.get("big"), None);
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn lru_replacement_after_multiple_evictions() {
+        let mut cache = LruCache::with_limit(10);
+        cache.put("a".into(), vec![1]);
+        cache.put("b".into(), vec![2; 2]);
+        cache.put("c".into(), vec![3; 3]);
+        cache.put("d".into(), vec![4; 4]);
+        cache.put("e".into(), vec![5; 3]);
+        assert_eq!(cache.get("a"), None);
+        assert_eq!(cache.get("b"), None);
+        assert_eq!(cache.total_bytes(), 10);
+        cache.put("d".into(), vec![6; 2]);
+        assert_eq!(cache.get("c"), Some(vec![3; 3]));
+        assert_eq!(cache.get("d"), Some(vec![6; 2]));
+        assert_eq!(cache.get("e"), Some(vec![5; 3]));
+        assert_eq!(cache.total_bytes(), 8);
+        assert_eq!(cache.len(), 3);
     }
 }
