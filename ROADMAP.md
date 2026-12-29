@@ -2,7 +2,14 @@
 
 [简体中文](ROADMAP.zh-CN.md)
 
-The current public stable release is `3.3.3`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.3.4-dev.0`).
+The current public stable release is `3.3.3`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.4.0-dev.0`).
+
+## 3.4.0 (In Development) — Non-Operator Artwork Integration & Internal Architecture Hardening
+
+Active `develop` theme combining internal architecture cleanup with a major artwork expansion while preserving 3.x zero-configuration upgrades:
+
+- **Internal architecture, concurrency & reliability foundation**: decouple cross-layer/circular module dependencies via `src/contracts/`, unify production SHA-256 on `ring`, harden JSON-backend cancellation/blocking isolation and async local artwork reads, optimize story cache identity and SQLite query predicates, and close deferred `3.3.3` review follow-ups.
+- **Non-operator artwork assets (CG & NPC portraits)**: integrate non-operator visual assets into the AKDP pipeline and PRTS-MCP artwork surface without disrupting existing `operator_artwork` contracts or legacy `images-*` consumers (cross-repo contract and ADR designed ahead of implementation).
 
 ## 3.3.3 — Native Regex, Transport, Sync & Input-Boundary Security Hardening
 
