@@ -3,7 +3,7 @@ use super::{
     database_io as io, database_manifest::DatabaseManifest, discovery, transport::Transport,
 };
 use crate::{
-    config::{DataSource, RuntimeConfig, ValidationMode},
+    config::{DataSource, ValidationMode},
     storage::database,
 };
 use std::{fs::OpenOptions, path::Path, sync::Arc, time::Duration};
@@ -166,47 +166,4 @@ fn prepare(
         return Ok(Prepared::Ready(true));
     }
     Ok(Prepared::Download)
-}
-
-pub fn start(config: Arc<RuntimeConfig>, transport: Arc<dyn Transport>) {
-    if config.data_backend != crate::config::DataBackend::Sqlite {
-        return;
-    }
-    if config.custom_database.is_some() {
-        crate::log_info("PRTS_DATA_DB is set; game database auto-sync disabled.");
-        return;
-    }
-    tokio::spawn(async move {
-        loop {
-            for delay in [0, 30_000, 120_000, 600_000] {
-                if delay > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                }
-                match sync_with_source(
-                    transport.as_ref(),
-                    &config.database_dir,
-                    config.validation_mode,
-                    &config.data_source,
-                )
-                .await
-                {
-                    Ok(updated) => {
-                        crate::log_info(if updated {
-                            "SQLite dataset updated."
-                        } else {
-                            "SQLite dataset is up to date."
-                        });
-                        break;
-                    }
-                    Err(error) => crate::log_warn(&format!(
-                        "SQLite sync failed; keeping cached/bundled data: {error}"
-                    )),
-                }
-            }
-            if config.auto_sync_interval_ms == 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(config.auto_sync_interval_ms)).await;
-        }
-    });
 }

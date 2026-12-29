@@ -857,7 +857,7 @@ mod projection_tests {
             writer.finish().unwrap();
         }
         let store = ZipStore::new(&zip_path);
-        for extreme_page in [i64::MAX, crate::tools::zodish::MAX_SAFE_INTEGER] {
+        for extreme_page in [i64::MAX, crate::text::js_compat::MAX_SAFE_INTEGER] {
             let res = read_activity_from_store(&store, "act_test", true, Some(extreme_page), 5)
                 .expect("must not error or wrap");
             assert!(

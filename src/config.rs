@@ -5,10 +5,13 @@
 //! not exist here — dynamic generation-pointer resolution lives in
 //! `app::DataState`, and `config` stays free of downstream imports.
 
+use self::sync::{parse_mirrors, resolve_auto_sync_interval_ms, GitHubToken};
+use crate::contracts::output::{parse_channel, OutputChannel};
 use std::path::{Path, PathBuf};
 
 pub mod data_source;
 pub mod network;
+pub mod sync;
 pub use data_source::DataSource;
 
 pub const DEFAULT_MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -20,10 +23,6 @@ pub fn parse_max_image_bytes(raw: &str) -> Result<usize, String> {
         .filter(|n| *n > 0 && raw.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(|| "PRTS_MAX_IMAGE_BYTES must be a positive integer byte count".into())
 }
-
-use crate::sync::scheduler::resolve_auto_sync_interval_ms;
-use crate::sync::transport::{parse_mirrors, GitHubToken};
-use crate::tools::output::OutputChannel;
 
 /// Files whose presence marks an excel dataset "complete" (config.ts
 /// REQUIRED_OPERATOR_FILES). Existence only — content checks belong to readers.
@@ -466,9 +465,7 @@ impl RuntimeConfig {
                 None => Some(86_400_000.0),
                 Some(raw) => parse_session_idle_timeout(&raw),
             },
-            output_channel: crate::tools::output::parse_channel(
-                lookup("PRTS_OUTPUT_CHANNEL").as_deref(),
-            ),
+            output_channel: parse_channel(lookup("PRTS_OUTPUT_CHANNEL").as_deref()),
             host: lookup("HOST").unwrap_or_else(|| "0.0.0.0".to_string()),
             port_raw: lookup("PORT"),
             debug_token: lookup("PRTS_DEBUG_TOKEN").filter(|t| !t.is_empty()),

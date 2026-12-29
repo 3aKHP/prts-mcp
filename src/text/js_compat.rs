@@ -8,6 +8,9 @@
 
 use std::cmp::Ordering;
 
+/// JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), matching Zod 4 `z.number().int()` safe-integer bounds.
+pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
 /// ICU (en-US root) collation order for printable ASCII, derived by pairwise
 /// probing the oracle's node — `String.prototype.localeCompare` with no
 /// arguments. The stageEnemy count tie-break uses this order, which differs

@@ -6,57 +6,7 @@
 
 use serde_json::{json, Map, Value};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutputChannel {
-    Content,
-    Structured,
-    Both,
-}
-
-impl OutputChannel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            OutputChannel::Content => "content",
-            OutputChannel::Structured => "structured",
-            OutputChannel::Both => "both",
-        }
-    }
-}
-
-/// parseChannel: trim + lowercase against the closed set; anything else
-/// (including the empty string) falls back to content. The Chinese warning
-/// mirrors the oracle verbatim for stderr parity.
-pub fn parse_channel(raw: Option<&str>) -> OutputChannel {
-    parse_channel_with(raw, "PRTS_OUTPUT_CHANNEL", &mut |message| {
-        eprintln!("{message}");
-    })
-}
-
-pub fn parse_channel_with(
-    raw: Option<&str>,
-    source: &str,
-    warn: &mut dyn FnMut(&str),
-) -> OutputChannel {
-    let Some(raw) = raw else {
-        return OutputChannel::Content;
-    };
-    if raw.is_empty() {
-        return OutputChannel::Content;
-    }
-    let value = raw.trim().to_lowercase();
-    match value.as_str() {
-        "content" => OutputChannel::Content,
-        "structured" => OutputChannel::Structured,
-        "both" => OutputChannel::Both,
-        _ => {
-            warn(&format!(
-                "{source}={} 不合法（可选 content/structured/both），回退到 content。",
-                serde_json::to_string(raw).unwrap_or_default()
-            ));
-            OutputChannel::Content
-        }
-    }
-}
+pub use crate::contracts::output::{parse_channel, parse_channel_with, OutputChannel};
 
 /// A tool result before channel wrapping: full Markdown, optional structured
 /// payload, optional explicit summary override, isError flag, and the
@@ -234,12 +184,6 @@ fn summarize(data: &Value, summary: Option<&str>) -> String {
     "（结构化结果详见 structuredContent）".to_string()
 }
 
-/// Wrapped CallToolResult JSON object.
-#[allow(dead_code)]
-pub fn render_result(outcome: &ToolOutcome, channel: OutputChannel) -> Value {
-    outcome.render(channel)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,15 +264,15 @@ mod tests {
     #[test]
     fn channel_wrapping_shapes() {
         let outcome = ToolOutcome::structured("# MD", json!({"total": 4}));
-        let content = render_result(&outcome, OutputChannel::Content);
+        let content = outcome.render(OutputChannel::Content);
         assert_eq!(content["content"][0]["text"], "# MD");
         assert!(content.get("structuredContent").is_none());
 
-        let both = render_result(&outcome, OutputChannel::Both);
+        let both = outcome.render(OutputChannel::Both);
         assert_eq!(both["content"][0]["text"], "# MD");
         assert_eq!(both["structuredContent"]["total"], 4);
 
-        let structured = render_result(&outcome, OutputChannel::Structured);
+        let structured = outcome.render(OutputChannel::Structured);
         assert_eq!(
             structured["content"][0]["text"],
             "（结构化结果共 4 条，详见 structuredContent）"

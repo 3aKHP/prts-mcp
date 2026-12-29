@@ -1,1 +1,3 @@
-//! Shared AKDP/image metadata types with no business dependencies. P0 skeleton.
+//! Shared contracts with no business dependencies.
+
+pub mod output;

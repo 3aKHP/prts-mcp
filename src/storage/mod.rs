@@ -1,4 +1,4 @@
-//! Directory/ZIP/fallback stores, generation pointers, snapshots.
+//! Directory/ZIP stores, generation pointers, snapshots.
 
 pub(crate) mod block_filters;
 pub mod database;
@@ -15,8 +15,7 @@ pub(crate) mod validation;
 
 pub use generation::{activated_pair, activated_root, excel_path_of, gamedata_pair_path_for_read};
 pub use store::{
-    write_zip_entries, DirectoryStore, FallbackStore, JsonStore, StoreError, ZipDirectoryBackend,
-    ZipStore,
+    write_zip_entries, DirectoryStore, JsonStore, StoreError, ZipDirectoryBackend, ZipStore,
 };
 
 pub(crate) mod digest;

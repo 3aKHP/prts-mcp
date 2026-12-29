@@ -234,7 +234,7 @@ pub fn list_stages(app: &AppHandle, arguments: &Value) -> DispatchResult {
         return invalid_args("list_stages", joined);
     }
     let view = app.snapshot();
-    DispatchResult::Outcome(stage::list_stages(
+    match stage::list_stages(
         &view,
         &app.excel_path(),
         &stage::ListingArgs {
@@ -243,7 +243,10 @@ pub fn list_stages(app: &AppHandle, arguments: &Value) -> DispatchResult {
             limit,
             offset,
         },
-    ))
+    ) {
+        Ok((markdown, data)) => DispatchResult::Outcome(ToolOutcome::structured(markdown, data)),
+        Err(text) => DispatchResult::Outcome(ToolOutcome::text(text)),
+    }
 }
 
 pub fn get_stage_info(app: &AppHandle, arguments: &Value) -> DispatchResult {

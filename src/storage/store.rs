@@ -1,9 +1,4 @@
 //! JSON store abstraction — port of the TS stores.ts read path.
-//!
-//! Three stores with the oracle's exact selection semantics: DirectoryStore
-//! (filesystem), ZipStore (single zip, lazily opened), FallbackStore (primary
-//! entry wins; a primary entry that exists but fails to parse is an error and
-//! never silently falls back).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -21,8 +16,6 @@ pub enum StoreError {
     NotFound(String),
     #[error("Dataset zip entry not found: {0}")]
     ZipEntryNotFound(String),
-    #[error("Dataset file not found in fallback chain: {0}")]
-    FallbackNotFound(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("JSON parse failure in {path}: {message}")]
@@ -557,39 +550,6 @@ impl JsonStore for ZipStore {
     }
 }
 
-pub struct FallbackStore {
-    primary: Box<dyn JsonStore>,
-    fallback: Box<dyn JsonStore>,
-}
-
-impl FallbackStore {
-    pub fn new(primary: Box<dyn JsonStore>, fallback: Box<dyn JsonStore>) -> Self {
-        Self { primary, fallback }
-    }
-
-    fn store_for(&self, path: &str) -> Result<&dyn JsonStore, StoreError> {
-        if self.primary.exists(path)? {
-            return Ok(self.primary.as_ref());
-        }
-        if self.fallback.exists(path)? {
-            return Ok(self.fallback.as_ref());
-        }
-        Err(StoreError::FallbackNotFound(path.to_string()))
-    }
-}
-
-impl JsonStore for FallbackStore {
-    fn exists(&self, path: &str) -> Result<bool, StoreError> {
-        Ok(self.primary.exists(path)? || self.fallback.exists(path)?)
-    }
-
-    fn read_json(&self, path: &str) -> Result<Value, StoreError> {
-        // A primary entry that exists but holds bad JSON errors here — the
-        // fallback is only consulted when the primary entry is absent.
-        self.store_for(path)?.read_json(path)
-    }
-}
-
 /// Zip builder used by tests and fixtures (mirrors AdmZip addFile/writeZip).
 pub fn write_zip_entries(zip_path: &Path, entries: &[(&str, &[u8])]) -> std::io::Result<()> {
     if let Some(parent) = zip_path.parent() {
@@ -719,41 +679,6 @@ mod tests {
         let store = ZipStore::new("/tmp/definitely-not-here-9x.zip");
         assert!(!store.exists("a.json").unwrap());
         assert!(store.read_json("a.json").is_err());
-    }
-
-    #[test]
-    fn fallback_prefers_primary_and_never_masks_bad_json() {
-        let (dir, _zip) = zip_fixture("fallback");
-        let primary = dir.join("primary");
-        let fallback = dir.join("fallback");
-        std::fs::create_dir_all(primary.join("zh_CN/gamedata/excel")).unwrap();
-        std::fs::create_dir_all(fallback.join("zh_CN/gamedata/excel")).unwrap();
-        let rel = "zh_CN/gamedata/excel/sample.json";
-        std::fs::write(primary.join(rel), r#"{"source":"primary"}"#).unwrap();
-        std::fs::write(fallback.join(rel), r#"{"source":"fallback"}"#).unwrap();
-        let store = FallbackStore::new(
-            Box::new(DirectoryStore::new(&primary)),
-            Box::new(DirectoryStore::new(&fallback)),
-        );
-        assert_eq!(store.read_json(rel).unwrap()["source"], "primary");
-
-        // Primary entry present but bad JSON → error, not silent fallback.
-        std::fs::write(primary.join(rel), "{broken").unwrap();
-        assert!(matches!(
-            store.read_json(rel),
-            Err(StoreError::BadJson { .. })
-        ));
-
-        // Primary entry removed → fallback serves it.
-        std::fs::remove_file(primary.join(rel)).unwrap();
-        assert_eq!(store.read_json(rel).unwrap()["source"], "fallback");
-
-        // Missing in both → fallback-chain wording.
-        assert!(matches!(
-            store.read_json("zh_CN/none.json"),
-            Err(StoreError::FallbackNotFound(_))
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
