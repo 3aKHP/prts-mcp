@@ -6,6 +6,8 @@
 
 2.8.1 基线时的原始分语言更新日志可在 [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) 查看（[Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)），1.7.1 与 1.7.2 的维护记录来自已发布的 [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) 与 [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) 标签。
 
+## [Unreleased]
+
 ## [3.3.3] - 2026-12-29
 
 **原生正则、传输、同步与输入边界安全加固**：加固原生 C FFI 正则寄存器分配与内置 Unicode 分配失败清理；全量强制工具整型参数 JavaScript 安全整数边界与安全分页切片；修复 MediaWiki 立绘 LRU 缓存淘汰索引错位并收紧 Wiki 重定向、响应体上限、XML 嵌套深度与返回文件名核验；加固同步激活锁租约、镜像格式校验与读体回退、先验清单再解 ZIP、游戏数据解压上限、不可信/缺失修订资产默认拒绝与规范化立绘目录隔离；为 HTTP `/mcp` 增设 JSON-RPC 批量与会话上限、RFC 6454 `Origin` 校验及控制面瞬态 accept 退避恢复；并强化发布流水线供应链 SHA 锁定与原生 Cargo 缓存失效键。保留 `HOST=0.0.0.0` 默认值、SQLite Schema 兼容性与冻结的 v2.8.1 工具契约。**升级注意**：`GITHUB_MIRRORS` 现仅接受不含凭据、反斜杠、查询参数或片段的 `https://<域名>[:端口][/<前缀>]` 及本机回环 `http://` 镜像（不支持条目将被忽略并在 `stderr` 输出仅含序号的脱敏告警）；在 `/mcp` 前置 HTTPS 终止反向代理服务浏览器客户端时，须在代理层转发对外 `Host`/`X-Forwarded-Host` 与 `X-Forwarded-Proto: https`（并覆盖客户端伪造的 `X-Forwarded-*` 请求头）；Legacy 有状态会话的 1,024 并发 LRU 容量上限即使在 `SESSION_IDLE_TIMEOUT_MS <= 0` 时依然生效。
