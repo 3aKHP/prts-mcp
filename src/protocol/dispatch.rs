@@ -486,26 +486,17 @@ pub async fn handle_stdio_message(
     app: &AppHandle,
     tools: &[ToolEntry],
 ) -> Option<Value> {
-    if envelope::validate_request_id(message).is_err()
-        || message
-            .pointer("/params/_meta")
-            .is_some_and(|meta| !meta.is_object())
-    {
-        // SDK 2.0.0 `ReadBuffer.deserializeMessage` rejects invalid JSON-RPC
-        // request IDs and non-object `params._meta` frames, and
-        // `StdioServerTransport` stays silent without writing a response.
+    if validate_modern_jsonrpc_shape(message).is_err() {
+        // SDK 2.0.0 `ReadBuffer.deserializeMessage` validates shared JSON-RPC
+        // fields (request ID, `jsonrpc`, `method`, allowed keys, object
+        // `params`/`params._meta`, `progressToken`, `related-task`) before
+        // era selection, and `StdioServerTransport` stays silent on failure.
         return None;
     }
     // Once a legacy `initialize` handshake has succeeded, the stdio connection
     // stays pinned to the legacy codec and must not apply modern-only envelope
     // validation to subsequent messages carrying `_meta` protocol claims.
     if !state.legacy_initialized && jsonrpc::has_modern_envelope(message) {
-        if validate_modern_jsonrpc_shape(message).is_err() {
-            // Malformed JSON-RPC frames (e.g. non-object `params`, extra
-            // top-level keys, invalid `progressToken`) fail stdio
-            // deserialization silently instead of returning an HTTP `-32600`.
-            return None;
-        }
         if let Err(error) = validate_modern_request(message, None) {
             return (!jsonrpc::is_notification(message)).then_some(error);
         }
@@ -899,6 +890,30 @@ mod tests {
             listed.get("result").is_some(),
             "expected legacy tools/list result: {listed}"
         );
+
+        // Shared JSON-RPC RequestMetaSchema validation still runs before era
+        // selection, so an invalid `progressToken` never dispatches a tool even
+        // on an established legacy stdio connection.
+        let tools = vec![ToolEntry {
+            name: "test",
+            declaration: json!({}),
+            dispatch: |_, _| panic!("malformed progressToken must not invoke tool handler"),
+        }];
+        let mut bad_progress = request(json!({
+            ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+            "progressToken": false
+        }));
+        bad_progress["method"] = json!("tools/call");
+        bad_progress["params"]["name"] = json!("test");
+        assert!(handle_stdio_message(
+            &mut state,
+            &bad_progress,
+            OutputChannel::Content,
+            &app,
+            &tools
+        )
+        .await
+        .is_none());
     }
 
     #[tokio::test]

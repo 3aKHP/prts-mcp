@@ -1016,6 +1016,15 @@ async fn dispatch_session(
     channel: OutputChannel,
     body: &Value,
 ) -> Response {
+    if let Some(items) = body.as_array() {
+        for message in items {
+            if message.is_object() && jsonrpc::is_notification(message) {
+                if let Err(error) = dispatch::validate_modern_jsonrpc_shape(message) {
+                    return json_response(StatusCode::BAD_REQUEST, error);
+                }
+            }
+        }
+    }
     let mut responses = ResponseBuffer::new(body.is_array());
     for message in messages_of(body) {
         let response = if message.is_object() {
@@ -2046,6 +2055,21 @@ mod tests {
         assert_eq!(sse.matches("event: message\n").count(), 1);
         assert!(sse.contains("\"id\":5"));
         assert!(!sse.contains("\"id\":null"));
+
+        // Malformed notification later in a legacy batch must reject the batch
+        // before any preceding `tools/call` executes.
+        let mut legacy_headers = post_headers();
+        legacy_headers.insert("mcp-session-id", session_id.parse().unwrap());
+        legacy_headers.insert("mcp-protocol-version", "2025-03-26".parse().unwrap());
+        let bad_notif_batch = json!([
+            {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"test","arguments":{}}},
+            {"jsonrpc":"2.0","method":"initialize","params":[]}
+        ]);
+        let response = post(&shared, legacy_headers, &bad_notif_batch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["id"], Value::Null);
 
         // ID-less initialize without a session must not create an orphan session.
         let before = shared.sessions.observations().await.len();
