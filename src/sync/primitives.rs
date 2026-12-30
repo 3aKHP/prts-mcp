@@ -26,7 +26,11 @@ fn uuid_nodash() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-fn stage_atomic_write_json(path: &Path, data: &Value) -> Result<PathBuf, SyncError> {
+fn stage_atomic_write_json(
+    path: &Path,
+    data: &Value,
+    create_parent: bool,
+) -> Result<PathBuf, SyncError> {
     let tmp = path.with_file_name(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -34,8 +38,10 @@ fn stage_atomic_write_json(path: &Path, data: &Value) -> Result<PathBuf, SyncErr
             .unwrap_or_default(),
         uuid_nodash()
     ));
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if create_parent {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
     let bytes = serde_json::to_vec_pretty(data).map_err(|e| SyncError::message(e.to_string()))?;
     let result = (|| {
@@ -56,7 +62,7 @@ fn stage_atomic_write_json(path: &Path, data: &Value) -> Result<PathBuf, SyncErr
 /// file. Byte shape matches the oracle: `JSON.stringify(data, null, 2)` with
 /// no trailing newline, tmp name `.<basename>.<uuid-nodash>.tmp`.
 pub fn atomic_write_json(path: &Path, data: &Value) -> Result<(), SyncError> {
-    let tmp = stage_atomic_write_json(path, data)?;
+    let tmp = stage_atomic_write_json(path, data, true)?;
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(SyncError::Io(err));
@@ -126,6 +132,18 @@ pub(super) async fn stage_atomic_write_json_async_with_hook<F>(
 where
     F: FnOnce() + Send + 'static,
 {
+    stage_atomic_write_json_async_inner(path, data, true, after_stage).await
+}
+
+async fn stage_atomic_write_json_async_inner<F>(
+    path: PathBuf,
+    data: Value,
+    create_parent: bool,
+    after_stage: F,
+) -> Result<StagedJsonFile, SyncError>
+where
+    F: FnOnce() + Send + 'static,
+{
     let state = std::sync::Arc::new(std::sync::Mutex::new(AsyncStageState::Pending));
     let mut guard = AsyncStageGuard {
         state: std::sync::Arc::clone(&state),
@@ -134,7 +152,13 @@ where
     let stage_path = path.clone();
     let worker_state = std::sync::Arc::clone(&state);
     let tmp = tokio::task::spawn_blocking(move || {
-        let tmp = stage_atomic_write_json(&stage_path, &data)?;
+        if matches!(
+            *worker_state.lock().expect("async stage lock"),
+            AsyncStageState::Cancelled
+        ) {
+            return Err(SyncError::message("atomic_write_json cancelled"));
+        }
+        let tmp = stage_atomic_write_json(&stage_path, &data, create_parent)?;
         after_stage();
         let mut s = worker_state.lock().expect("async stage lock");
         match *s {
@@ -167,7 +191,7 @@ pub(crate) async fn stage_atomic_write_json_async(
     path: PathBuf,
     data: Value,
 ) -> Result<StagedJsonFile, SyncError> {
-    stage_atomic_write_json_async_with_hook(path, data, || {}).await
+    stage_atomic_write_json_async_inner(path, data, true, || {}).await
 }
 
 /// Async wrapper keeping synchronous temp-file write + `file.sync_all()` off
@@ -178,6 +202,18 @@ pub(crate) async fn stage_atomic_write_json_async(
 /// cleaned up automatically.
 pub(crate) async fn atomic_write_json_async(path: PathBuf, data: Value) -> Result<(), SyncError> {
     stage_atomic_write_json_async(path, data).await?.commit()
+}
+
+/// Variant for already-created staging directories: never calls `create_dir_all`,
+/// so a cancelled detached worker cannot recreate a staging directory after the
+/// caller's cleanup guard removed it.
+pub(crate) async fn atomic_write_json_existing_dir_async(
+    path: PathBuf,
+    data: Value,
+) -> Result<(), SyncError> {
+    stage_atomic_write_json_async_inner(path, data, false, || {})
+        .await?
+        .commit()
 }
 
 /// Delete non-kept entries older than the retention window (best-effort).

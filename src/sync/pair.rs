@@ -260,7 +260,12 @@ async fn extract_and_activate(
     struct UnpublishedDirGuard(Option<PathBuf>);
     impl Drop for UnpublishedDirGuard {
         fn drop(&mut self) {
-            if let Some(dir) = self.0.take() {
+            let Some(dir) = self.0.take() else { return };
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(dir);
+                });
+            } else {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }

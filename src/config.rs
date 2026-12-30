@@ -121,10 +121,10 @@ pub struct RuntimeConfig {
     pub github_token: Option<GitHubToken>,
     /// GITHUB_MIRRORS parsed at startup.
     pub github_mirrors: Vec<String>,
-    /// Strict pre-normalization validation error (e.g. slash-only `"///"`),
-    /// checked by management commands without altering startup `parse_mirrors`
-    /// or triggering reload diffs across equivalent trailing-slash spellings.
-    pub(crate) github_mirrors_raw_error: Option<String>,
+    /// Pre-normalization mirror entries (preserving nonempty slash-only tokens
+    /// such as `"///"`) used for strict management validation and redacted CLI
+    /// warnings without altering legacy `parse_mirrors` startup compatibility.
+    pub(crate) github_mirrors_raw: Vec<String>,
     /// SESSION_IDLE_TIMEOUT_MS: None disables idle eviction (`<= 0` sentinel);
     /// unset defaults to 24h. Fractional seconds are legal (positive finite
     /// decimal), so this stays f64.
@@ -349,10 +349,7 @@ impl RuntimeConfig {
         {
             return Err("配置值无效: PRTS_CONTROL_ENDPOINT".into());
         }
-        if let Some(error) = &self.github_mirrors_raw_error {
-            return Err(error.clone());
-        }
-        sync::validate_mirrors(&self.github_mirrors)
+        sync::validate_mirrors(&self.github_mirrors_raw)
     }
 
     pub fn from_env() -> Self {
@@ -492,10 +489,9 @@ impl RuntimeConfig {
                 .map(|t| t.parse())
                 .transpose()?,
             github_mirrors: parse_mirrors(lookup("GITHUB_MIRRORS").as_deref().unwrap_or("")),
-            github_mirrors_raw_error: sync::validate_mirrors_raw(
+            github_mirrors_raw: sync::parse_mirrors_strict(
                 lookup("GITHUB_MIRRORS").as_deref().unwrap_or(""),
-            )
-            .err(),
+            ),
             session_idle_timeout_ms: match lookup("SESSION_IDLE_TIMEOUT_MS") {
                 None => Some(86_400_000.0),
                 Some(raw) => parse_session_idle_timeout(&raw),

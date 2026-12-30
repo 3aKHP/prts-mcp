@@ -74,12 +74,11 @@ pub fn parse_mirrors(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Strict validation of a raw `GITHUB_MIRRORS` string before destructive
-/// trailing-slash normalization: nonempty slash-only entries such as `"///"`
-/// are preserved and rejected instead of silently vanishing.
-pub(crate) fn validate_mirrors_raw(raw: &str) -> Result<(), String> {
-    let entries: Vec<String> = raw
-        .split(',')
+/// Parse raw `GITHUB_MIRRORS` entries while preserving nonempty slash-only
+/// entries such as `"///"` so strict validation and redacted startup/CLI
+/// warnings report them instead of silently dropping them.
+pub(crate) fn parse_mirrors_strict(raw: &str) -> Vec<String> {
+    raw.split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
         .map(|entry| {
@@ -90,8 +89,14 @@ pub(crate) fn validate_mirrors_raw(raw: &str) -> Result<(), String> {
                 stripped.to_string()
             }
         })
-        .collect();
-    validate_mirrors(&entries)
+        .collect()
+}
+
+/// Strict validation of a raw `GITHUB_MIRRORS` string before destructive
+/// trailing-slash normalization: nonempty slash-only entries such as `"///"`
+/// are preserved and rejected instead of silently vanishing.
+pub(crate) fn validate_mirrors_raw(raw: &str) -> Result<(), String> {
+    validate_mirrors(&parse_mirrors_strict(raw))
 }
 
 pub(crate) fn loopback_http(url: &Url) -> bool {

@@ -330,8 +330,9 @@ fn execute(cli: &Cli) -> Result<(Option<Value>, i32), error::Failure> {
         Command::Config {
             command: ConfigCommand::Show { .. },
         } => {
-            let (_, warnings) =
-                crate::config::sync::filter_supported_mirrors(loaded.config.github_mirrors.clone());
+            let (_, warnings) = crate::config::sync::filter_supported_mirrors(
+                loaded.config.github_mirrors_raw.clone(),
+            );
             for warning in warnings {
                 crate::log_warn(&warning);
             }

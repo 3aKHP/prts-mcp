@@ -88,6 +88,7 @@ impl Configuration {
         immutable.auto_sync_interval_ms = applied.config.auto_sync_interval_ms;
         immutable.github_token = applied.config.github_token.clone();
         immutable.github_mirrors = applied.config.github_mirrors.clone();
+        immutable.github_mirrors_raw = applied.config.github_mirrors_raw.clone();
         // HTTP port spellings that bind the same port are equivalent.
         if crate::config::ts_bind_port(
             immutable
@@ -353,5 +354,20 @@ mod tests {
             true
         );
         assert!(configuration.evaluate(Some(1)).is_err());
+    }
+    #[tokio::test]
+    async fn repairing_invalid_mirror_hot_reloads_without_spurious_restart() {
+        let fixture = Fixture::new();
+        fixture.write("GITHUB_MIRRORS='///'\n");
+        let (configuration, jobs) = fixture.load(BTreeMap::new(), BTreeMap::new());
+        fixture.write("GITHUB_MIRRORS='https://mirror.example'\n");
+        let diff = configuration.evaluate(None).unwrap();
+        assert_eq!(diff["restart_required"], false);
+        let applied = configuration.evaluate(Some(1)).unwrap();
+        assert_eq!(applied["applied"], true);
+        assert_eq!(
+            jobs.snapshot().config.github_mirrors,
+            vec!["https://mirror.example".to_string()]
+        );
     }
 }

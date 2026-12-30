@@ -425,12 +425,17 @@ async fn sync_images_locked(
     // --- Rebuild a new generation ---------------------------------------
     // RAII directory guard owns `staging` from creation and transfers cleanly
     // to `activated` across the synchronous rename so cancellation or failure
-    // during any metadata await cleans up the unpublished generation while the
-    // caller's `.images.lock` lease is still held.
+    // during any metadata await cleans up the unpublished generation off Tokio
+    // worker threads.
     struct UnpublishedDirGuard(Option<PathBuf>);
     impl Drop for UnpublishedDirGuard {
         fn drop(&mut self) {
-            if let Some(dir) = self.0.take() {
+            let Some(dir) = self.0.take() else { return };
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(dir);
+                });
+            } else {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
@@ -503,10 +508,11 @@ async fn sync_images_locked(
             .await
             .map_err(SyncError::Message)?;
 
-        // Authoritative index.json bytes + generation meta.
+        // Authoritative index.json bytes + generation meta (never recreate
+        // staging if a cancelled cleanup already removed it).
         tokio::fs::write(staging.join(INDEX_FILE), &index_bytes).await?;
         let gen_meta = generation_meta(&baseline_version, &current_version, shard_keys);
-        super::images_meta::save_meta_async(&staging, gen_meta.clone()).await?;
+        super::images_meta::save_meta_existing_dir_async(&staging, gen_meta.clone()).await?;
 
         // Atomic activation: synchronous rename on the same directory leaves
         // no cancellable gap while transferring cleanup ownership to `activated`.
@@ -540,7 +546,9 @@ async fn sync_images_locked(
     match result {
         Ok(r) => r,
         Err(err) => {
-            drop(unpublished_guard);
+            if let Some(dir) = unpublished_guard.0.take() {
+                let _ = tokio::fs::remove_dir_all(dir).await;
+            }
             offline_or_no_data(image_dir, &err.to_string())
         }
     }
