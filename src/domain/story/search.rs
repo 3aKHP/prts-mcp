@@ -235,6 +235,19 @@ pub(crate) fn story_search_index_with_datasets(
             build_guard.done = true;
             superseded_before_evict = true;
         } else {
+            // Reserve the newer lineage watermark BEFORE starting interruptible
+            // work so a delayed older-generation reader cannot publish an
+            // obsolete index if this rebuild is interrupted and resumes later.
+            if let Some((state_id, gen)) = snapshot_lineage {
+                if state_id != 0 {
+                    if guard.owner_state_id == state_id {
+                        guard.owner_generation = guard.owner_generation.max(gen);
+                    } else {
+                        guard.owner_state_id = state_id;
+                        guard.owner_generation = gen;
+                    }
+                }
+            }
             // Evict any obsolete generation's index before starting a
             // potentially interrupted rebuild so we never retain both an old
             // complete index and a new partial checkpoint simultaneously, and
@@ -1192,6 +1205,56 @@ mod tests {
         let idx = story_search_index(&zip_path, &store)
             .expect("corrupt optional story_supplement.json must fall back to review table");
         assert!(idx.chapters.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_newer_generation_rebuild_blocks_obsolete_generation_publication() {
+        let _test_guard = STORY_INDEX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "prts-interrupted-watermark-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_a = dir.join("a.zip");
+        let zip_b = dir.join("b.zip");
+        crate::storage::write_zip_entries(
+            &zip_a,
+            &[("zh_CN/gamedata/excel/story_review_table.json", b"{}")],
+        )
+        .unwrap();
+        // Make archive B's review table unreadable so gen 2's admitted rebuild
+        // fails after reserving the lineage watermark.
+        crate::storage::write_zip_entries(
+            &zip_b,
+            &[("zh_CN/gamedata/excel/story_review_table.json", b"{bad-json")],
+        )
+        .unwrap();
+
+        let store_a = ZipStore::new(&zip_a);
+        let store_b = ZipStore::new(&zip_b);
+        let gen1 = Datasets::with_lineage(888, 1);
+        let gen2 = Datasets::with_lineage(888, 2);
+
+        // Gen 1 initially populates archive A.
+        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen1)).unwrap();
+        // Gen 2 admits a rebuild for archive B, evicts A, reserves watermark 2,
+        // and then fails mid-build.
+        assert!(story_search_index_with_datasets(&zip_b, &store_b, Some(&gen2)).is_err());
+
+        // A delayed gen 1 reader for A may still build privately to answer its
+        // own request, but must NOT republish A globally over watermark 2.
+        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen1)).unwrap();
+        let guard = cache().state.lock().unwrap();
+        assert!(
+            guard.current.is_none(),
+            "delayed generation-1 reader must not publish an obsolete index after generation-2 reserved ownership"
+        );
+        assert_eq!(guard.owner_state_id, 888);
+        assert_eq!(guard.owner_generation, 2);
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

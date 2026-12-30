@@ -232,7 +232,16 @@ impl ZipDirectoryBackend {
                     index,
                     zip::read::ZipReadOptions::new().enforce_header_consistency(true),
                 )
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                .map_err(|e| match e {
+                    zip::result::ZipError::FileNotFound => {
+                        StoreError::ZipEntryNotFound(display_path.to_string())
+                    }
+                    zip::result::ZipError::Io(err) => StoreError::Io(err),
+                    other => StoreError::BadJson {
+                        path: display_path.to_string(),
+                        message: other.to_string(),
+                    },
+                })?;
             bytes.reserve(entry.size().min(max_bytes).min(16 * 1024 * 1024) as usize);
             let mut limited = entry.take(max_bytes.saturating_add(1));
             limited.read_to_end(&mut bytes).map_err(StoreError::Io)?;
@@ -331,9 +340,16 @@ impl DirectoryStore {
                 namespace,
             } => {
                 let normalized = normalize_path(path)?;
-                let bytes = database
-                    .raw(namespace, &normalized)
-                    .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
+                let bytes = match database.raw_optional(namespace, &normalized) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) => return Err(StoreError::NotFound(path.to_string())),
+                    Err(super::sqlite::RawBlobError::CorruptBlob(io_err)) => {
+                        return Err(StoreError::Io(io_err));
+                    }
+                    Err(super::sqlite::RawBlobError::Storage(e)) => {
+                        return Err(StoreError::Io(std::io::Error::other(e)));
+                    }
+                };
                 String::from_utf8(bytes).map_err(|e| StoreError::BadJson {
                     path: path.to_string(),
                     message: e.to_string(),

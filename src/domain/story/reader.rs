@@ -747,13 +747,14 @@ pub fn read_story_from_store(
     story_key: &str,
     include_narration: bool,
 ) -> Result<StoryChapter, String> {
-    let inner_path = story_zip_path(story_key);
-    if !store.exists(&inner_path).unwrap_or(false) {
-        return Err(format!("Story not found in store: \"{story_key}\""));
-    }
     match read_story_checked(store, story_key, include_narration) {
         Ok(Some(chapter)) => Ok(chapter),
-        Ok(None) => Err(format!("Story not found in store: \"{story_key}\"")),
+        Ok(None)
+        | Err(
+            crate::storage::StoreError::NotFound(_)
+            | crate::storage::StoreError::ZipEntryNotFound(_)
+            | crate::storage::StoreError::UnsafePath(_),
+        ) => Err(format!("Story not found in store: \"{story_key}\"")),
         Err(err) => Err(err.to_string()),
     }
 }
