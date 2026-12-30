@@ -702,6 +702,7 @@ pub fn read_activity_from_store(
     let mut chapters = Vec::new();
     let mut event_name = String::new();
     for summary in &selected {
+        crate::text::cancellation::check()?;
         match read_story_from_store(store, &summary.story_key, include_narration) {
             Ok(chapter) => {
                 if event_name.is_empty() {
@@ -722,6 +723,7 @@ pub fn read_activity_from_store(
             }
         }
     }
+    crate::text::cancellation::check()?;
     Ok(ActivityResult {
         event_id: event_id.to_string(),
         event_name,

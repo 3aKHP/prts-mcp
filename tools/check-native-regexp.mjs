@@ -56,28 +56,52 @@ static void check_heap_limit(void) {
  assert(!prts_re_compile(pattern,n,18,&length,error,256,NULL,NULL));
  assert(strcmp(error,"Regular expression heap limit exceeded")==0);
  free(pattern);
- /* Exercise quantified range emission crossing the 16 MiB heap cap (no OOB read
-    in re_need_check_adv_and_capture_init on partial instruction emission). */
- const size_t prefix_len = 5 * 1024 * 1024;
+ /* Exercise quantified range emission crossing the 16 MiB heap cap: find the
+    exact dbuf boundary where a plain literal prefix compiles under 16 MiB, then
+    append "[a-z]+" so the range operand allocation fails right before
+    re_need_check_adv_and_capture_init. */
  const char *suffix = "[a-z]+";
  const size_t suffix_len = strlen(suffix);
- for (size_t pad = 0; pad < 64; pad++) {
-  size_t total = prefix_len + pad + suffix_len;
+ size_t lo = 1 * 1024 * 1024, hi = 6 * 1024 * 1024;
+ while (lo + 1 < hi) {
+  size_t mid = lo + (hi - lo) / 2;
+  char *buf = malloc(mid + 1);
+  assert(buf);
+  memset(buf, 'a', mid);
+  buf[mid] = 0;
+  uint8_t *bc_mid = prts_re_compile(buf, mid, 18, &length, error, 256, NULL, NULL);
+  free(buf);
+  if (bc_mid) { prts_re_free(bc_mid); lo = mid; }
+  else hi = mid;
+ }
+ size_t boundary_hits = 0;
+ for (size_t back = 0; back < 32; back++) {
+  size_t pre = lo - back;
+  size_t total = pre + suffix_len;
   char *q = malloc(total + 1);
   assert(q);
-  memset(q, 'a', prefix_len + pad);
-  memcpy(q + prefix_len + pad, suffix, suffix_len);
+  memset(q, 'a', pre);
+  memcpy(q + pre, suffix, suffix_len);
   q[total] = 0;
   error[0] = 0;
   uint8_t *qbc = prts_re_compile(q, total, 18, &length, error, 256, NULL, NULL);
   if (qbc) prts_re_free(qbc);
-  else assert(strcmp(error, "Regular expression heap limit exceeded") == 0);
+  else {
+   assert(strcmp(error, "Regular expression heap limit exceeded") == 0);
+   boundary_hits++;
+  }
   free(q);
  }
- /* Exercise compilation cancellation callback in disjunction/alternative loops. */
+ assert(boundary_hits > 0);
+ /* Exercise compilation cancellation callback in disjunction/alternative and
+    character-class loops. */
  int calls = 0;
  error[0] = 0;
  assert(!prts_re_compile("a|b|c|d", 7, 18, &length, error, 256, cancel_after_one, &calls));
+ assert(strcmp(error, "Regular expression compilation cancelled") == 0);
+ calls = 0;
+ error[0] = 0;
+ assert(!prts_re_compile("[a-z0-9]", 8, 18, &length, error, 256, cancel_after_one, &calls));
  assert(strcmp(error, "Regular expression compilation cancelled") == 0);
  uint8_t *bc=prts_re_compile("^(a)*$",6,18,&length,error,256,NULL,NULL);
  assert(bc);

@@ -1447,6 +1447,10 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
     /* handle unions */
     is_first = true;
     for(;;) {
+        if (lre_check_timeout(s->opaque)) {
+            re_parse_error(s, "Regular expression compilation cancelled");
+            goto fail;
+        }
         if (*p == ']')
             break;
         if (*p == '[' && s->unicode_sets) {

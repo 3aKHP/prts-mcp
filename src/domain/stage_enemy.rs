@@ -234,6 +234,12 @@ pub fn render_stage_enemies(data: &Value) -> String {
 // get_enemy_appearances (reverse index)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct PartialAppearanceBuild {
+    next_stage: usize,
+    index: AppearanceIndex,
+}
+
 fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, String> {
     view.datasets.get_or_load_counted(
         "stage_enemy:enemy_appearance_index",
@@ -242,18 +248,23 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
             let Some(store) = levels_store(view) else {
                 return Ok(crate::domain::enemy_db::OrderedMap::new());
             };
-            let mut index: AppearanceIndex = crate::domain::enemy_db::OrderedMap::new();
-            for (stage_id, stage) in stages.iter() {
-                crate::text::cancellation::check()?;
-                if stage.get("levelId").and_then(Value::as_str).is_none() {
-                    continue;
-                }
-                let path = level_path(
-                    stage
-                        .get("levelId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
+            // Preserve per-generation scan progress across caller timeouts so
+            // slow cold builds finish on retry without publishing partial data.
+            let progress = view
+                .datasets
+                .get_or_init_state::<std::sync::Mutex<PartialAppearanceBuild>>(
+                    "stage_enemy:enemy_appearance_progress",
                 );
+            let mut state = progress.lock().expect("enemy appearance progress lock");
+            let entries: Vec<(&String, &Value)> = stages.iter().collect();
+            while state.next_stage < entries.len() {
+                crate::text::cancellation::check()?;
+                let (stage_id, stage) = entries[state.next_stage];
+                state.next_stage += 1;
+                let Some(level_id) = stage.get("levelId").and_then(Value::as_str) else {
+                    continue;
+                };
+                let path = level_path(level_id);
                 if !store.exists(&path).unwrap_or(false) {
                     continue;
                 }
@@ -269,14 +280,16 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     continue;
                 }
                 for (enemy_id, count) in spawn_counts(&level).iter() {
-                    if let Some(entry) = index.get_mut(enemy_id) {
+                    if let Some(entry) = state.index.get_mut(enemy_id) {
                         entry.push((stage_id.clone(), *count));
                     } else {
-                        index.insert(enemy_id, vec![(stage_id.clone(), *count)]);
+                        state
+                            .index
+                            .insert(enemy_id, vec![(stage_id.clone(), *count)]);
                     }
                 }
             }
-            Ok(index)
+            Ok(std::mem::take(&mut state.index))
         },
         |index| index.len() as u64,
     )

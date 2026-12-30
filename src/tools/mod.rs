@@ -115,18 +115,25 @@ impl AppHandle {
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn query_slots(tool: &str) -> &'static Semaphore {
+fn query_slots_for(tool: &str, json_fallback: bool) -> &'static Semaphore {
     static POINTS: Semaphore = Semaphore::const_new(4);
     static SEARCHES: Semaphore = Semaphore::const_new(1);
     static STORIES: Semaphore = Semaphore::const_new(2);
     match tool {
         "search" => &SEARCHES,
-        "search_stories"
-        | "find_character_appearances"
-        | "find_speakers_in"
-        | "get_enemy_appearances" => &STORIES,
+        "search_stories" | "find_character_appearances" | "find_speakers_in" => &STORIES,
+        // Indexed SQLite enemy lookups use the point connection; only the
+        // cold JSON/fallback level-file scan needs scan-queue isolation.
+        "get_enemy_appearances" if json_fallback => &STORIES,
         _ => &POINTS,
     }
+}
+
+fn query_slots(tool: &str, app: &AppHandle) -> &'static Semaphore {
+    query_slots_for(
+        tool,
+        tool == "get_enemy_appearances" && app.snapshot().database.is_none(),
+    )
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -182,11 +189,10 @@ macro_rules! tool {
             )))
             .expect(concat!("embedded declaration parses: ", $name)),
             dispatch: |app, args| {
+                let slots = query_slots($name, app);
                 let app = app.clone();
                 let args = args.clone();
-                Box::pin(blocking_dispatch(query_slots($name), move || {
-                    $dispatch(&app, &args)
-                }))
+                Box::pin(blocking_dispatch(slots, move || $dispatch(&app, &args)))
             },
         }
     };
@@ -326,7 +332,7 @@ mod query_tests {
             tokio::time::timeout(Duration::from_secs(5), STARTED.notified())
                 .await
                 .unwrap();
-            let slots = query_slots("search");
+            let slots = query_slots("search", &app);
             assert_eq!(slots.available_permits(), 0);
             if drop_client {
                 task.abort();
@@ -356,5 +362,17 @@ mod query_tests {
         assert!(matches!(result, DispatchResult::RpcError(-32000, _)));
         drop(permit);
         assert_eq!(SLOTS.available_permits(), 1);
+    }
+
+    #[test]
+    fn enemy_appearances_isolates_only_json_fallback() {
+        assert!(std::ptr::eq(
+            query_slots_for("get_enemy_appearances", false),
+            query_slots_for("get_operator_basic_info", false)
+        ));
+        assert!(std::ptr::eq(
+            query_slots_for("get_enemy_appearances", true),
+            query_slots_for("search_stories", true)
+        ));
     }
 }

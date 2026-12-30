@@ -72,6 +72,26 @@ impl Datasets {
         Ok(value)
     }
 
+    /// Per-generation internal state not tracked in `/debug/cache` diagnostics.
+    pub(crate) fn get_or_init_state<T: Default + Send + Sync + 'static>(
+        &self,
+        name: &str,
+    ) -> Arc<T> {
+        let slot = {
+            let mut slots = self.slots.lock().expect("datasets lock");
+            Arc::clone(slots.entry(name.to_string()).or_default())
+        };
+        let mut cached = slot.lock().expect("dataset slot lock");
+        if let Some(hit) = cached.as_ref() {
+            if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
+                return typed;
+            }
+        }
+        let value = Arc::new(T::default());
+        *cached = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
+        value
+    }
+
     /// Slot count (diagnostics / tests).
     pub fn len(&self) -> usize {
         let slots: Vec<_> = self

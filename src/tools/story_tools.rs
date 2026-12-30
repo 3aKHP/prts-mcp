@@ -180,6 +180,9 @@ pub fn read_activity(app: &AppHandle, arguments: &Value) -> DispatchResult {
                 ));
             }
             for chapter in &result.chapters {
+                if let Err(error) = crate::text::cancellation::check() {
+                    return DispatchResult::RpcError(-32603, error);
+                }
                 let tag = chapter
                     .avg_tag
                     .as_deref()
@@ -197,6 +200,9 @@ pub fn read_activity(app: &AppHandle, arguments: &Value) -> DispatchResult {
                     parts.push(reader::format_line(line));
                 }
             }
+            if let Err(error) = crate::text::cancellation::check() {
+                return DispatchResult::RpcError(-32603, error);
+            }
             if result.chapters.is_empty() {
                 parts.push("该活动暂无可读取的章节数据。".to_string());
             }
@@ -209,6 +215,9 @@ pub fn read_activity(app: &AppHandle, arguments: &Value) -> DispatchResult {
             DispatchResult::Outcome(ToolOutcome::text(parts.join("\n")))
         }
         Err(message) => {
+            if crate::text::cancellation::check().is_err() {
+                return DispatchResult::RpcError(-32603, message);
+            }
             if message.contains("not found") {
                 return DispatchResult::Outcome(ToolOutcome::text(format!(
                     "未找到活动：\"{event_id}\"。请先调用 list_story_events 确认活动 ID。"
