@@ -759,14 +759,20 @@ async fn handle_post(
         Ok(Some(routing)) => routing,
         Ok(None) => return handle_legacy_post(shared, body, session_header, query, headers).await,
         Err(name) => {
-            if let Err(error) = dispatch::validate_request_id(&body) {
-                return json_response(StatusCode::BAD_REQUEST, error);
+            for message in messages {
+                if let Err(error) = dispatch::validate_request_id(message) {
+                    return json_response(StatusCode::BAD_REQUEST, error);
+                }
             }
+            let target = messages
+                .iter()
+                .find(|m| !dispatch::is_http_notification(m))
+                .unwrap_or(&body);
             return transport_error(
                 StatusCode::BAD_REQUEST,
                 -32020,
                 &format!("Bad Request: invalid or ambiguous {name} header"),
-                jsonrpc::request_id(&body),
+                jsonrpc::request_id(target),
             );
         }
     };
@@ -777,12 +783,18 @@ async fn handle_post(
         .version
         .filter(|_| !any_envelope && !notifications_only)
     {
-        if let Err(error) = dispatch::validate_request_id(&body) {
-            return json_response(StatusCode::BAD_REQUEST, error);
+        for message in messages {
+            if let Err(error) = dispatch::validate_request_id(message) {
+                return json_response(StatusCode::BAD_REQUEST, error);
+            }
         }
+        let target = messages
+            .iter()
+            .find(|m| !dispatch::is_http_notification(m))
+            .unwrap_or(&body);
         // A modern revision cannot fall back to legacy. Distinguish a missing
         // metadata object from an object missing specific reserved fields.
-        let missing = match body.pointer("/params/_meta").and_then(Value::as_object) {
+        let missing = match target.pointer("/params/_meta").and_then(Value::as_object) {
             None => vec!["_meta"],
             Some(meta) => dispatch::REQUIRED_META
                 .into_iter()
@@ -792,7 +804,7 @@ async fn handle_post(
         return json_response(
             StatusCode::BAD_REQUEST,
             jsonrpc::error(
-                jsonrpc::request_id(&body),
+                jsonrpc::request_id(target),
                 -32602,
                 &format!(
                     "Invalid params: the MCP-Protocol-Version header names protocol revision {version}, but the request is missing the required per-request envelope key(s): {}",
@@ -1652,6 +1664,24 @@ mod tests {
         let response = post(&shared, post_headers(), &batch).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(read_json(response).await["error"]["code"], -32020);
+
+        // Wrapping a request with an invalid ID in a batch must still fail with
+        // -32600 before early missing-envelope or duplicate-header errors.
+        let invalid_id_batch = json!([{"jsonrpc":"2.0","id":true,"method":"tools/list"}]);
+        let mut modern_headers = post_headers();
+        modern_headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let response = post(&shared, modern_headers.clone(), &invalid_id_batch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["id"], Value::Null);
+
+        modern_headers.append("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let response = post(&shared, modern_headers, &invalid_id_batch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["id"], Value::Null);
     }
 
     #[tokio::test]

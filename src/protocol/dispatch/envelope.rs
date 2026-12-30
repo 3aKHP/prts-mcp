@@ -199,14 +199,18 @@ fn check_string_or_integer(value: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
-// An invalid ID or a malformed notification has no usable response ID.
-fn invalid_message() -> Value {
+fn invalid_message_with_id(id: Value) -> Value {
     jsonrpc::error(
-        Value::Null,
+        id,
         -32600,
         "Bad Request: the request body is not a valid JSON-RPC message",
         None,
     )
+}
+
+// An invalid ID or a malformed notification has no usable response ID.
+fn invalid_message() -> Value {
+    invalid_message_with_id(Value::Null)
 }
 
 pub(crate) fn validate_request_id(message: &Value) -> Result<(), Value> {
@@ -219,9 +223,9 @@ pub(crate) fn validate_request_id(message: &Value) -> Result<(), Value> {
 /// Shared `RequestMetaSchema` field checks (`progressToken` and
 /// `io.modelcontextprotocol/related-task`) enforced by the pinned SDK at the
 /// JSON-RPC message boundary before per-request envelope checks.
-fn check_meta_fields(meta_obj: &serde_json::Map<String, Value>) -> Result<(), Value> {
+fn check_meta_fields(id: Value, meta_obj: &serde_json::Map<String, Value>) -> Result<(), Value> {
     if let Some(token) = meta_obj.get("progressToken") {
-        check_string_or_integer(token).map_err(|_| invalid_message())?;
+        check_string_or_integer(token).map_err(|_| invalid_message_with_id(id.clone()))?;
     }
     if let Some(related) = meta_obj.get(RELATED_TASK) {
         let valid = related
@@ -229,7 +233,7 @@ fn check_meta_fields(meta_obj: &serde_json::Map<String, Value>) -> Result<(), Va
             .and_then(|obj| obj.get("taskId"))
             .is_some_and(Value::is_string);
         if !valid {
-            return Err(invalid_message());
+            return Err(invalid_message_with_id(id));
         }
     }
     Ok(())
@@ -248,7 +252,7 @@ fn check_notification_meta(message: &Value) -> Result<(), Value> {
     let Some(meta_obj) = meta.as_object() else {
         return Err(invalid_message());
     };
-    check_meta_fields(meta_obj)
+    check_meta_fields(Value::Null, meta_obj)
 }
 
 fn request_version(meta: Option<&Value>) -> Result<&str, Issue> {
@@ -292,8 +296,15 @@ fn version_string(value: &Value) -> Result<&str, Issue> {
 
 pub(super) fn validate_modern_envelope(message: &Value) -> Result<&str, Value> {
     validate_request_id(message)?;
+    let id = jsonrpc::request_id(message);
+    let valid_outer = message.is_object()
+        && message.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && message.get("method").and_then(Value::as_str).is_some();
+    if !valid_outer {
+        return Err(invalid_message_with_id(id));
+    }
     if let Some(meta_obj) = message.pointer("/params/_meta").and_then(Value::as_object) {
-        check_meta_fields(meta_obj)?;
+        check_meta_fields(id, meta_obj)?;
     }
     request_version(message.pointer("/params/_meta")).map_err(|issue| issue.response(message))
 }

@@ -639,8 +639,15 @@ mod tests {
             meta[field] = value;
             let error = validate_modern_envelope(&request(meta)).unwrap_err();
             assert_eq!(error["error"]["code"], -32600, "{field}: {error}");
-            assert_eq!(error["id"], Value::Null);
+            assert_eq!(error["id"], 7);
         }
+        // Invalid outer JSON-RPC version or missing string method must fail with -32600.
+        let mut wrong_version = request(valid.clone());
+        wrong_version["jsonrpc"] = json!("1.0");
+        let err = validate_modern_envelope(&wrong_version).unwrap_err();
+        assert_eq!(err["error"]["code"], -32600);
+        assert_eq!(err["id"], 7);
+
         let mut related_ok = valid.clone();
         related_ok["io.modelcontextprotocol/related-task"] = json!({"taskId": "task-1"});
         assert_eq!(
