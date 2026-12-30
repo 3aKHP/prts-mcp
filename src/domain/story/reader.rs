@@ -159,14 +159,19 @@ pub(crate) fn load_event_table_for_index(
 
 /// Errors indicating an optional story supplement or chapter entry is
 /// permanently absent or malformed (missing entry, bad JSON, unsupported zip
-/// compression, bad CRC, or decompressed entry over the safety limit) rather
-/// than a transient storage I/O failure.
+/// compression, corrupt/truncated deflate stream, bad CRC, or decompressed
+/// entry over the safety limit) rather than a transient storage I/O failure.
 fn is_permanent_story_entry_error(err: &crate::storage::StoreError) -> bool {
     match err {
         crate::storage::StoreError::NotFound(_)
         | crate::storage::StoreError::ZipEntryNotFound(_)
         | crate::storage::StoreError::BadJson { .. } => true,
-        crate::storage::StoreError::Io(io_err) => io_err.kind() == std::io::ErrorKind::InvalidData,
+        crate::storage::StoreError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::InvalidData
+                | std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::UnexpectedEof
+        ),
         _ => false,
     }
 }

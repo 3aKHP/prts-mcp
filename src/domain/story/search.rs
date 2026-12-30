@@ -158,12 +158,24 @@ pub(crate) fn story_search_index_with_datasets(
         let mut guard = cache.state.lock().expect("story index lock");
         loop {
             cancellation::check()?;
-            if let Some((descriptor, index)) = guard.current.as_ref() {
-                if identity.is_some() && Some(descriptor) == identity.as_ref() {
-                    crate::diagnostics::record_hit(SLOT);
-                    crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
-                    return Ok(Arc::clone(index));
+            let hit = guard.current.as_ref().and_then(|(descriptor, index)| {
+                (identity.is_some() && Some(descriptor) == identity.as_ref())
+                    .then(|| Arc::clone(index))
+            });
+            if let Some(index) = hit {
+                if let Some((state_id, gen)) = snapshot_lineage {
+                    if state_id != 0 {
+                        if guard.owner_state_id == state_id {
+                            guard.owner_generation = guard.owner_generation.max(gen);
+                        } else {
+                            guard.owner_state_id = state_id;
+                            guard.owner_generation = gen;
+                        }
+                    }
                 }
+                crate::diagnostics::record_hit(SLOT);
+                crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
+                return Ok(index);
             }
             // A delayed reader holding an older snapshot generation from the
             // SAME DataState lineage (e.g., a bundled story ZIP after switching
@@ -1066,6 +1078,102 @@ mod tests {
             "independent DataState with lower generation must still cache its story index"
         );
         assert_eq!(index_build_count(), before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_archive_cache_hit_advances_lineage_generation_watermark() {
+        let _test_guard = STORY_INDEX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("prts-aba-watermark-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_a = dir.join("a.zip");
+        let zip_b = dir.join("b.zip");
+        for path in [&zip_a, &zip_b] {
+            crate::storage::write_zip_entries(
+                path,
+                &[("zh_CN/gamedata/excel/story_review_table.json", b"{}")],
+            )
+            .unwrap();
+        }
+        let store_a = ZipStore::new(&zip_a);
+        let store_b = ZipStore::new(&zip_b);
+        let gen1 = Datasets::with_lineage(777, 1);
+        let gen2 = Datasets::with_lineage(777, 2);
+        let gen3 = Datasets::with_lineage(777, 3);
+
+        // Gen 1 indexes A; gen 3 switches back to A and hits cache, advancing
+        // the lineage watermark to 3.
+        let a_gen1 = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen1)).unwrap();
+        let a_gen3 = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen3)).unwrap();
+        assert!(Arc::ptr_eq(&a_gen1, &a_gen3));
+        // An older gen 1 cache hit must not lower the watermark below 3.
+        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen1)).unwrap();
+
+        // A delayed gen 2 reader for archive B must now be classified as
+        // superseded and must NOT evict gen 3's active index for A.
+        let _ = story_search_index_with_datasets(&zip_b, &store_b, Some(&gen2)).unwrap();
+        let before = index_build_count();
+        let a_after = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen3)).unwrap();
+        assert!(
+            Arc::ptr_eq(&a_gen3, &a_after),
+            "delayed generation-2 reader must not evict generation-3's active index"
+        );
+        assert_eq!(index_build_count(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_deflate_story_supplement_falls_back_to_review_table() {
+        let _test_guard = STORY_INDEX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("prts-corrupt-supp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("story.zip");
+
+        let mut buf = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut cursor = std::io::Cursor::new(&mut buf);
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer
+                .start_file("zh_CN/gamedata/excel/story_review_table.json", stored)
+                .unwrap();
+            writer
+                .write_all(br#"{"ev1":{"entryType":"ACTIVITY","infoUnlockDatas":[]}}"#)
+                .unwrap();
+            let deflated = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file("zh_CN/story_supplement.json", deflated)
+                .unwrap();
+            writer
+                .write_all(b"{\"events\":[{\"event_id\":\"sup1\",\"chapters\":[]}]}")
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        // Corrupt the compressed payload of `zh_CN/story_supplement.json`
+        // (located immediately after its local file header) so flate2 fails
+        // with InvalidInput / InvalidData during decompression.
+        let needle = b"zh_CN/story_supplement.json";
+        let pos = buf
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("local header filename");
+        let payload_start = pos + needle.len();
+        for b in &mut buf[payload_start..payload_start + 8] {
+            *b ^= 0xff;
+        }
+        std::fs::write(&zip_path, &buf).unwrap();
+
+        let store = ZipStore::new(&zip_path);
+        let idx = story_search_index(&zip_path, &store)
+            .expect("corrupt optional story_supplement.json must fall back to review table");
+        assert!(idx.chapters.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
