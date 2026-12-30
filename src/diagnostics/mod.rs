@@ -217,6 +217,25 @@ pub fn record_bytes(name: &str, bytes: u64, count: u64) {
     s.loaded.store(count > 0, Ordering::Relaxed);
 }
 
+/// Advance dataset diagnostics ownership to a newly installed snapshot
+/// generation, resetting current-generation `loaded`/`count` state and
+/// incrementing `clears` while preserving lifetime hit/miss totals so late
+/// loads from superseded snapshots cannot overwrite newer diagnostics.
+pub fn advance_activation_generation(generation: u64) {
+    let slots = registry().slots.lock().expect("cache registry lock");
+    for name in DATASET_SLOTS.iter() {
+        if let Some(s) = slots.get(*name) {
+            let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
+            if generation > *owner {
+                *owner = generation;
+                s.clears.fetch_add(1, Ordering::Relaxed);
+                s.loaded.store(false, Ordering::Relaxed);
+                s.count.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// An activation swap replaced the per-generation caches: lifetime hit/miss
 /// counters survive, current-state fields reset and `clears` increments —
 /// the observable counterpart of TS `registerActivationListener(clear…)`.

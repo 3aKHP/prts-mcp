@@ -69,6 +69,10 @@ impl Datasets {
         }
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// `get_or_load`: return the cached parse, or run `load` once and cache
     /// it. A load returning `Err` leaves the slot empty so later calls retry.
     pub fn get_or_load<T: Send + Sync + 'static>(

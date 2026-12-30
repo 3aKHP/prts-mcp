@@ -51,6 +51,7 @@ const STORY_INDEX_WAIT_POLL: Duration = Duration::from_millis(20);
 #[derive(Default)]
 struct SharedIndex {
     current: Option<(String, Arc<StorySearchIndex>)>,
+    owner_generation: u64,
     builds: u64,
     building: bool,
 }
@@ -148,6 +149,7 @@ pub(crate) fn story_search_index_with_datasets(
     let cache = cache();
     cancellation::check()?;
     let identity = store.opened_identity()?;
+    let snapshot_generation = datasets.map(Datasets::generation);
     // Probe on-disk identity outside the process-global index mutex so slow
     // storage never blocks other waiters or publishers on the mutex.
     let mut build_superseded = store.is_superseded();
@@ -161,6 +163,12 @@ pub(crate) fn story_search_index_with_datasets(
                     crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
                     return Ok(Arc::clone(index));
                 }
+            }
+            // A delayed reader holding an older snapshot generation (e.g., a
+            // bundled story ZIP after switching to a downloaded ZIP at another
+            // path) must never evict or overwrite a newer generation's index.
+            if snapshot_generation.is_some_and(|gen| gen < guard.owner_generation) {
+                build_superseded = true;
             }
             if build_superseded {
                 break;
@@ -219,7 +227,11 @@ pub(crate) fn story_search_index_with_datasets(
     {
         let mut guard = cache.state.lock().expect("story index lock");
         guard.builds += 1;
-        if !superseded_after {
+        let stale_generation = snapshot_generation.is_some_and(|gen| gen < guard.owner_generation);
+        if !superseded_after && !stale_generation {
+            if let Some(gen) = snapshot_generation {
+                guard.owner_generation = guard.owner_generation.max(gen);
+            }
             crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
             guard.current = Some((identity_key, Arc::clone(&index)));
         }

@@ -167,6 +167,11 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
     };
     let has_supplement = match store.exists(STORY_SUPPLEMENT) {
         Ok(exists) => exists,
+        Err(
+            crate::storage::StoreError::NotFound(_)
+            | crate::storage::StoreError::ZipEntryNotFound(_)
+            | crate::storage::StoreError::BadJson { .. },
+        ) => false,
         Err(error) if strict => return Err(error.to_string()),
         Err(_) => false,
     };

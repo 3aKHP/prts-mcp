@@ -272,11 +272,15 @@ impl DataState {
             .is_none_or(|entry| entry.signature != signature)
         {
             let generation = crate::diagnostics::next_cache_generation();
-            cache.replace(CachedView {
+            let replaced = cache.replace(CachedView {
                 signature,
                 generation,
                 view: Arc::default(),
-            })
+            });
+            if replaced.is_some() {
+                crate::diagnostics::advance_activation_generation(generation);
+            }
+            replaced
         } else {
             None
         };
