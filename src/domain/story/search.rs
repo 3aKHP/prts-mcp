@@ -14,9 +14,7 @@ use serde_json::{json, Value};
 use super::packed_lines::PackedLines;
 use super::reader::{
     format_line_parts, is_memoir_event, load_event_table_for_index, py_repr, read_story_for_index,
-    StoryReadError,
 };
-use crate::domain::datasets::Datasets;
 use crate::domain::view::DataView;
 use crate::storage::ZipStore;
 use crate::text::cancellation;
@@ -49,34 +47,8 @@ const STORY_INDEX_WAIT_POLL: Duration = Duration::from_millis(20);
 #[derive(Default)]
 struct SharedIndex {
     current: Option<(String, Arc<StorySearchIndex>)>,
-    /// Per-`DataState` high-water generation marks so independent `DataState`
-    /// instances hitting the shared index cannot erase another lineage's
-    /// generation monotonicity guard.
-    lineage_watermarks: std::collections::HashMap<u64, u64>,
     builds: u64,
     building: bool,
-    building_identity: Option<String>,
-}
-
-impl SharedIndex {
-    fn is_stale_lineage(&self, lineage: Option<(u64, u64)>) -> bool {
-        lineage.is_some_and(|(state_id, gen)| {
-            state_id != 0
-                && self
-                    .lineage_watermarks
-                    .get(&state_id)
-                    .is_some_and(|&watermark| gen < watermark)
-        })
-    }
-
-    fn record_lineage(&mut self, lineage: Option<(u64, u64)>) {
-        if let Some((state_id, gen)) = lineage {
-            if state_id != 0 {
-                let entry = self.lineage_watermarks.entry(state_id).or_insert(0);
-                *entry = (*entry).max(gen);
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -95,7 +67,6 @@ impl Drop for StoryBuildGuard<'_> {
         if !self.done {
             if let Ok(mut state) = self.cache.state.lock() {
                 state.building = false;
-                state.building_identity = None;
             }
             self.cache.ready.notify_all();
         }
@@ -103,22 +74,6 @@ impl Drop for StoryBuildGuard<'_> {
 }
 
 static INDEX_CACHE: OnceLock<SharedIndexCache> = OnceLock::new();
-
-type JobManifestEntry = (String, String, String, String);
-
-struct PartialStoryIndex {
-    identity: String,
-    /// Exact job manifest `(event_id, story_key, story_code, story_name)` for
-    /// this build. If an optional supplement appears/disappears across retries,
-    /// the checkpoint is discarded instead of publishing mismatched ordinals.
-    manifest: Vec<JobManifestEntry>,
-    /// `Some(chapter)` for parsed chapters and `None` for deterministic
-    /// permanent skips (`not found` / `JSON parse failure`) in the same pinned
-    /// archive; transient I/O errors are left absent so they are retried.
-    completed: std::collections::BTreeMap<usize, Option<StorySearchChapter>>,
-}
-
-type PartialStoryIndexSlot = Mutex<Option<PartialStoryIndex>>;
 
 fn cache() -> &'static SharedIndexCache {
     INDEX_CACHE.get_or_init(SharedIndexCache::default)
@@ -135,103 +90,31 @@ pub fn index_build_count() -> u64 {
     cache().state.lock().expect("story index lock").builds
 }
 
-/// Remove retired `DataState` lineage watermark once the `DataState` and all
-/// of its outstanding snapshots have dropped.
-pub(crate) fn retire_lineage(state_id: u64) {
-    if let Ok(mut guard) = cache().state.lock() {
-        guard.lineage_watermarks.remove(&state_id);
-    }
-}
-
 /// The shared index: cached by opened archive identity, rebuilt once per archive generation.
 pub fn story_search_index(
-    zip_path: &Path,
-    store: &ZipStore,
-) -> Result<Arc<StorySearchIndex>, String> {
-    story_search_index_with_datasets(zip_path, store, None)
-}
-
-/// Generation-scoped index builder: resumable checkpoint state lives inside
-/// `datasets` (attached to the owning `DataView`) so it is automatically
-/// released whenever the generation expires or switches to SQLite.
-pub(crate) fn story_search_index_with_datasets(
     _zip_path: &Path,
     store: &ZipStore,
-    datasets: Option<&Datasets>,
 ) -> Result<Arc<StorySearchIndex>, String> {
     const SLOT: &str = "story_search:story_search_index";
-    const PARTIAL_SLOT: &str = "story_search:partial_index";
     let cache = cache();
     cancellation::check()?;
     let Some(identity_key) = store.opened_identity()? else {
-        // Without a verified file identity, never touch shared cache state or
-        // resumable checkpoints; serve via a private build instead.
-        return Ok(Arc::new(build_story_search_index_resumable(
-            store, None, None,
-        )?));
+        return Ok(Arc::new(build_story_search_index(store)?));
     };
-    let snapshot_lineage = datasets.map(Datasets::lineage);
-    // Probe on-disk identity outside the process-global index mutex so slow
-    // storage never blocks other waiters or publishers on the mutex.
-    let mut build_superseded = store.is_superseded();
-    let mut claimed_slot = false;
     {
         let mut guard = cache.state.lock().expect("story index lock");
         loop {
             cancellation::check()?;
-            let hit = guard.current.as_ref().and_then(|(descriptor, index)| {
-                (descriptor == &identity_key).then(|| Arc::clone(index))
-            });
-            if let Some(index) = hit {
-                guard.record_lineage(snapshot_lineage);
-                crate::diagnostics::record_hit(SLOT);
-                crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
-                drop(guard);
-                // Release any redundant checkpoint in this generation for the
-                // same archive now that the process-global index is published
-                // (e.g., finished by another DataState). Preserve checkpoints
-                // belonging to a different archive identity.
-                if let Some(ds) = datasets {
-                    if let Some(slot) = ds.get_state::<PartialStoryIndexSlot>(PARTIAL_SLOT) {
-                        let mut partial = slot.lock().expect("partial story index lock");
-                        if partial
-                            .as_ref()
-                            .is_some_and(|entry| entry.identity == identity_key)
-                        {
-                            *partial = None;
-                        }
-                    }
+            if let Some((descriptor, index)) = guard.current.as_ref() {
+                if descriptor == &identity_key {
+                    let index = Arc::clone(index);
+                    crate::diagnostics::record_hit(SLOT);
+                    crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
+                    return Ok(index);
                 }
-                return Ok(index);
-            }
-            // If another request is already building the exact same archive
-            // identity (e.g. a newer DataView generation after a JSON gamedata
-            // swap that left the story ZIP unchanged), wait for its single-
-            // flight result instead of duplicating a private full build.
-            if guard.building && guard.building_identity.as_deref() == Some(identity_key.as_str()) {
-                let (next, _) = cache
-                    .ready
-                    .wait_timeout(guard, STORY_INDEX_WAIT_POLL)
-                    .expect("story index lock");
-                guard = next;
-                continue;
-            }
-            // A delayed reader holding an older snapshot generation from the
-            // SAME DataState lineage (e.g., a bundled story ZIP after switching
-            // to a downloaded ZIP at another path) must never evict or
-            // overwrite a newer generation's index. Independent DataState
-            // instances keep separate lineages so they do not suppress each
-            // other's index caching or resumable checkpoints.
-            if guard.is_stale_lineage(snapshot_lineage) {
-                build_superseded = true;
-            }
-            if build_superseded {
-                break;
             }
             if !guard.building {
                 guard.building = true;
-                guard.building_identity = Some(identity_key.clone());
-                claimed_slot = true;
                 break;
             }
             let (next, _) = cache
@@ -241,98 +124,29 @@ pub(crate) fn story_search_index_with_datasets(
             guard = next;
         }
     }
-    if !claimed_slot {
-        cancellation::check()?;
-        // Superseded readers never touch the shared PartialStoryIndexSlot so
-        // they cannot discard or overwrite the active archive's checkpoint.
-        return Ok(Arc::new(build_story_search_index_resumable(
-            store, None, None,
-        )?));
-    }
     let mut build_guard = StoryBuildGuard { cache, done: false };
-    let superseded_after_wait = store.is_superseded();
-    // Recheck cancellation after the unlocked filesystem probe BEFORE mutating
-    // cache ownership or evicting the current index.
-    cancellation::check()?;
-    if superseded_after_wait {
-        // Archive was replaced while we waited for the single-flight slot:
-        // release the build slot cleanly via `build_guard` without evicting
-        // the active index, then run a private superseded build.
+    if store.is_superseded() {
         drop(build_guard);
-        return Ok(Arc::new(build_story_search_index_resumable(
-            store, None, None,
-        )?));
+        return Ok(Arc::new(build_story_search_index(store)?));
     }
-    let mut superseded_before_evict = false;
-    {
-        let mut guard = cache.state.lock().expect("story index lock");
-        cancellation::check()?;
-        // Recheck lineage under the eviction lock in case a newer generation
-        // hit the cache and advanced its watermark during the unlocked
-        // filesystem supersession probe above.
-        if guard.is_stale_lineage(snapshot_lineage) {
-            superseded_before_evict = true;
-        } else {
-            // Reserve the newer lineage watermark BEFORE starting interruptible
-            // work so a delayed older-generation reader cannot publish an
-            // obsolete index if this rebuild is interrupted and resumes later.
-            guard.record_lineage(snapshot_lineage);
-            // Evict any obsolete generation's index before starting a
-            // potentially interrupted rebuild so we never retain both an old
-            // complete index and a new partial checkpoint simultaneously, and
-            // mark the slot unloaded until the rebuild succeeds.
-            if guard.current.take().is_some() {
-                crate::diagnostics::record_load_failed(SLOT);
-            }
-            crate::diagnostics::record_miss(SLOT);
-        }
-    }
-    if superseded_before_evict {
-        drop(build_guard);
-        return Ok(Arc::new(build_story_search_index_resumable(
-            store, None, None,
-        )?));
-    }
-    let partial_slot =
-        datasets.map(|ds| ds.get_or_init_state::<PartialStoryIndexSlot>(PARTIAL_SLOT));
-    let index = Arc::new(build_story_search_index_resumable(
-        store,
-        Some(identity_key.as_str()),
-        partial_slot.as_deref(),
-    )?);
-    // Check supersession outside the index mutex before publishing.
+    crate::diagnostics::record_miss(SLOT);
+    let index = Arc::new(build_story_search_index(store)?);
     let superseded_after = store.is_superseded();
     {
         let mut guard = cache.state.lock().expect("story index lock");
         guard.builds += 1;
-        let stale_generation = guard.is_stale_lineage(snapshot_lineage);
-        if !superseded_after && !stale_generation {
-            guard.record_lineage(snapshot_lineage);
+        if !superseded_after {
             crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
             guard.current = Some((identity_key, Arc::clone(&index)));
         }
         guard.building = false;
-        guard.building_identity = None;
         build_guard.done = true;
     }
     cache.ready.notify_all();
     Ok(index)
 }
 
-fn build_story_search_index_resumable(
-    store: &ZipStore,
-    descriptor: Option<&str>,
-    partial_slot: Option<&PartialStoryIndexSlot>,
-) -> Result<StorySearchIndex, String> {
-    if let Some(slot) = partial_slot {
-        let mut partial = slot.lock().expect("partial story index lock");
-        let stale = partial
-            .as_ref()
-            .is_some_and(|entry| descriptor.is_none_or(|key| entry.identity != key));
-        if stale {
-            *partial = None;
-        }
-    }
+fn build_story_search_index(store: &ZipStore) -> Result<StorySearchIndex, String> {
     let table = load_event_table_for_index(store)?;
     let mut event_ids = HashSet::new();
     let mut jobs = Vec::new();
@@ -371,7 +185,7 @@ fn build_story_search_index_resumable(
             jobs.push((ev_id.as_str(), story_txt, d));
         }
     }
-    let chapters = load_index_chapters(store, &jobs, descriptor, partial_slot)?;
+    let chapters = load_index_chapters(store, &jobs)?;
     Ok(StorySearchIndex {
         event_ids,
         chapters,
@@ -380,62 +194,18 @@ fn build_story_search_index_resumable(
 
 type ChapterJob<'a> = (&'a str, &'a str, &'a Value);
 
-fn job_manifest(jobs: &[ChapterJob<'_>]) -> Vec<JobManifestEntry> {
-    jobs.iter()
-        .map(|(event_id, story_key, data)| {
-            (
-                (*event_id).to_owned(),
-                (*story_key).to_owned(),
-                data.get("storyCode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                data.get("storyName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-            )
-        })
-        .collect()
-}
-
 /// At most four readers share serialized ZIP access, then parse independently.
 /// Ordinals restore the exact oracle order, including which failure surfaces.
-/// When a generation-scoped `partial_slot` and archive identity are provided,
-/// completed chapters are kept in generation-private resumable state across
-/// timeouts without publishing an incomplete index.
 fn load_index_chapters(
     store: &ZipStore,
     jobs: &[ChapterJob<'_>],
-    identity: Option<&str>,
-    partial_slot: Option<&PartialStoryIndexSlot>,
 ) -> Result<Vec<StorySearchChapter>, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let manifest = if identity.is_some() && partial_slot.is_some() {
-        Some(job_manifest(jobs))
-    } else {
-        None
-    };
-    let mut completed_map = identity
-        .zip(partial_slot)
-        .and_then(|(key, slot)| {
-            let expected = manifest.as_ref()?;
-            let mut partial = slot.lock().expect("partial story index lock");
-            partial
-                .take()
-                .filter(|entry| entry.identity == key && &entry.manifest == expected)
-                .map(|entry| entry.completed)
-        })
-        .unwrap_or_default();
-    let remaining: Vec<usize> = (0..jobs.len())
-        .filter(|ordinal| !completed_map.contains_key(ordinal))
-        .collect();
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(4)
-        .min(remaining.len());
+        .min(jobs.len());
     let next = AtomicUsize::new(0);
-    let first_permanent_idx = AtomicUsize::new(usize::MAX);
     let token = cancellation::current();
     let mut results = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
@@ -444,18 +214,10 @@ fn load_index_chapters(
                     let _scope = token.clone().map(cancellation::Scope::enter);
                     let mut completed = Vec::new();
                     while cancellation::check().is_ok() {
-                        let stop_at = first_permanent_idx.load(Ordering::Acquire);
-                        if next.load(Ordering::Relaxed) >= stop_at {
-                            break;
-                        }
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        if idx >= first_permanent_idx.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let Some(&ordinal) = remaining.get(idx) else {
+                        let ordinal = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(event_id, story_key, data)) = jobs.get(ordinal) else {
                             break;
                         };
-                        let (event_id, story_key, data) = jobs[ordinal];
                         let result = read_story_for_index(store, story_key).map(|maybe| {
                             maybe.map(|chapter| StorySearchChapter {
                                 event_id: event_id.to_owned(),
@@ -473,9 +235,6 @@ fn load_index_chapters(
                                 lines: PackedLines::new(chapter.lines),
                             })
                         });
-                        if matches!(result, Err(StoryReadError::Permanent(_))) {
-                            first_permanent_idx.fetch_min(idx, Ordering::AcqRel);
-                        }
                         completed.push((ordinal, result));
                     }
                     completed
@@ -487,63 +246,15 @@ fn load_index_chapters(
             .flat_map(|h| h.join().expect("story index reader panicked"))
             .collect::<Vec<_>>()
     });
+    cancellation::check()?;
     results.sort_unstable_by_key(|(ordinal, _)| *ordinal);
-    let mut first_error: Option<String> = None;
-    let mut has_permanent_error = false;
-    for (ordinal, result) in results {
-        match result {
-            Ok(maybe_chapter) => {
-                completed_map.insert(ordinal, maybe_chapter);
-            }
-            Err(StoryReadError::Permanent(message)) => {
-                has_permanent_error = true;
-                if first_error.is_none() {
-                    first_error = Some(message);
-                }
-            }
-            Err(StoryReadError::Retryable(message)) => {
-                if first_error.is_none() {
-                    first_error = Some(message);
-                }
-            }
+    let mut chapters = Vec::with_capacity(results.len());
+    for (_, result) in results {
+        if let Some(chapter) = result? {
+            chapters.push(chapter);
         }
     }
-    // Preserve parsed chapters and deterministic skips across timeout
-    // cancellation or retryable I/O errors, keyed to the opened archive
-    // identity and job manifest inside the owning generation's `Datasets`.
-    // Never retain partial checkpoints after permanent archive integrity
-    // failures (bad CRC, damaged header, oversized entry) since retrying the
-    // same immutable archive cannot succeed.
-    let save_partial =
-        |completed_map: std::collections::BTreeMap<usize, Option<StorySearchChapter>>| {
-            if store.is_superseded() {
-                return;
-            }
-            if let (Some(key), Some(slot), Some(manifest)) = (identity, partial_slot, manifest) {
-                if !completed_map.is_empty() {
-                    *slot.lock().expect("partial story index lock") = Some(PartialStoryIndex {
-                        identity: key.to_owned(),
-                        manifest,
-                        completed: completed_map,
-                    });
-                }
-            }
-        };
-    if has_permanent_error {
-        if let Some(slot) = partial_slot {
-            *slot.lock().expect("partial story index lock") = None;
-        }
-        return Err(first_error.expect("permanent error message present"));
-    }
-    if let Err(error) = cancellation::check() {
-        save_partial(completed_map);
-        return Err(error);
-    }
-    if let Some(error) = first_error {
-        save_partial(completed_map);
-        return Err(error);
-    }
-    Ok(completed_map.into_values().flatten().collect())
+    Ok(chapters)
 }
 
 const VALID_LINE_TYPES: [&str; 3] = ["dialog", "narration", "choice"];
@@ -584,7 +295,6 @@ pub(crate) fn build_story_search_for_view(
         .ok_or_else(|| "剧情数据不可用。".to_string())?;
     build_story_search_inner(
         &store,
-        Some(&view.datasets),
         StorySearchQuery {
             pattern,
             character,
@@ -607,7 +317,6 @@ pub(crate) fn build_story_search_from_store(
 ) -> Result<Value, String> {
     build_story_search_inner(
         store,
-        None,
         StorySearchQuery {
             pattern,
             character,
@@ -628,11 +337,7 @@ pub(super) struct StorySearchQuery<'a> {
     pub(super) event_id: Option<&'a str>,
 }
 
-fn build_story_search_inner(
-    store: &ZipStore,
-    datasets: Option<&Datasets>,
-    args: StorySearchQuery<'_>,
-) -> Result<Value, String> {
+fn build_story_search_inner(store: &ZipStore, args: StorySearchQuery<'_>) -> Result<Value, String> {
     let StorySearchQuery {
         pattern,
         character,
@@ -676,8 +381,8 @@ fn build_story_search_inner(
             return super::sqlite_search::search(&db, &args, &regex);
         }
     }
-    let index = story_search_index_with_datasets(zip_path, store, datasets)
-        .map_err(|e| format!("读取剧情数据索引失败：{e}"))?;
+    let index =
+        story_search_index(zip_path, store).map_err(|e| format!("读取剧情数据索引失败：{e}"))?;
 
     if let Some(event_id) = event_id {
         if !index.event_ids.contains(event_id) {
@@ -807,199 +512,8 @@ pub fn render_story_search(data: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    fn write_story_zip(path: &Path, chapters: &[(&str, &str)]) {
-        let file = std::fs::File::create(path).unwrap();
-        let mut zip = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default();
-        let infos: Vec<Value> = chapters
-            .iter()
-            .enumerate()
-            .map(|(idx, (key, _))| {
-                json!({
-                    "storyTxt": key,
-                    "storyCode": format!("ST-{}", idx + 1),
-                    "storyName": format!("Chapter {}", idx + 1),
-                    "storySort": idx as i64,
-                })
-            })
-            .collect();
-        let review = json!({
-            "ev_test": {
-                "entryType": "ACTIVITY",
-                "name": "Test Event",
-                "infoUnlockDatas": infos,
-            }
-        });
-        zip.start_file("zh_CN/gamedata/excel/story_review_table.json", options)
-            .unwrap();
-        zip.write_all(&serde_json::to_vec(&review).unwrap())
-            .unwrap();
-        for (key, text) in chapters {
-            let entry = format!("zh_CN/gamedata/story/{key}.json");
-            let doc = json!({
-                "storyList": [
-                    { "prop": "name", "attributes": { "name": "Amiya", "content": text } }
-                ]
-            });
-            zip.start_file(entry, options).unwrap();
-            zip.write_all(&serde_json::to_vec(&doc).unwrap()).unwrap();
-        }
-        zip.finish().unwrap();
-    }
-
-    #[test]
-    fn partial_story_index_is_generation_scoped_and_validates_job_manifest() {
-        let dir = std::env::temp_dir().join(format!("prts-story-partial-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let zip_path = dir.join("story.zip");
-        write_story_zip(&zip_path, &[("ch1", "hello one"), ("ch2", "hello two")]);
-        let store = ZipStore::new(&zip_path);
-        let identity = store.opened_identity().unwrap().unwrap();
-        let jobs_full_data = [
-            json!({"storyTxt": "ch1", "storyCode": "ST-1", "storyName": "Chapter 1"}),
-            json!({"storyTxt": "ch2", "storyCode": "ST-2", "storyName": "Chapter 2"}),
-        ];
-        let jobs_full: Vec<ChapterJob<'_>> = vec![
-            ("ev_test", "ch1", &jobs_full_data[0]),
-            ("ev_test", "ch2", &jobs_full_data[1]),
-        ];
-
-        // Seed a generation-scoped partial checkpoint inside Datasets.
-        let datasets = Arc::new(Datasets::new());
-        let slot =
-            datasets.get_or_init_state::<PartialStoryIndexSlot>("story_search:partial_index");
-        {
-            let mut guard = slot.lock().unwrap();
-            let mut completed = std::collections::BTreeMap::new();
-            completed.insert(
-                0,
-                Some(StorySearchChapter {
-                    event_id: "ev_test".into(),
-                    story_key: "ch1".into(),
-                    story_code: "ST-1".into(),
-                    story_name: "Chapter 1".into(),
-                    lines: PackedLines::new(Vec::new()),
-                }),
-            );
-            completed.insert(
-                1,
-                Some(StorySearchChapter {
-                    event_id: "ev_supplement".into(),
-                    story_key: "supp".into(),
-                    story_code: "SUP-1".into(),
-                    story_name: "Supplement".into(),
-                    lines: PackedLines::new(Vec::new()),
-                }),
-            );
-            *guard = Some(PartialStoryIndex {
-                identity: identity.clone(),
-                manifest: vec![
-                    (
-                        "ev_test".into(),
-                        "ch1".into(),
-                        "ST-1".into(),
-                        "Chapter 1".into(),
-                    ),
-                    (
-                        "ev_supplement".into(),
-                        "supp".into(),
-                        "SUP-1".into(),
-                        "Supplement".into(),
-                    ),
-                ],
-                completed,
-            });
-        }
-
-        // If the rebuilt job manifest differs (supplement absent), stale checkpoint
-        // entries must be discarded rather than published into the result.
-        let jobs_without_supp = vec![("ev_test", "ch1", &jobs_full_data[0])];
-        let chapters =
-            load_index_chapters(&store, &jobs_without_supp, Some(&identity), Some(&slot)).unwrap();
-        assert_eq!(chapters.len(), 1);
-        assert_eq!(chapters[0].event_id, "ev_test");
-        assert_eq!(chapters[0].lines.len(), 1);
-
-        // Seed a matching nonempty checkpoint for `jobs_full`, then cancel before
-        // completing chapter 2: the checkpoint must be re-persisted into `slot`,
-        // reused on retry, and released when the owning `Datasets` generation drops.
-        {
-            let mut guard = slot.lock().unwrap();
-            let mut completed = std::collections::BTreeMap::new();
-            completed.insert(
-                0,
-                Some(StorySearchChapter {
-                    event_id: "ev_test".into(),
-                    story_key: "ch1".into(),
-                    story_code: "ST-1-CACHED".into(),
-                    story_name: "Chapter 1".into(),
-                    lines: PackedLines::new(Vec::new()),
-                }),
-            );
-            *guard = Some(PartialStoryIndex {
-                identity: identity.clone(),
-                manifest: job_manifest(&jobs_full),
-                completed,
-            });
-        }
-        let token = Arc::new(AtomicBool::new(true));
-        let err = {
-            let _scope = cancellation::Scope::enter(Arc::clone(&token));
-            load_index_chapters(&store, &jobs_full, Some(&identity), Some(&slot))
-        }
-        .err()
-        .expect("cancelled build should fail");
-        assert!(!err.is_empty());
-        assert!(
-            slot.lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|entry| entry.completed.contains_key(&0)),
-            "interrupted build must retain completed chapter in generation slot"
-        );
-
-        // Retry with cancellation cleared: chapter 0 is reused from the checkpoint
-        // while chapter 1 is loaded from the archive.
-        token.store(false, Ordering::Relaxed);
-        let resumed =
-            load_index_chapters(&store, &jobs_full, Some(&identity), Some(&slot)).unwrap();
-        assert_eq!(resumed.len(), 2);
-        assert_eq!(resumed[0].story_code, "ST-1-CACHED");
-        assert_eq!(resumed[1].story_code, "ST-2");
-        assert_eq!(resumed[1].lines.len(), 1);
-
-        // Re-seed an interrupted checkpoint and confirm dropping `Datasets` releases it.
-        {
-            let mut guard = slot.lock().unwrap();
-            let mut completed = std::collections::BTreeMap::new();
-            completed.insert(
-                0,
-                Some(StorySearchChapter {
-                    event_id: "ev_test".into(),
-                    story_key: "ch1".into(),
-                    story_code: "ST-1".into(),
-                    story_name: "Chapter 1".into(),
-                    lines: PackedLines::new(Vec::new()),
-                }),
-            );
-            *guard = Some(PartialStoryIndex {
-                identity: identity.clone(),
-                manifest: job_manifest(&jobs_full),
-                completed,
-            });
-        }
-        let weak_slot = Arc::downgrade(&slot);
-        drop(slot);
-        drop(datasets);
-        assert!(
-            weak_slot.upgrade().is_none(),
-            "partial index state must be released when owning Datasets generation drops"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    use std::sync::mpsc;
 
     static STORY_INDEX_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1008,8 +522,6 @@ mod tests {
         let _test_guard = STORY_INDEX_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::mpsc;
         let dir =
             std::env::temp_dir().join(format!("prts-story-waiter-cancel-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1044,14 +556,12 @@ mod tests {
         let w_token = Arc::clone(&token);
         let waiter = std::thread::spawn(move || {
             let _scope = cancellation::Scope::enter(w_token);
-            let res = story_search_index_with_datasets(&w_path, &w_store, None).map(|_| ());
+            let res = story_search_index(&w_path, &w_store).map(|_| ());
             let _ = waiter_tx.send(res);
         });
         std::thread::sleep(Duration::from_millis(15));
         token.store(true, Ordering::Release);
 
-        // Bounded wait so a regression fails fast instead of hanging CI; always
-        // release the builder guard before asserting or joining the waiter.
         let waiter_res = waiter_rx.recv_timeout(Duration::from_secs(2));
         let still_building = cache.state.lock().unwrap().building;
         drop(reset);
@@ -1123,342 +633,5 @@ mod tests {
         assert_eq!(index_build_count(), before + 1);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn independent_data_states_do_not_classify_earlier_generation_as_superseded() {
-        let _test_guard = STORY_INDEX_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir =
-            std::env::temp_dir().join(format!("prts-independent-lineage-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let zip_a = dir.join("a.zip");
-        let zip_b = dir.join("b.zip");
-        for path in [&zip_a, &zip_b] {
-            crate::storage::write_zip_entries(
-                path,
-                &[("zh_CN/gamedata/excel/story_review_table.json", b"{}")],
-            )
-            .unwrap();
-        }
-        let store_a = ZipStore::new(&zip_a);
-        let store_b = ZipStore::new(&zip_b);
-        let datasets_a = Datasets::with_lineage(101, 1);
-        let datasets_b = Datasets::with_lineage(202, 2);
-
-        let _ = story_search_index_with_datasets(&zip_b, &store_b, Some(&datasets_b)).unwrap();
-        let before = index_build_count();
-        let a_first =
-            story_search_index_with_datasets(&zip_a, &store_a, Some(&datasets_a)).unwrap();
-        let a_second =
-            story_search_index_with_datasets(&zip_a, &store_a, Some(&datasets_a)).unwrap();
-        assert!(
-            Arc::ptr_eq(&a_first, &a_second),
-            "independent DataState with lower generation must still cache its story index"
-        );
-        assert_eq!(index_build_count(), before + 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn same_archive_cache_hit_advances_lineage_generation_watermark() {
-        let _test_guard = STORY_INDEX_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("prts-aba-watermark-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let zip_a = dir.join("a.zip");
-        let zip_b = dir.join("b.zip");
-        for path in [&zip_a, &zip_b] {
-            crate::storage::write_zip_entries(
-                path,
-                &[("zh_CN/gamedata/excel/story_review_table.json", b"{}")],
-            )
-            .unwrap();
-        }
-        let store_a = ZipStore::new(&zip_a);
-        let store_b = ZipStore::new(&zip_b);
-        let gen1 = Datasets::with_lineage(777, 1);
-        let gen2 = Datasets::with_lineage(777, 2);
-        let gen3 = Datasets::with_lineage(777, 3);
-
-        // Gen 1 indexes A; gen 3 switches back to A and hits cache, advancing
-        // the lineage watermark to 3.
-        let a_gen1 = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen1)).unwrap();
-        let a_gen3 = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen3)).unwrap();
-        assert!(Arc::ptr_eq(&a_gen1, &a_gen3));
-        // An older gen 1 cache hit must not lower the watermark below 3.
-        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen1)).unwrap();
-
-        // A delayed gen 2 reader for archive B must now be classified as
-        // superseded and must NOT evict gen 3's active index for A.
-        let _ = story_search_index_with_datasets(&zip_b, &store_b, Some(&gen2)).unwrap();
-        let before = index_build_count();
-        let a_after = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen3)).unwrap();
-        assert!(
-            Arc::ptr_eq(&a_gen3, &a_after),
-            "delayed generation-2 reader must not evict generation-3's active index"
-        );
-        assert_eq!(index_build_count(), before);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn corrupt_deflate_story_supplement_falls_back_to_review_table() {
-        let _test_guard = STORY_INDEX_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("prts-corrupt-supp-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let zip_path = dir.join("story.zip");
-
-        let mut buf = Vec::new();
-        {
-            use std::io::Write as _;
-            let mut cursor = std::io::Cursor::new(&mut buf);
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            let stored = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            writer
-                .start_file("zh_CN/gamedata/excel/story_review_table.json", stored)
-                .unwrap();
-            writer
-                .write_all(br#"{"ev1":{"entryType":"ACTIVITY","infoUnlockDatas":[]}}"#)
-                .unwrap();
-            let deflated = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            writer
-                .start_file("zh_CN/story_supplement.json", deflated)
-                .unwrap();
-            writer
-                .write_all(b"{\"events\":[{\"event_id\":\"sup1\",\"chapters\":[]}]}")
-                .unwrap();
-            writer.finish().unwrap();
-        }
-        // Corrupt the compressed payload of `zh_CN/story_supplement.json`
-        // (located immediately after its local file header) so flate2 fails
-        // with InvalidInput / InvalidData during decompression.
-        let needle = b"zh_CN/story_supplement.json";
-        let pos = buf
-            .windows(needle.len())
-            .position(|w| w == needle)
-            .expect("local header filename");
-        let payload_start = pos + needle.len();
-        for b in &mut buf[payload_start..payload_start + 8] {
-            *b ^= 0xff;
-        }
-        std::fs::write(&zip_path, &buf).unwrap();
-
-        let store = ZipStore::new(&zip_path);
-        let idx = story_search_index(&zip_path, &store)
-            .expect("corrupt optional story_supplement.json must fall back to review table");
-        assert!(idx.chapters.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn interrupted_newer_generation_rebuild_blocks_obsolete_generation_publication() {
-        let _test_guard = STORY_INDEX_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!(
-            "prts-interrupted-watermark-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let zip_a = dir.join("a.zip");
-        let zip_b = dir.join("b.zip");
-        crate::storage::write_zip_entries(
-            &zip_a,
-            &[("zh_CN/gamedata/excel/story_review_table.json", b"{}")],
-        )
-        .unwrap();
-        // Make archive B's review table unreadable so gen 2's admitted rebuild
-        // fails after reserving the lineage watermark.
-        crate::storage::write_zip_entries(
-            &zip_b,
-            &[("zh_CN/gamedata/excel/story_review_table.json", b"{bad-json")],
-        )
-        .unwrap();
-
-        let store_a = ZipStore::new(&zip_a);
-        let store_b = ZipStore::new(&zip_b);
-        let gen1 = Datasets::with_lineage(888, 1);
-        let gen2 = Datasets::with_lineage(888, 2);
-
-        // Gen 1 initially populates archive A.
-        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen1)).unwrap();
-        // Gen 2 admits a rebuild for archive B, evicts A, reserves watermark 2,
-        // and then fails mid-build.
-        assert!(story_search_index_with_datasets(&zip_b, &store_b, Some(&gen2)).is_err());
-
-        // A delayed gen 1 reader for A may still build privately to answer its
-        // own request, but must NOT republish A globally over watermark 2.
-        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&gen1)).unwrap();
-        let guard = cache().state.lock().unwrap();
-        assert!(
-            guard.current.is_none(),
-            "delayed generation-1 reader must not publish an obsolete index after generation-2 reserved ownership"
-        );
-        assert_eq!(guard.lineage_watermarks.get(&888), Some(&2));
-        drop(guard);
-
-        // An independent DataState hitting archive A must NOT clear state 888's
-        // watermark (so a delayed gen 1 of state 888 still cannot evict A).
-        let other = Datasets::with_lineage(999, 1);
-        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&other)).unwrap();
-        assert!(story_search_index_with_datasets(&zip_b, &store_b, Some(&gen1)).is_err());
-        let guard = cache().state.lock().unwrap();
-        assert!(
-            guard.current.is_some(),
-            "delayed reader from state 888 must not evict shared index after unrelated state 999 hit"
-        );
-        assert_eq!(guard.lineage_watermarks.get(&888), Some(&2));
-        drop(guard);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn damaged_chapter_zip_header_propagates_and_does_not_retain_partial_checkpoint() {
-        let _test_guard = STORY_INDEX_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir =
-            std::env::temp_dir().join(format!("prts-damaged-chapter-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let zip_path = dir.join("story.zip");
-
-        let mut buf = Vec::new();
-        {
-            use std::io::Write as _;
-            let mut cursor = std::io::Cursor::new(&mut buf);
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            let stored = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            writer
-                .start_file("zh_CN/gamedata/excel/story_review_table.json", stored)
-                .unwrap();
-            writer
-                .write_all(
-                    br#"{"ev1":{"entryType":"ACTIVITY","infoUnlockDatas":[{"storyTxt":"ev/ok","storyCode":"S-1","storyName":"OK"},{"storyTxt":"ev/bad","storyCode":"S-2","storyName":"Bad"}]}}"#,
-                )
-                .unwrap();
-            writer
-                .start_file("zh_CN/gamedata/story/ev/ok.json", stored)
-                .unwrap();
-            writer
-                .write_all(br#"{"storyCode":"S-1","storyName":"OK","storyList":[]}"#)
-                .unwrap();
-            writer
-                .start_file("zh_CN/gamedata/story/ev/bad.json", stored)
-                .unwrap();
-            writer
-                .write_all(br#"{"storyCode":"S-2","storyName":"Bad","storyList":[]}"#)
-                .unwrap();
-            writer.finish().unwrap();
-        }
-        // Corrupt the local file header signature ("PK\x03\x04") of `ev/bad.json`
-        // so `archive.by_name()` fails with `ZipError::InvalidArchive`.
-        let needle = b"zh_CN/gamedata/story/ev/bad.json";
-        let name_pos = buf
-            .windows(needle.len())
-            .position(|w| w == needle)
-            .expect("local header filename");
-        let lfh_pos = name_pos - 30;
-        assert_eq!(&buf[lfh_pos..lfh_pos + 4], b"PK\x03\x04");
-        buf[lfh_pos] = b'X';
-        std::fs::write(&zip_path, &buf).unwrap();
-
-        let store = ZipStore::new(&zip_path);
-        let datasets = Datasets::new();
-        assert!(
-            story_search_index_with_datasets(&zip_path, &store, Some(&datasets)).is_err(),
-            "damaged chapter local header must propagate instead of silently omitting the chapter"
-        );
-        let slot =
-            datasets.get_or_init_state::<PartialStoryIndexSlot>("story_search:partial_index");
-        assert!(
-            slot.lock().unwrap().is_none(),
-            "permanent archive integrity error must not retain a partial story checkpoint"
-        );
-        assert!(
-            super::super::reader::read_activity_from_store(&store, "ev1", true, None, 10).is_err(),
-            "read_activity must propagate damaged chapter header errors"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn stale_partial_checkpoint_is_retired_when_replacement_catalog_fails() {
-        let _test_guard = STORY_INDEX_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir =
-            std::env::temp_dir().join(format!("prts-stale-checkpoint-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let zip_a = dir.join("a.zip");
-        let zip_b = dir.join("b.zip");
-        crate::storage::write_zip_entries(
-            &zip_a,
-            &[(
-                "zh_CN/gamedata/excel/story_review_table.json",
-                br#"{"ev1":{"entryType":"ACTIVITY","infoUnlockDatas":[{"storyTxt":"ev/ok","storyCode":"S-1","storyName":"OK"}]}}"#,
-            )],
-        )
-        .unwrap();
-        crate::storage::write_zip_entries(
-            &zip_b,
-            &[("zh_CN/gamedata/excel/story_review_table.json", b"{bad-json")],
-        )
-        .unwrap();
-
-        let store_a = ZipStore::new(&zip_a);
-        let store_b = ZipStore::new(&zip_b);
-        let datasets = Datasets::new();
-        let slot =
-            datasets.get_or_init_state::<PartialStoryIndexSlot>("story_search:partial_index");
-        let identity_a = store_a.opened_identity().unwrap().expect("identity a");
-        *slot.lock().unwrap() = Some(PartialStoryIndex {
-            identity: identity_a,
-            manifest: Vec::new(),
-            completed: std::collections::BTreeMap::new(),
-        });
-
-        // A retryable cancellation on the same archive preserves the checkpoint.
-        let cancelled = Arc::new(AtomicBool::new(true));
-        let _scope = cancellation::Scope::enter(cancelled);
-        assert!(story_search_index_with_datasets(&zip_a, &store_a, Some(&datasets)).is_err());
-        drop(_scope);
-        assert!(
-            slot.lock().unwrap().is_some(),
-            "same-identity retryable failure should preserve partial checkpoint"
-        );
-
-        // Replacing the story archive with a broken review table must retire
-        // the obsolete archive's checkpoint immediately before catalog load.
-        assert!(story_search_index_with_datasets(&zip_b, &store_b, Some(&datasets)).is_err());
-        assert!(
-            slot.lock().unwrap().is_none(),
-            "stale partial checkpoint must be cleared when a different archive fails catalog load"
-        );
-
-        // If another DataState publishes archive A into the shared index while
-        // `datasets` still holds a partial checkpoint for A, a subsequent cache
-        // hit from `datasets` must release that redundant checkpoint.
-        let other = Datasets::new();
-        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&other)).unwrap();
-        let identity_a = store_a.opened_identity().unwrap().expect("identity a");
-        *slot.lock().unwrap() = Some(PartialStoryIndex {
-            identity: identity_a,
-            manifest: Vec::new(),
-            completed: std::collections::BTreeMap::new(),
-        });
-        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&datasets)).unwrap();
-        assert!(
-            slot.lock().unwrap().is_none(),
-            "shared cache hit must release redundant same-archive partial checkpoint"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

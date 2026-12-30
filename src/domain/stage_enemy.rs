@@ -234,62 +234,27 @@ pub fn render_stage_enemies(data: &Value) -> String {
 // get_enemy_appearances (reverse index)
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct PartialAppearanceBuild {
-    /// Only stages whose level read completed cleanly are checkpointed so
-    /// transient I/O errors are retried on resume without duplicating entries.
-    completed: std::collections::BTreeMap<usize, Vec<(String, i64)>>,
-}
-
 fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, String> {
-    // Preserve per-generation scan progress across caller timeouts so slow cold
-    // builds finish on retry without publishing partial data; retain checkpoints
-    // until Datasets::get_or_load_counted actually publishes the index.
-    let progress = view
-        .datasets
-        .get_or_init_state::<std::sync::Mutex<PartialAppearanceBuild>>(
-            "stage_enemy:enemy_appearance_progress",
-        );
-    let result = view.datasets.get_or_load_counted(
+    view.datasets.get_or_load_counted(
         "stage_enemy:enemy_appearance_index",
         || {
             let stages = stages_map(view)?;
             let Some(store) = levels_store(view) else {
                 return Ok(crate::domain::enemy_db::OrderedMap::new());
             };
-            let mut state = progress.lock().expect("enemy appearance progress lock");
-            let entries: Vec<(&String, &Value)> = stages.iter().collect();
-            let mut first_io_error: Option<String> = None;
-            for (ordinal, (_stage_id, stage)) in entries.iter().enumerate() {
-                if state.completed.contains_key(&ordinal) {
-                    continue;
-                }
+            let mut index = AppearanceIndex::new();
+            for (stage_id, stage) in stages.iter() {
                 crate::text::cancellation::check()?;
                 let Some(level_id) = stage.get("levelId").and_then(Value::as_str) else {
-                    state.completed.insert(ordinal, Vec::new());
                     continue;
                 };
                 let path = level_path(level_id);
-                // Checkpoint confirmed-absent or permanently corrupt/unsafe
-                // levels so partial datasets on slow storage make forward
-                // progress across retries, while leaving transient storage I/O
-                // errors uncheckpointed for retry.
                 match store.exists(&path) {
-                    Ok(false) => {
-                        state.completed.insert(ordinal, Vec::new());
-                        continue;
-                    }
-                    Err(err) if err.is_permanent_entry_error() => {
-                        state.completed.insert(ordinal, Vec::new());
-                        continue;
-                    }
-                    Err(err) => {
-                        first_io_error.get_or_insert_with(|| err.to_string());
-                        continue;
-                    }
                     Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(err) if err.is_missing_or_malformed() => continue,
+                    Err(err) => return Err(err.to_string()),
                 }
-                crate::text::cancellation::check()?;
                 // Reverse lookup only counts wave actions. Map tiles, routes,
                 // and enemy attribute overrides are used by other tools, not
                 // by this index, and need not become temporary Value trees.
@@ -297,45 +262,17 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     .read_json_projected(&path, Projection::Fields(&[("waves", Projection::All)]))
                 {
                     Ok(level) => level,
-                    Err(err) if err.is_permanent_entry_error() => {
-                        state.completed.insert(ordinal, Vec::new());
-                        continue;
-                    }
-                    Err(err) => {
-                        first_io_error.get_or_insert_with(|| err.to_string());
-                        continue;
-                    }
+                    Err(err) if err.is_missing_or_malformed() => continue,
+                    Err(err) => return Err(err.to_string()),
                 };
                 if !level.is_object() {
-                    state.completed.insert(ordinal, Vec::new());
                     continue;
                 }
-                let counts: Vec<(String, i64)> = spawn_counts(&level)
-                    .iter()
-                    .map(|(enemy_id, count)| (enemy_id.to_owned(), *count))
-                    .collect();
-                state.completed.insert(ordinal, counts);
-            }
-            // Recheck cancellation and ensure no stage hit a transient I/O
-            // failure before aggregating; keep `state.completed` intact until
-            // the cache accepts the completed index so a late deadline never
-            // discards resumable scan progress.
-            crate::text::cancellation::check()?;
-            if let Some(error) = first_io_error {
-                return Err(error);
-            }
-            let mut index = AppearanceIndex::new();
-            for (ordinal, (stage_id, _)) in entries.iter().enumerate() {
-                if ordinal % 64 == 0 {
-                    crate::text::cancellation::check()?;
-                }
-                if let Some(counts) = state.completed.get(&ordinal) {
-                    for (enemy_id, count) in counts {
-                        if let Some(entry) = index.get_mut(enemy_id) {
-                            entry.push(((*stage_id).clone(), *count));
-                        } else {
-                            index.insert(enemy_id, vec![((*stage_id).clone(), *count)]);
-                        }
+                for (enemy_id, count) in spawn_counts(&level).iter() {
+                    if let Some(entry) = index.get_mut(enemy_id) {
+                        entry.push((stage_id.clone(), *count));
+                    } else {
+                        index.insert(enemy_id, vec![(stage_id.clone(), *count)]);
                     }
                 }
             }
@@ -343,19 +280,7 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
             Ok(index)
         },
         |index| index.len() as u64,
-    );
-    // Clear the per-stage checkpoint whenever the index was published into this
-    // generation's cache, even if the initiating caller's deadline expired right
-    // after publication.
-    if view
-        .datasets
-        .is_loaded("stage_enemy:enemy_appearance_index")
-    {
-        if let Ok(mut state) = progress.lock() {
-            state.completed.clear();
-        }
-    }
-    result
+    )
 }
 
 /// enemyId → [(stageId, spawn count)] in stage-table + level-file order.
@@ -626,23 +551,15 @@ mod tests {
         let excel = root.join("excel");
         let levels = root.join("levels");
         std::fs::create_dir_all(&excel).unwrap();
-        std::fs::create_dir_all(&levels).unwrap();
+        std::fs::create_dir_all(levels.join("zh_CN/gamedata/levels/obt/main")).unwrap();
         std::fs::write(
             excel.join("stage_table.json"),
-            r#"{"stages":{"s1":{"stageId":"s1","code":"1-1","name":"A","levelId":"obt/main/level_1"},"s2":{"stageId":"s2","code":"1-2","name":"B","levelId":"obt/main/level_2"}}}"#,
+            r#"{"stages":{"s1":{"stageId":"s1","code":"1-1","name":"A","levelId":"obt/main/level_1"}}}"#,
         )
         .unwrap();
-        std::fs::create_dir_all(levels.join("zh_CN/gamedata/levels/obt/main")).unwrap();
-        let level1 = levels.join("zh_CN/gamedata/levels/obt/main/level_1.json");
-        let level2 = levels.join("zh_CN/gamedata/levels/obt/main/level_2.json");
         std::fs::write(
-            &level1,
+            levels.join("zh_CN/gamedata/levels/obt/main/level_1.json"),
             r#"{"waves":[{"fragments":[{"actions":[{"actionType":"SPAWN","key":"enemy_1","count":2}]}]}]}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            &level2,
-            r#"{"waves":[{"fragments":[{"actions":[{"actionType":"SPAWN","key":"enemy_1","count":3}]}]}]}"#,
         )
         .unwrap();
         let view = DataView {
@@ -654,109 +571,18 @@ mod tests {
             database: None,
             datasets: Arc::new(Datasets::default()),
         };
-        // Seed progress as if stage s1 completed right before a timeout, then
-        // interrupt before s2: nothing is published yet, and deleting level_1
-        // proves retry resumes from s2 without rereading or duplicating s1.
-        {
-            let progress = view
-                .datasets
-                .get_or_init_state::<std::sync::Mutex<PartialAppearanceBuild>>(
-                    "stage_enemy:enemy_appearance_progress",
-                );
-            let mut state = progress.lock().unwrap();
-            state.completed.insert(0, vec![("enemy_1".to_string(), 2)]);
-        }
         {
             let token = Arc::new(AtomicBool::new(true));
             let _scope = crate::text::cancellation::Scope::enter(token);
             assert!(enemy_appearance_index(&view).is_err());
         }
-        std::fs::remove_file(&level1).unwrap();
-        let built = enemy_appearance_index(&view).expect("resumed retry succeeds");
+        assert!(!view
+            .datasets
+            .is_loaded("stage_enemy:enemy_appearance_index"));
+        let built = enemy_appearance_index(&view).expect("subsequent build succeeds");
         assert_eq!(
             built.get("enemy_1").map(Vec::as_slice),
-            Some(&[("s1".to_string(), 2), ("s2".to_string(), 3)][..])
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn overlong_level_filename_is_skipped_without_failing_valid_stages() {
-        let root =
-            std::env::temp_dir().join(format!("prts-enemy-namelen-{}", uuid::Uuid::new_v4()));
-        let excel = root.join("excel");
-        let levels = root.join("levels");
-        std::fs::create_dir_all(&excel).unwrap();
-        std::fs::create_dir_all(levels.join("zh_CN/gamedata/levels/obt/main")).unwrap();
-        let overlong = format!("obt/main/{}", "x".repeat(300));
-        std::fs::write(
-            excel.join("stage_table.json"),
-            format!(
-                r#"{{"stages":{{"s_bad":{{"stageId":"s_bad","code":"0-0","name":"Bad","levelId":"{overlong}"}},"s_ok":{{"stageId":"s_ok","code":"1-1","name":"OK","levelId":"obt/main/level_ok"}}}}}}"#
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            levels.join("zh_CN/gamedata/levels/obt/main/level_ok.json"),
-            r#"{"waves":[{"fragments":[{"actions":[{"actionType":"SPAWN","key":"enemy_ok","count":4}]}]}]}"#,
-        )
-        .unwrap();
-        let view = DataView {
-            excel_root: Some(excel),
-            levels_root: Some(levels),
-            story_zip: None,
-            excel_zip: None,
-            levels_zip: None,
-            database: None,
-            datasets: Arc::new(Datasets::default()),
-        };
-        let built = enemy_appearance_index(&view)
-            .expect("overlong level filename must be skipped instead of failing the index");
-        assert_eq!(
-            built.get("enemy_ok").map(Vec::as_slice),
-            Some(&[("s_ok".to_string(), 4)][..])
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cyclic_level_symlink_is_skipped_without_failing_valid_stages() {
-        let root = std::env::temp_dir().join(format!("prts-enemy-eloop-{}", uuid::Uuid::new_v4()));
-        let excel = root.join("excel");
-        let levels = root.join("levels");
-        let main_dir = levels.join("zh_CN/gamedata/levels/obt/main");
-        std::fs::create_dir_all(&excel).unwrap();
-        std::fs::create_dir_all(&main_dir).unwrap();
-        std::os::unix::fs::symlink(
-            main_dir.join("level_loop.json"),
-            main_dir.join("level_loop.json"),
-        )
-        .unwrap();
-        std::fs::write(
-            excel.join("stage_table.json"),
-            r#"{"stages":{"s_loop":{"stageId":"s_loop","code":"0-0","name":"Loop","levelId":"obt/main/level_loop"},"s_ok":{"stageId":"s_ok","code":"1-1","name":"OK","levelId":"obt/main/level_ok"}}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            main_dir.join("level_ok.json"),
-            r#"{"waves":[{"fragments":[{"actions":[{"actionType":"SPAWN","key":"enemy_ok","count":5}]}]}]}"#,
-        )
-        .unwrap();
-        let view = DataView {
-            excel_root: Some(excel),
-            levels_root: Some(levels),
-            story_zip: None,
-            excel_zip: None,
-            levels_zip: None,
-            database: None,
-            datasets: Arc::new(Datasets::default()),
-        };
-        let built = enemy_appearance_index(&view)
-            .expect("cyclic symlink level must be skipped instead of failing the index");
-        assert_eq!(
-            built.get("enemy_ok").map(Vec::as_slice),
-            Some(&[("s_ok".to_string(), 5)][..])
+            Some(&[("s1".to_string(), 2)][..])
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -23,7 +23,7 @@ fn read_char_dict(store: &ZipStore) -> Result<Map<String, Value>, String> {
         Ok(exists) => exists,
         Err(error) => {
             crate::text::cancellation::check()?;
-            if !error.is_permanent_entry_error() {
+            if !error.is_missing_or_malformed() {
                 return Err(error.to_string());
             }
             false
@@ -38,7 +38,7 @@ fn read_char_dict(store: &ZipStore) -> Result<Map<String, Value>, String> {
         Ok(_) => Ok(Map::new()),
         Err(error) => {
             crate::text::cancellation::check()?;
-            if !error.is_permanent_entry_error() {
+            if !error.is_missing_or_malformed() {
                 return Err(error.to_string());
             }
             Ok(Map::new())

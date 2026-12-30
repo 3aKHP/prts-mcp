@@ -48,71 +48,14 @@ impl Drop for LoadGuard<'_> {
     }
 }
 
-/// RAII handle for one `DataState` lineage. Shared via `Arc` between the
-/// `DataState` and all outstanding `Datasets` snapshots it creates; dropping
-/// the final reference retires that lineage's watermarks from process-global
-/// diagnostics and story-index registries.
-pub(crate) struct LineageToken {
-    state_id: u64,
-}
-
-impl LineageToken {
-    pub(crate) fn new(state_id: u64) -> Self {
-        Self { state_id }
-    }
-
-    pub(crate) fn id(&self) -> u64 {
-        self.state_id
-    }
-}
-
-impl Drop for LineageToken {
-    fn drop(&mut self) {
-        if self.state_id != 0 {
-            crate::diagnostics::retire_lineage(self.state_id);
-            crate::domain::story::search::retire_lineage(self.state_id);
-        }
-    }
-}
-
+#[derive(Default)]
 pub struct Datasets {
-    owner_state_id: u64,
-    _lineage_token: Option<Arc<LineageToken>>,
-    generation: u64,
     slots: RwLock<HashMap<String, Arc<DatasetSlot>>>,
-}
-
-impl Default for Datasets {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Datasets {
     pub fn new() -> Self {
-        Self::with_lineage(0, crate::diagnostics::next_cache_generation())
-    }
-
-    pub(crate) fn with_lineage(owner_state_id: u64, generation: u64) -> Self {
-        Self {
-            owner_state_id,
-            _lineage_token: None,
-            generation,
-            slots: RwLock::new(HashMap::new()),
-        }
-    }
-
-    pub(crate) fn with_lineage_token(lineage: Arc<LineageToken>, generation: u64) -> Self {
-        Self {
-            owner_state_id: lineage.id(),
-            _lineage_token: Some(lineage),
-            generation,
-            slots: RwLock::new(HashMap::new()),
-        }
-    }
-
-    pub(crate) fn lineage(&self) -> (u64, u64) {
-        (self.owner_state_id, self.generation)
+        Self::default()
     }
 
     fn lookup(&self, name: &str) -> Option<Arc<DatasetSlot>> {
@@ -204,14 +147,8 @@ impl Datasets {
         let value = match load() {
             Ok(value) => value,
             Err(err) => {
-                // Only clear global loaded/count diagnostics on genuine load
-                // failures belonging to the current generation.
                 if crate::text::cancellation::check().is_ok() {
-                    crate::diagnostics::record_load_failed_for_generation(
-                        name,
-                        self.owner_state_id,
-                        self.generation,
-                    );
+                    crate::diagnostics::record_load_failed(name);
                 }
                 return Err(err);
             }
@@ -225,17 +162,8 @@ impl Datasets {
             slot.loaded.store(true, Ordering::Release);
             guard.done = true;
             match metric {
-                Some(count) => crate::diagnostics::record_loaded_for_generation(
-                    name,
-                    count,
-                    self.owner_state_id,
-                    self.generation,
-                ),
-                None => crate::diagnostics::record_loaded_absent_for_generation(
-                    name,
-                    self.owner_state_id,
-                    self.generation,
-                ),
+                Some(count) => crate::diagnostics::record_loaded(name, count),
+                None => crate::diagnostics::record_loaded_absent(name),
             }
         }
         slot.ready.notify_all();
@@ -259,16 +187,6 @@ impl Datasets {
         state.value = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
         slot.loaded.store(true, Ordering::Release);
         value
-    }
-
-    /// Look up existing internal state without allocating a slot on steady-state hits.
-    pub(crate) fn get_state<T: Send + Sync + 'static>(&self, name: &str) -> Option<Arc<T>> {
-        let slot = self.lookup(name)?;
-        let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .value
-            .as_ref()
-            .and_then(|hit| Arc::clone(hit).downcast::<T>().ok())
     }
 
     /// Atomic per-slot readiness check: true iff `name` already has a published

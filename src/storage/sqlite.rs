@@ -17,13 +17,6 @@ pub const CONTRACT: &str = "prts-mcp-sqlite/v1";
 type SharedDatabases = HashMap<(PathBuf, String), Weak<GameDb>>;
 static DATABASES: OnceLock<Mutex<SharedDatabases>> = OnceLock::new();
 
-pub(crate) enum RawBlobError {
-    /// SQLite query or lock error (retryable storage failure).
-    Storage(String),
-    /// Zlib decompression or decoded-size-limit error (permanent blob corruption).
-    CorruptBlob(std::io::Error),
-}
-
 pub struct GameDb {
     pub path: PathBuf,
     pub(crate) identity: String,
@@ -282,57 +275,29 @@ impl GameDb {
     }
 
     pub fn raw(&self, namespace: &str, path: &str) -> Result<Vec<u8>, String> {
-        self.raw_optional(namespace, path)
-            .map_err(|e| match e {
-                RawBlobError::Storage(msg) => msg,
-                RawBlobError::CorruptBlob(io_err) => io_err.to_string(),
-            })?
+        self.raw_optional(namespace, path)?
             .ok_or_else(|| format!("source not found: {namespace}/{path}"))
     }
 
-    /// Read and decompress one source blob, returning `Ok(None)` strictly when
-    /// the source row is absent, `Err(RawBlobError::Storage(_))` for transient
-    /// SQLite query/lock errors or request cancellation, and
-    /// `Err(RawBlobError::CorruptBlob(_))` for permanent dataset corruption
-    /// (dangling source blob reference, decompression error, or size-limit
-    /// violation).
+    /// Read and decompress one source blob, returning `Ok(None)` when absent.
     pub(crate) fn raw_optional(
         &self,
         namespace: &str,
         path: &str,
-    ) -> Result<Option<Vec<u8>>, RawBlobError> {
-        use rusqlite::OptionalExtension as _;
-        let conn = self
-            .connection
-            .lock()
-            .map_err(|e| RawBlobError::Storage(err(e)))?;
-        crate::text::cancellation::check().map_err(RawBlobError::Storage)?;
-        let row: Option<Option<Vec<u8>>> = conn
+    ) -> Result<Option<Vec<u8>>, String> {
+        let conn = self.connection.lock().map_err(err)?;
+        crate::text::cancellation::check()?;
+        let row: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT b.body FROM sources s LEFT JOIN source_blobs b ON b.sha256=s.sha256 WHERE s.namespace=?1 AND s.path=?2",
+                "SELECT b.body FROM sources s JOIN source_blobs b ON b.sha256=s.sha256 WHERE s.namespace=?1 AND s.path=?2",
                 params![namespace, path],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|e| match e {
-                rusqlite::Error::InvalidColumnType(..)
-                | rusqlite::Error::FromSqlConversionFailure(..) => {
-                    RawBlobError::CorruptBlob(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        err(e),
-                    ))
-                }
-                other => RawBlobError::Storage(err(other)),
-            })?;
+            .map_err(err)?;
         drop(conn);
-        let Some(body_opt) = row else {
+        let Some(body) = row else {
             return Ok(None);
-        };
-        let Some(body) = body_opt else {
-            return Err(RawBlobError::CorruptBlob(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("source blob missing: {namespace}/{path}"),
-            )));
         };
         let mut decoded = Vec::new();
         super::store::copy_bounded(
@@ -340,7 +305,7 @@ impl GameDb {
             &mut decoded,
             super::store::MAX_ZIP_ENTRY_BYTES,
         )
-        .map_err(RawBlobError::CorruptBlob)?;
+        .map_err(err)?;
         Ok(Some(decoded))
     }
 

@@ -167,7 +167,7 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
     };
     let has_supplement = match store.exists(STORY_SUPPLEMENT) {
         Ok(exists) => exists,
-        Err(err) if err.is_permanent_entry_error() => false,
+        Err(err) if err.is_missing_or_malformed() => false,
         Err(error) if strict => return Err(error.to_string()),
         Err(_) => {
             crate::text::cancellation::check()?;
@@ -179,7 +179,7 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
     }
     let raw = match store.read_json(STORY_SUPPLEMENT) {
         Ok(raw) => raw,
-        Err(err) if err.is_permanent_entry_error() => return Ok(merged),
+        Err(err) if err.is_missing_or_malformed() => return Ok(merged),
         Err(error) if strict => return Err(error.to_string()),
         Err(_) => {
             crate::text::cancellation::check()?;
@@ -707,47 +707,17 @@ pub struct StoryChapter {
 /// while archive integrity / checksum failures (`StoreError::Io`) and
 /// transient storage errors propagate so damaged archives are never silently
 /// omitted from activities or cached as an incomplete search corpus.
-fn is_skippable_story_chapter_error(err: &crate::storage::StoreError) -> bool {
-    matches!(
-        err,
-        crate::storage::StoreError::NotFound(_)
-            | crate::storage::StoreError::ZipEntryNotFound(_)
-            | crate::storage::StoreError::UnsafePath(_)
-            | crate::storage::StoreError::BadJson { .. }
-    )
-}
-
-/// Typed failure classification for `read_story_for_index`: permanent archive
-/// integrity errors (bad CRC, damaged ZIP header, corrupt deflate, oversized
-/// entry) propagate without retaining partial checkpoints in `Datasets`, while
-/// transient storage errors remain retryable with checkpoint preservation.
-pub(crate) enum StoryReadError {
-    Permanent(String),
-    Retryable(String),
-}
-
-impl StoryReadError {
-    fn from_store(err: crate::storage::StoreError) -> Self {
-        if err.is_permanent_entry_error() {
-            Self::Permanent(err.to_string())
-        } else {
-            Self::Retryable(err.to_string())
-        }
-    }
-}
-
-/// Typed chapter reader for story-index building: confirmed missing entries,
-/// invalid chapter references, and malformed JSON return `Ok(None)`
-/// (deterministic skip), while archive integrity failures and transient I/O
-/// errors propagate with typed retryability.
+/// Chapter reader for story-index building: confirmed missing entries,
+/// invalid chapter references, and malformed JSON return `Ok(None)`, while
+/// storage I/O and cancellation errors propagate.
 pub(crate) fn read_story_for_index(
     store: &ZipStore,
     story_key: &str,
-) -> Result<Option<StoryChapter>, StoryReadError> {
+) -> Result<Option<StoryChapter>, String> {
     match read_story_checked(store, story_key, true) {
         Ok(chapter) => Ok(chapter),
-        Err(err) if is_skippable_story_chapter_error(&err) => Ok(None),
-        Err(err) => Err(StoryReadError::from_store(err)),
+        Err(err) if err.is_missing_or_malformed() => Ok(None),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -890,7 +860,7 @@ pub(crate) fn read_activity_from_store_checked(
                 chapters.push(chapter);
             }
             Ok(None) => continue,
-            Err(err) if is_skippable_story_chapter_error(&err) => continue,
+            Err(err) if err.is_missing_or_malformed() => continue,
             Err(err) => return Err(err.to_string().into()),
         }
     }
@@ -937,14 +907,13 @@ mod projection_tests {
     fn chapter_skip_policy_depends_on_store_error_kind() {
         use crate::storage::StoreError;
         let io = StoreError::Io(std::io::Error::other("not found: JSON parse failure"));
-        assert!(!is_skippable_story_chapter_error(&io));
-        assert!(is_skippable_story_chapter_error(&StoreError::BadJson {
+        assert!(!io.is_missing_or_malformed());
+        assert!(StoreError::BadJson {
             path: "chapter".into(),
             message: "bad".into()
-        }));
-        assert!(is_skippable_story_chapter_error(
-            &StoreError::ZipEntryNotFound("chapter".into())
-        ));
+        }
+        .is_missing_or_malformed());
+        assert!(StoreError::ZipEntryNotFound("chapter".into()).is_missing_or_malformed());
     }
 
     #[test]

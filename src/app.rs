@@ -202,11 +202,8 @@ impl SnapshotSlot {
 /// signature re-resolves. In-flight callers keep their old snapshot.
 struct CachedView {
     signature: String,
-    generation: u64,
     view: Arc<SnapshotSlot>,
 }
-
-static DATA_STATE_ID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Default)]
 struct DataStateCache {
@@ -215,16 +212,13 @@ struct DataStateCache {
 }
 
 pub struct DataState {
-    lineage: Arc<crate::domain::datasets::LineageToken>,
     config: Arc<RuntimeConfig>,
     cache: Mutex<DataStateCache>,
 }
 
 impl DataState {
     pub fn new(config: Arc<RuntimeConfig>) -> Self {
-        let state_id = DATA_STATE_ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
-            lineage: Arc::new(crate::domain::datasets::LineageToken::new(state_id)),
             config,
             cache: Mutex::new(DataStateCache::default()),
         }
@@ -267,10 +261,8 @@ impl DataState {
 
     fn snapshot_resolved(&self, cancellable: bool) -> Result<Arc<DataView>, String> {
         // Share a single cold open per signature. Hashing and dropping an old
-        // generation happen outside the cache lock. Validate the cache epoch
-        // before installing a replacement slot so a paused stale signature
-        // probe never evicts a newer activation slot installed while it probed.
-        let (slot, generation, previous) = loop {
+        // generation happen outside the cache lock.
+        let (slot, previous) = loop {
             let observed_epoch = self.cache.lock().expect("DataState lock").epoch;
             let signature = activation_signature(&self.config);
             if cancellable {
@@ -279,29 +271,25 @@ impl DataState {
             let mut cache = self.cache.lock().expect("DataState lock");
             if let Some(entry) = cache.entry.as_ref() {
                 if entry.signature == signature {
-                    break (Arc::clone(&entry.view), entry.generation, None);
+                    break (Arc::clone(&entry.view), None);
                 }
             }
             if cache.epoch != observed_epoch {
                 continue;
             }
-            let generation = crate::diagnostics::next_cache_generation();
             let replaced = cache.entry.replace(CachedView {
                 signature,
-                generation,
                 view: Arc::default(),
             });
             cache.epoch = cache.epoch.wrapping_add(1);
             if replaced.is_some() {
-                crate::diagnostics::advance_activation_generation(self.lineage.id(), generation);
+                crate::diagnostics::on_activation_change();
             }
             let entry = cache.entry.as_ref().expect("snapshot slot installed");
-            break (Arc::clone(&entry.view), entry.generation, replaced);
+            break (Arc::clone(&entry.view), replaced);
         };
         let resolved = slot.get_or_init(cancellable, || {
-            let view = Arc::new(
-                resolve_view(&self.config).with_lineage(Arc::clone(&self.lineage), generation),
-            );
+            let view = Arc::new(resolve_view(&self.config));
             crate::log_info(&format!(
                 "Data backend preference={:?}, effective={}, JSON fallback permitted={}",
                 self.config.data_backend,
@@ -322,8 +310,7 @@ impl DataState {
         let previous = cache.entry.take();
         cache.epoch = cache.epoch.wrapping_add(1);
         if previous.is_some() {
-            let generation = crate::diagnostics::next_cache_generation();
-            crate::diagnostics::advance_activation_generation(self.lineage.id(), generation);
+            crate::diagnostics::on_activation_change();
         }
     }
 
