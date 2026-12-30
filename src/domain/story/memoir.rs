@@ -17,22 +17,41 @@ struct SharedCharDict {
 
 static CHARDICT_CACHE: OnceLock<Mutex<Option<SharedCharDict>>> = OnceLock::new();
 
-fn read_char_dict(store: &ZipStore) -> Map<String, Value> {
-    if !store.exists(CHARDICT).unwrap_or(false) {
-        return Map::new();
+fn read_char_dict(store: &ZipStore) -> Result<Map<String, Value>, String> {
+    crate::text::cancellation::check()?;
+    let exists = match store.exists(CHARDICT) {
+        Ok(exists) => exists,
+        Err(error) => {
+            crate::text::cancellation::check()?;
+            if !error.is_permanent_entry_error() {
+                return Err(error.to_string());
+            }
+            false
+        }
+    };
+    if !exists {
+        return Ok(Map::new());
     }
-    store
-        .read_json(CHARDICT)
-        .ok()
-        .and_then(|raw| raw.as_object().cloned())
-        .unwrap_or_default()
+    crate::text::cancellation::check()?;
+    match store.read_json(CHARDICT) {
+        Ok(raw) => Ok(raw.as_object().cloned().unwrap_or_default()),
+        Err(error) => {
+            crate::text::cancellation::check()?;
+            if !error.is_permanent_entry_error() {
+                return Err(error.to_string());
+            }
+            Ok(Map::new())
+        }
+    }
 }
 
-pub fn load_char_dict(zip_path: &Path, store: &ZipStore) -> Arc<Map<String, Value>> {
+fn load_char_dict_checked(
+    zip_path: &Path,
+    store: &ZipStore,
+) -> Result<Arc<Map<String, Value>>, String> {
+    crate::text::cancellation::check()?;
     if store.uses_database() {
-        return store
-            .cached_object(CHARDICT, || Ok(read_char_dict(store)))
-            .unwrap_or_default();
+        return store.cached_object(CHARDICT, || read_char_dict(store));
     }
     let descriptor = super::search::zip_descriptor(zip_path);
     if let Some(descriptor) = &descriptor {
@@ -42,11 +61,11 @@ pub fn load_char_dict(zip_path: &Path, store: &ZipStore) -> Arc<Map<String, Valu
             .expect("chardict lock");
         if let Some(shared) = guard.as_ref() {
             if &shared.descriptor == descriptor {
-                return Arc::clone(&shared.data);
+                return Ok(Arc::clone(&shared.data));
             }
         }
     }
-    let data = Arc::new(read_char_dict(store));
+    let data = Arc::new(read_char_dict(store)?);
     if let Some(descriptor) = descriptor {
         let mut guard = CHARDICT_CACHE
             .get_or_init(|| Mutex::new(None))
@@ -62,7 +81,11 @@ pub fn load_char_dict(zip_path: &Path, store: &ZipStore) -> Arc<Map<String, Valu
             }
         }
     }
-    data
+    Ok(data)
+}
+
+pub fn load_char_dict(zip_path: &Path, store: &ZipStore) -> Arc<Map<String, Value>> {
+    load_char_dict_checked(zip_path, store).unwrap_or_default()
 }
 
 fn resolve_operator_code(char_dict: &Map<String, Value>, operator_name: &str) -> Option<String> {
@@ -83,7 +106,7 @@ pub(crate) fn build_operator_memoirs_from_store(
     operator_name: &str,
 ) -> Result<Value, String> {
     let zip_path = store.zip_path();
-    let char_dict = load_char_dict(zip_path, store);
+    let char_dict = load_char_dict_checked(zip_path, store)?;
     if char_dict.is_empty() {
         return Err("chardict.json 未在 story zip 中找到。".to_string());
     }
@@ -249,6 +272,55 @@ mod tests {
         let memoir = build_operator_memoirs_from_store(&old, "测试干员").unwrap();
         assert_eq!(memoir["internal_code"], "old");
         drop((old, new));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_memoir_read_does_not_cache_empty_chardict() {
+        use std::sync::atomic::AtomicBool;
+        let root =
+            std::env::temp_dir().join(format!("prts-memoir-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+
+        // 1) SQLite backend: cancelled cold read must not populate cached_object with an empty map.
+        let db_path = root.join("data.sqlite");
+        database(&db_path, "ami");
+        let db_store =
+            ZipStore::from_database(crate::storage::sqlite::GameDb::open(&db_path).unwrap());
+        let token = Arc::new(AtomicBool::new(true));
+        let _scope = crate::text::cancellation::Scope::enter(token);
+        assert!(build_operator_memoirs_from_store(&db_store, "测试干员").is_err());
+        drop(_scope);
+        let memoir = build_operator_memoirs_from_store(&db_store, "测试干员")
+            .expect("subsequent uncancelled SQLite memoir read must succeed");
+        assert_eq!(memoir["internal_code"], "ami");
+
+        // 2) ZIP backend: cancelled cold read must not populate CHARDICT_CACHE with an empty map.
+        let zip_path = root.join("story.zip");
+        crate::storage::write_zip_entries(
+            &zip_path,
+            &[
+                (
+                    CHARDICT,
+                    r#"{"ami":{"name":"测试干员","id":"char_ami"}}"#.as_bytes(),
+                ),
+                (
+                    STORY_REVIEW_TABLE,
+                    br#"{"story_ami_set_1":{"infoUnlockDatas":[{"storyTxt":"ami"}]}}"#,
+                ),
+            ],
+        )
+        .unwrap();
+        let zip_store = ZipStore::new(&zip_path);
+        let token = Arc::new(AtomicBool::new(true));
+        let _scope = crate::text::cancellation::Scope::enter(token);
+        assert!(build_operator_memoirs_from_store(&zip_store, "测试干员").is_err());
+        drop(_scope);
+        let memoir = build_operator_memoirs_from_store(&zip_store, "测试干员")
+            .expect("subsequent uncancelled ZIP memoir read must succeed");
+        assert_eq!(memoir["internal_code"], "ami");
+
+        drop((db_store, zip_store));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

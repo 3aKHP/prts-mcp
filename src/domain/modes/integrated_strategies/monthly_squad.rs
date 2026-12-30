@@ -86,14 +86,16 @@ pub(super) fn mount(
         }
         for member in &mut squad.team_chars {
             let id = &member.team_char_id;
-            member.name = character_for(view, Some(id)).ok().and_then(|chars| {
-                chars
-                    .get(id)?
-                    .get("name")?
-                    .as_str()
+            member.name = match character_for(view, Some(id)) {
+                Ok(chars) => chars
+                    .get(id)
+                    .and_then(|c| c.get("name"))
+                    .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-            });
+                    .map(str::to_owned),
+                Err(err) if crate::text::cancellation::check().is_err() => return Err(err),
+                Err(_) => None,
+            };
             if let Some(label) = &member.name {
                 let _ = write!(description, " · {label} ({id})");
             } else {

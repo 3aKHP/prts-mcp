@@ -17,6 +17,17 @@ pub struct DataView {
 }
 
 impl DataView {
+    pub(crate) fn with_lineage(
+        mut self,
+        lineage: Arc<crate::domain::datasets::LineageToken>,
+        generation: u64,
+    ) -> Self {
+        self.datasets = Arc::new(crate::domain::datasets::Datasets::with_lineage_token(
+            lineage, generation,
+        ));
+        self
+    }
+
     pub(crate) fn unavailable() -> Self {
         Self {
             excel_root: None,

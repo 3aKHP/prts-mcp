@@ -8,9 +8,13 @@
 
 ## [Unreleased]
 
+### 安全
+
+- **查询阻塞隔离、30 秒超时与 16 MiB 原生正则堆上限**：将同步 SQLite 与 JSON 后端工具执行以及本地 `operator_artwork` 读取统一迁入有界 `spawn_blocking` 工作池，配合协作式取消与覆盖排队加执行的 30 秒超时（超时返回 JSON-RPC `-32000`），并将 `/debug/cache` 与 `/debug/metrics` 快照隔离至带协作式取消的有界诊断工作池（同样 30 秒超时，超时返回 HTTP `504` 与纯 JSON 错误对象）；在 `native/regexp.c` 实施单次编译/执行 16 MiB 堆上限，并在内置 `libregexp.c` 补齐分配失败局部字节码防护与编译循环取消轮询（同步更新 `vendor/quickjs-regexp/SOURCE.json`）；为 HTTP 指标 `RequestToken` 增加 `Drop` 守卫，确保中断请求正确归还 `in_flight` 计数（#424）。
+
 ### 修复
 
-- **Modern HTTP 路由与协议边界校验**：在现代 `2026-07-28` HTTP 的 `tools/call`、`prompts/get` 与 `resources/read` 请求上强制校验与请求体一致的 `Mcp-Name` 请求头（支持 MCP `=?base64?<payload>?=` 哨兵编码）且不影响 Legacy 请求；统一校验保留 `_meta` 信封字段、JSON-RPC 请求 ID（字符串或 JS 安全整数）、通知元数据合法性及单值现代路由头；并对齐 MCP SDK 2.0.0 语义，对包含任意现代 `2026-07-28` 信封声明的 JSON-RPC 批处理数组直接返回 HTTP `400` / `-32600`（现代 HTTP 客户端须发送单条 POST 请求；Legacy 有状态会话批处理继续沿用 64 条 / 32 MiB 限额）（#425）。
+- **MCP HTTP/stdio 协议边界对齐**：在现代 `2026-07-28` HTTP 的 `tools/call`、`prompts/get` 与 `resources/read` 请求上强制校验与请求体一致的 `Mcp-Name` 请求头（支持 MCP `=?base64?<payload>?=` 哨兵编码）且不影响 Legacy 请求；统一校验保留 `_meta` 信封字段、JSON-RPC 请求 ID（字符串或 JS 安全整数）、通知元数据合法性及单值现代路由头；对齐 MCP SDK 2.0.0 语义，对包含任意现代 `2026-07-28` 信封声明的 JSON-RPC 批处理数组直接返回 HTTP `400` / `-32600`（现代 HTTP 客户端须发送单条 POST 请求；Legacy 有状态会话批处理继续沿用 64 条 / 32 MiB 限额）；按 MCP SDK 2.0.0 Schema 校验 Legacy `initialize` 握手参数（要求完整携带 `protocolVersion`、`capabilities` 与 `clientInfo`），并在已建立的 Legacy HTTP 会话（`POST`/`GET`/`DELETE`）上将 `MCP-Protocol-Version` 请求头限定为受支持的 Legacy 版本（`2024-11-05`、`2025-03-26`、`2025-06-18`、`2025-11-25`）；同时将 stdio 连接对齐 MCP SDK 2.0.0 `classifyOpeningMessage` 与 probe/pinned 状态机，在开场流量确认协议时代后固定连接时代而不再逐帧切换（#425）。
 - **同步诊断脱敏、镜像校验统一与本地磁盘 I/O 隔离**：在同步发现失败日志中隐藏不可信发布标签，统一 TOML 与管理命令的 `GITHUB_MIRRORS` 校验（注意：`prtsctl config validate` 现会对不支持的 `GITHUB_MIRRORS` 或非法 `PRTS_INSTANCE_NAME` / `PRTS_CONTROL_ENDPOINT` 环境变量以退出码 `2` 拒绝，TOML 中的无效镜像即便被有效环境变量覆盖也会阻断 `prtsctl runtime config diff` / `reload`；服务启动与 `config show` 则继续输出脱敏告警并跳过无效镜像），将本地磁盘写入错误与可跨镜像重试的传输错误明确隔离，并收紧 `source_guard` 临时标记文件识别与清理（#425）。
 
 ## [3.3.3] - 2026-12-29

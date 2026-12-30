@@ -170,9 +170,11 @@ async fn handle_tools_call(
         );
     };
     // Absent arguments use defaults. An explicit non-record is invalid.
+    // Borrow the object so worker admission owns the single clone.
+    let empty = Value::Object(serde_json::Map::new());
     let arguments = match params.get("arguments") {
-        None => json!({}),
-        Some(v) if v.is_object() => v.clone(),
+        None => &empty,
+        Some(v) if v.is_object() => v,
         Some(v) => {
             return invalid(
                 id,
@@ -183,7 +185,7 @@ async fn handle_tools_call(
     let Some(tool) = tools.iter().find(|t| t.name == name) else {
         return invalid(id, format!("Tool {name} not found"));
     };
-    match (tool.dispatch)(app, &arguments).await {
+    match (tool.dispatch)(app, arguments).await {
         DispatchResult::Outcome(outcome) => {
             let rendered = outcome.into_result(channel);
             let result = if modern {
@@ -333,13 +335,18 @@ fn header_mismatch(message: &Value, header: &str, body: String) -> Value {
     )
 }
 
+/// SDK 2.0.0 `classifyOpeningMessage`: any `initialize` message (request or
+/// notification) without a valid modern envelope claim is classified as legacy.
+fn is_legacy_initialize_message(message: &Value) -> bool {
+    jsonrpc::method_of(message) == Some("initialize")
+        && !matches!(validate_modern_envelope(message), Ok(v) if v >= MODERN_PROTOCOL_VERSION)
+}
+
 /// SDK 2.0.0 `classifyRequestBody`: an `initialize` request without a valid
 /// modern envelope claim (valid `_meta` naming revision >= 2026-07-28) is
 /// classified as a legacy handshake rather than a modern request.
 pub(super) fn is_legacy_initialize_request(message: &Value) -> bool {
-    !jsonrpc::is_notification(message)
-        && jsonrpc::method_of(message) == Some("initialize")
-        && !matches!(validate_modern_envelope(message), Ok(v) if v >= MODERN_PROTOCOL_VERSION)
+    !jsonrpc::is_notification(message) && is_legacy_initialize_message(message)
 }
 
 /// SDK 2.0.0 `classifyRequestBody`: an `initialize` request without a valid
@@ -585,7 +592,7 @@ pub async fn handle_stdio_message(
     }
     // Opening or `server/discover` probe phase: classify each message like
     // SDK 2.0.0 `classifyOpeningMessage`.
-    if jsonrpc::has_modern_envelope(message) && !is_legacy_initialize_request(message) {
+    if jsonrpc::has_modern_envelope(message) && !is_legacy_initialize_message(message) {
         if let Err(error) = validate_modern_request(message, None) {
             return (!jsonrpc::is_notification(message)).then_some(error);
         }
@@ -1328,5 +1335,49 @@ mod tests {
         .unwrap();
         assert_eq!(ok_init["result"]["protocolVersion"], "2025-03-26");
         assert!(fallback_state.legacy_initialized);
+
+        // SDK 2.0.0 `classifyOpeningMessage`: an ID-less `initialize` carrying
+        // a pre-modern or incomplete envelope during opening/probe pins legacy
+        // (and stays silent as a notification) so a subsequent modern
+        // `tools/list` returns legacy output without `_meta`.
+        for init_notif in [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "initialize",
+                "params": {
+                    "_meta": { ENVELOPE_PROTOCOL_VERSION: "2025-03-26" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "initialize",
+                "params": {
+                    "_meta": { ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION }
+                }
+            }),
+        ] {
+            let mut notif_state = ConnectionState::default();
+            assert!(handle_stdio_message(
+                &mut notif_state,
+                &init_notif,
+                OutputChannel::Content,
+                &app,
+                &[],
+            )
+            .await
+            .is_none());
+            assert!(notif_state.legacy_pinned);
+            assert!(!notif_state.modern_pinned);
+            let listed = handle_stdio_message(
+                &mut notif_state,
+                &modern_list,
+                OutputChannel::Content,
+                &app,
+                &[],
+            )
+            .await
+            .unwrap();
+            assert!(listed["result"].get("_meta").is_none());
+        }
     }
 }

@@ -203,6 +203,7 @@ pub fn charword_table(view: &DataView) -> Result<Arc<Value>, String> {
 
 /// Read only the selected operator while preserving the original builder shape.
 pub fn character_for(view: &DataView, id: Option<&str>) -> Result<Arc<Value>, String> {
+    crate::text::cancellation::check()?;
     if let Some(db) = view.database() {
         return Ok(Arc::new(Value::Object(db.entity_map(
             "character_table",
@@ -215,6 +216,7 @@ pub fn character_for(view: &DataView, id: Option<&str>) -> Result<Arc<Value>, St
 }
 
 fn handbook_for(view: &DataView, id: &str) -> Result<Arc<Value>, String> {
+    crate::text::cancellation::check()?;
     if let Some(db) = view.database() {
         return Ok(Arc::new(
             json!({"handbookDict":db.entity_map("handbook_info_table","handbookDict",Some(id),None)?}),
@@ -224,6 +226,7 @@ fn handbook_for(view: &DataView, id: &str) -> Result<Arc<Value>, String> {
 }
 
 fn charword_for(view: &DataView, id: &str) -> Result<Arc<Value>, String> {
+    crate::text::cancellation::check()?;
     if let Some(db) = view.database() {
         return Ok(Arc::new(
             json!({"charWords":db.entity_map("charword_table","charWords",None,Some(id))?}),

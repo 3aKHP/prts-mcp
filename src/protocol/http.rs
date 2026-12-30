@@ -500,11 +500,46 @@ fn not_found() -> Response {
     response
 }
 
+static DIAGNOSTICS_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn diagnostics_timeout() -> Response {
+    json_response(
+        StatusCode::GATEWAY_TIMEOUT,
+        json!({"error": "diagnostics timed out"}),
+    )
+}
+
+async fn debug_response(snapshot: impl FnOnce() -> Value + Send + 'static) -> Response {
+    tokio::time::timeout(crate::tools::QUERY_TIMEOUT, async move {
+        let permit = DIAGNOSTICS_SLOTS
+            .acquire()
+            .await
+            .expect("diagnostics semaphore remains open");
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel = crate::tools::CancelOnDrop(Arc::clone(&token));
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = crate::text::cancellation::Scope::enter(token);
+            if crate::text::cancellation::check().is_err() {
+                return diagnostics_timeout();
+            }
+            json_response(StatusCode::OK, snapshot())
+        })
+        .await
+        .unwrap_or_else(|error| {
+            crate::log_err(&format!("Diagnostics worker failed: {error}"));
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+    })
+    .await
+    .unwrap_or_else(|_| diagnostics_timeout())
+}
+
 async fn debug_cache(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
     if !shared.debug_authorized(&headers) {
         return not_found();
     }
-    json_response(StatusCode::OK, crate::diagnostics::cache_snapshot())
+    debug_response(crate::diagnostics::cache_snapshot).await
 }
 
 async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
@@ -515,18 +550,65 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
     if !shared.debug_authorized(&headers) {
         return not_found();
     }
-    let observations = shared.sessions.observations().await;
-    let idle_timeout = shared.sessions.idle_timeout_ms();
-    let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
-    let view = shared.app.snapshot();
-    let config = shared.app.config();
-    snapshot["data_backend"] = json!({
-        "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
-        "effective": view.effective_backend(),
-        "fallback": config.allow_json_fallback && view.effective_backend() == "json",
-        "fallback_reason": (config.allow_json_fallback && view.database.is_none()).then_some("no_validated_database"),
-    });
-    json_response(StatusCode::OK, snapshot)
+    tokio::time::timeout(crate::tools::QUERY_TIMEOUT, async move {
+        let permit = DIAGNOSTICS_SLOTS
+            .acquire()
+            .await
+            .expect("diagnostics semaphore remains open");
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel = crate::tools::CancelOnDrop(Arc::clone(&token));
+        let app = shared.app.clone();
+        let snap_token = Arc::clone(&token);
+        let (effective_backend, has_database, permit) = match tokio::task::spawn_blocking(move || {
+            let _scope = crate::text::cancellation::Scope::enter(snap_token);
+            let view = app.snapshot_cancellable()?;
+            let effective = view.effective_backend();
+            let has_db = view.database.is_some();
+            // Drop the DataView snapshot on this blocking worker rather than
+            // handing an Arc<DataView> across the async join boundary.
+            drop(view);
+            Ok::<_, String>((effective, has_db, permit))
+        })
+        .await
+        {
+            Ok(Ok(triple)) => triple,
+            Ok(Err(_)) => return diagnostics_timeout(),
+            Err(error) => {
+                crate::log_err(&format!("Diagnostics worker failed: {error}"));
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+        // Capture live session observations, timestamp, and cumulative session
+        // counters together under the session-table lock right after cold
+        // backend resolution so blocking-pool queueing cannot drift them apart.
+        let session_snapshot = shared.sessions.snapshot_for_metrics().await;
+        let idle_timeout = shared.sessions.idle_timeout_ms();
+        let app = shared.app.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = crate::text::cancellation::Scope::enter(token);
+            if crate::text::cancellation::check().is_err() {
+                return diagnostics_timeout();
+            }
+            let mut snapshot =
+                metrics.snapshot_with_sessions(crate::SERVER_VERSION, idle_timeout, &session_snapshot);
+            let config = app.config();
+            snapshot["data_backend"] = json!({
+                "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
+                "effective": effective_backend,
+                "fallback": config.allow_json_fallback && effective_backend == "json",
+                "fallback_reason": (config.allow_json_fallback && !has_database).then_some("no_validated_database"),
+            });
+            json_response(StatusCode::OK, snapshot)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            crate::log_err(&format!("Diagnostics worker failed: {error}"));
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+    })
+    .await
+    .unwrap_or_else(|_| diagnostics_timeout())
 }
 
 async fn mcp_endpoint(
@@ -690,8 +772,12 @@ async fn mcp_endpoint_inner(
     };
     let response = match prepared {
         Err(error) => error,
-        Ok(_) if method == Method::GET => handle_get(shared.clone(), accept, session()).await,
-        Ok(_) if method == Method::DELETE => handle_delete(shared.clone(), session()).await,
+        Ok(_) if method == Method::GET => {
+            handle_get(shared.clone(), accept, session(), &headers).await
+        }
+        Ok(_) if method == Method::DELETE => {
+            handle_delete(shared.clone(), session(), &headers).await
+        }
         Ok(body) if method == Method::POST => {
             handle_post(shared.clone(), body, session(), query, headers).await
         }
@@ -915,6 +1001,7 @@ async fn handle_get(
     shared: Arc<Shared>,
     accept: Option<&str>,
     session_header: Option<String>,
+    headers: &HeaderMap,
 ) -> Response {
     if !accept_allows_event_stream(accept) {
         return transport_error(
@@ -930,6 +1017,9 @@ async fn handle_get(
     let Some(closed) = shared.sessions.subscribe(&session_id).await else {
         return session_lost(Value::Null);
     };
+    if let Some(error) = validate_legacy_protocol_version(headers) {
+        return error;
+    }
     let mut response = idle_sse(closed);
     if let Ok(value) = header::HeaderValue::from_str(&session_id) {
         response.headers_mut().insert("mcp-session-id", value);
@@ -951,15 +1041,57 @@ fn idle_sse(closed: tokio::sync::watch::Receiver<()>) -> Response {
         .into_response()
 }
 
-async fn handle_delete(shared: Arc<Shared>, session_header: Option<String>) -> Response {
+async fn handle_delete(
+    shared: Arc<Shared>,
+    session_header: Option<String>,
+    headers: &HeaderMap,
+) -> Response {
     let Some(session_id) = session_header else {
         return not_initialized();
     };
+    if !shared.sessions.contains(&session_id).await {
+        return session_lost(Value::Null);
+    }
+    if let Some(error) = validate_legacy_protocol_version(headers) {
+        return error;
+    }
     if !shared.sessions.remove(&session_id).await {
         return session_lost(Value::Null);
     }
     crate::log_info(&format!("Session {session_id} closed."));
     StatusCode::OK.into_response()
+}
+
+/// SDK 2.0.0 legacy session `validateProtocolVersion`: when an established
+/// legacy session receives an `MCP-Protocol-Version` header, require a single
+/// supported legacy revision (`LEGACY_PROTOCOL_VERSIONS`). Missing headers
+/// default to the version negotiated at initialization.
+fn validate_legacy_protocol_version(headers: &HeaderMap) -> Option<Response> {
+    let mut values = headers.get_all("mcp-protocol-version").iter();
+    let first = values.next()?;
+    let valid = values.next().is_none()
+        && first.to_str().ok().is_some_and(|raw| {
+            let trimmed = raw.trim_matches([' ', '\t']);
+            super::LEGACY_PROTOCOL_VERSIONS.contains(&trimmed)
+        });
+    if valid {
+        return None;
+    }
+    let received = headers
+        .get_all("mcp-protocol-version")
+        .iter()
+        .map(|h| String::from_utf8_lossy(h.as_bytes()).into_owned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(transport_error(
+        StatusCode::BAD_REQUEST,
+        -32000,
+        &format!(
+            "Bad Request: Unsupported protocol version: {received} (supported versions: {})",
+            super::LEGACY_PROTOCOL_VERSIONS.join(", ")
+        ),
+        Value::Null,
+    ))
 }
 
 async fn handle_modern(
@@ -1021,15 +1153,17 @@ async fn handle_legacy_post(
     let is_valid_init = dispatch::is_valid_legacy_initialize(&body);
     if let Some(session_id) = session_header {
         if let Some((state, channel)) = shared.sessions.touch(&session_id).await {
-            // SDK 2.0.0 legacy session `validateProtocolVersion`: reject a
-            // modern protocol version header on an established legacy session.
-            if has_modern_protocol_version_header(&headers) {
-                return transport_error(
-                    StatusCode::BAD_REQUEST,
-                    -32000,
-                    "Bad Request: Unsupported protocol version",
-                    Value::Null,
-                );
+            // SDK 2.0.0 legacy session `validateProtocolVersion`: validate any
+            // supplied `MCP-Protocol-Version` header against supported legacy
+            // versions on non-initialization traffic while preserving double-
+            // initialize handling.
+            let is_init_payload = messages_of(&body)
+                .iter()
+                .any(dispatch::is_valid_legacy_initialize);
+            if !is_init_payload {
+                if let Some(error) = validate_legacy_protocol_version(&headers) {
+                    return error;
+                }
             }
             return dispatch_session(&shared, &session_id, state, channel, &body).await;
         }
@@ -1167,6 +1301,26 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn debug_snapshots_run_off_worker_and_preserve_auth_and_schema() {
+        let worker = std::thread::current().id();
+        let response = debug_response(move || json!(std::thread::current().id() != worker)).await;
+        assert_eq!(read_json(response).await, true);
+
+        let mut shared = shared();
+        Arc::get_mut(&mut shared).unwrap().debug_token = Some("test".into());
+        let denied = debug_metrics(State(shared.clone()), HeaderMap::new()).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test".parse().unwrap());
+        let metrics = debug_metrics(State(shared.clone()), headers.clone()).await;
+        let metrics = read_json(metrics).await;
+        assert_eq!(metrics["schema_version"], "prts-mcp.rust.metrics/v1");
+        assert_eq!(metrics["data_backend"]["preference"], "sqlite");
+        let cache = debug_cache(State(shared), headers).await;
+        assert_eq!(read_json(cache).await.as_object().unwrap().len(), 11);
     }
 
     #[tokio::test]
@@ -2620,5 +2774,99 @@ mod tests {
         assert!(body.next().await.is_none());
         assert_eq!(start.elapsed(), Duration::from_secs(32));
         assert!(!sessions.contains(&id).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn debug_response_timeout_cancels_before_running_snapshot() {
+        let permit1 = DIAGNOSTICS_SLOTS.acquire().await.unwrap();
+        let permit2 = DIAGNOSTICS_SLOTS.acquire().await.unwrap();
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let response = debug_response(move || {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            json!({"ok": true})
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(read_json(response).await["error"], "diagnostics timed out");
+        drop(permit1);
+        drop(permit2);
+        assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn established_legacy_session_validates_protocol_version_header_across_methods() {
+        let shared = shared();
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-08-01",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        });
+        // Initialization negotiation still accepts unknown version headers.
+        let mut init_headers = post_headers();
+        init_headers.insert("mcp-protocol-version", "2025-08-01".parse().unwrap());
+        let init_resp = post(&shared, init_headers, &init).await;
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let session_id = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        // Unsupported legacy-era revision on an established session POST
+        // (including JSON-RPC result responses) must be rejected with 400/-32000.
+        let result_msg = json!({"jsonrpc": "2.0", "id": 2, "result": {}});
+        let mut unsupported_post = post_headers();
+        unsupported_post.insert("mcp-session-id", session_id.parse().unwrap());
+        unsupported_post.insert("mcp-protocol-version", "2025-08-01".parse().unwrap());
+        let resp = post(&shared, unsupported_post, &result_msg).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(resp).await["error"]["code"], -32000);
+
+        // Supported legacy revision on the same established session succeeds.
+        let mut supported_post = post_headers();
+        supported_post.insert("mcp-session-id", session_id.parse().unwrap());
+        supported_post.insert("mcp-protocol-version", "2025-03-26".parse().unwrap());
+        let resp = post(&shared, supported_post, &result_msg).await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+        // GET and DELETE also validate MCP-Protocol-Version without closing
+        // the session on an unsupported header.
+        let mut get_headers = HeaderMap::new();
+        get_headers.insert(header::ACCEPT, "text/event-stream".parse().unwrap());
+        get_headers.insert("mcp-session-id", session_id.parse().unwrap());
+        get_headers.insert("mcp-protocol-version", "2025-08-01".parse().unwrap());
+        let get_resp = mcp_endpoint(
+            State(shared.clone()),
+            Method::GET,
+            Query(Default::default()),
+            get_headers,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(get_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(get_resp).await["error"]["code"], -32000);
+
+        let mut del_headers = HeaderMap::new();
+        del_headers.insert("mcp-session-id", session_id.parse().unwrap());
+        del_headers.insert("mcp-protocol-version", "2025-08-01".parse().unwrap());
+        let del_resp = mcp_endpoint(
+            State(shared.clone()),
+            Method::DELETE,
+            Query(Default::default()),
+            del_headers,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(del_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(del_resp).await["error"]["code"], -32000);
+        assert!(shared.sessions.contains(&session_id).await);
     }
 }
