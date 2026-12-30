@@ -14,10 +14,24 @@ fn invalid_args(tool: &str, joined: String) -> DispatchResult {
     DispatchResult::Outcome(ToolOutcome::error_text(validation_error(tool, &joined)))
 }
 
+enum StoryViewError {
+    Cancelled(String),
+    Unavailable(String),
+}
+
+impl StoryViewError {
+    fn into_dispatch(self) -> DispatchResult {
+        match self {
+            Self::Cancelled(error) => DispatchResult::RpcError(-32603, error),
+            Self::Unavailable(message) => DispatchResult::Outcome(ToolOutcome::text(message)),
+        }
+    }
+}
+
 /// Validate and retain one generation throughout the entire story dispatch.
-fn story_view(app: &AppHandle) -> Result<Arc<DataView>, String> {
-    let view = app.snapshot();
-    story::require_story_zip(&view, &app.storyjson_path())?;
+fn story_view(app: &AppHandle) -> Result<Arc<DataView>, StoryViewError> {
+    let view = super::snapshot_for_tool(app).map_err(StoryViewError::Cancelled)?;
+    story::require_story_zip(&view, &app.storyjson_path()).map_err(StoryViewError::Unavailable)?;
     Ok(view)
 }
 
@@ -31,7 +45,7 @@ pub fn list_story_events(app: &AppHandle, arguments: &Value) -> DispatchResult {
     }
     let view = match story_view(app) {
         Ok(view) => view,
-        Err(message) => return DispatchResult::Outcome(ToolOutcome::text(message)),
+        Err(err) => return err.into_dispatch(),
     };
     let store = view.story_store().expect("checked");
     match reader::build_story_events_listing(&store, category.as_deref()) {
@@ -60,7 +74,7 @@ pub fn list_stories(app: &AppHandle, arguments: &Value) -> DispatchResult {
     };
     let view = match story_view(app) {
         Ok(view) => view,
-        Err(message) => return DispatchResult::Outcome(ToolOutcome::text(message)),
+        Err(err) => return err.into_dispatch(),
     };
     let store = view.story_store().expect("checked");
     match reader::build_stories_listing(&store, &event_id, include_summaries) {
@@ -69,6 +83,9 @@ pub fn list_stories(app: &AppHandle, arguments: &Value) -> DispatchResult {
             data,
         )),
         Err(message) => {
+            if crate::text::cancellation::check().is_err() {
+                return DispatchResult::RpcError(-32603, message);
+            }
             if message.contains("not found") {
                 return DispatchResult::Outcome(ToolOutcome::text(format!(
                     "未找到活动：\"{event_id}\"。请先调用 list_story_events 确认活动 ID。"
@@ -93,7 +110,7 @@ pub fn get_story_summary(app: &AppHandle, arguments: &Value) -> DispatchResult {
     };
     let view = match story_view(app) {
         Ok(view) => view,
-        Err(message) => return DispatchResult::Outcome(ToolOutcome::text(message)),
+        Err(err) => return err.into_dispatch(),
     };
     // getStorySummary cannot throw for its own reads (all inner errors
     // degrade to the 未找到梗概 message), so there is no catch branch here.
@@ -120,7 +137,7 @@ pub fn read_story(app: &AppHandle, arguments: &Value) -> DispatchResult {
     };
     let view = match story_view(app) {
         Ok(view) => view,
-        Err(message) => return DispatchResult::Outcome(ToolOutcome::text(message)),
+        Err(err) => return err.into_dispatch(),
     };
     let store = view.story_store().expect("checked");
     match reader::read_story_from_store(&store, &story_key, include_narration) {
@@ -153,7 +170,7 @@ pub fn read_activity(app: &AppHandle, arguments: &Value) -> DispatchResult {
     };
     let view = match story_view(app) {
         Ok(view) => view,
-        Err(message) => return DispatchResult::Outcome(ToolOutcome::text(message)),
+        Err(err) => return err.into_dispatch(),
     };
     let store = view.story_store().expect("checked");
     match reader::read_activity_from_store(&store, &event_id, include_narration, page, page_size) {
@@ -180,6 +197,9 @@ pub fn read_activity(app: &AppHandle, arguments: &Value) -> DispatchResult {
                 ));
             }
             for chapter in &result.chapters {
+                if let Err(error) = crate::text::cancellation::check() {
+                    return DispatchResult::RpcError(-32603, error);
+                }
                 let tag = chapter
                     .avg_tag
                     .as_deref()
@@ -197,6 +217,9 @@ pub fn read_activity(app: &AppHandle, arguments: &Value) -> DispatchResult {
                     parts.push(reader::format_line(line));
                 }
             }
+            if let Err(error) = crate::text::cancellation::check() {
+                return DispatchResult::RpcError(-32603, error);
+            }
             if result.chapters.is_empty() {
                 parts.push("该活动暂无可读取的章节数据。".to_string());
             }
@@ -209,6 +232,9 @@ pub fn read_activity(app: &AppHandle, arguments: &Value) -> DispatchResult {
             DispatchResult::Outcome(ToolOutcome::text(parts.join("\n")))
         }
         Err(message) => {
+            if crate::text::cancellation::check().is_err() {
+                return DispatchResult::RpcError(-32603, message);
+            }
             if message.contains("not found") {
                 return DispatchResult::Outcome(ToolOutcome::text(format!(
                     "未找到活动：\"{event_id}\"。请先调用 list_story_events 确认活动 ID。"
@@ -240,10 +266,10 @@ pub fn search_stories(app: &AppHandle, arguments: &Value) -> DispatchResult {
     };
     let view = match story_view(app) {
         Ok(view) => view,
-        Err(message) => return DispatchResult::Outcome(ToolOutcome::text(message)),
+        Err(err) => return err.into_dispatch(),
     };
-    match story::search::build_story_search_from_store(
-        &view.story_store().expect("checked"),
+    match story::search::build_story_search_for_view(
+        &view,
         &pattern,
         character.as_deref(),
         line_type.as_deref(),
@@ -277,7 +303,7 @@ pub fn get_operator_memoirs(app: &AppHandle, arguments: &Value) -> DispatchResul
     };
     let view = match story_view(app) {
         Ok(view) => view,
-        Err(message) => return DispatchResult::Outcome(ToolOutcome::text(message)),
+        Err(err) => return err.into_dispatch(),
     };
     match story::memoir::build_operator_memoirs_from_store(
         &view.story_store().expect("checked"),
@@ -316,10 +342,10 @@ pub fn find_character_appearances(app: &AppHandle, arguments: &Value) -> Dispatc
     };
     let view = match story_view(app) {
         Ok(view) => view,
-        Err(message) => return DispatchResult::Outcome(ToolOutcome::text(message)),
+        Err(err) => return err.into_dispatch(),
     };
-    match story::character::build_character_appearances_from_store(
-        &view.story_store().expect("checked"),
+    match story::character::build_character_appearances_for_view(
+        &view,
         &name,
         scope.as_deref(),
         max_events,
@@ -354,12 +380,9 @@ pub fn find_speakers_in(app: &AppHandle, arguments: &Value) -> DispatchResult {
     };
     let view = match story_view(app) {
         Ok(view) => view,
-        Err(message) => return DispatchResult::Outcome(ToolOutcome::text(message)),
+        Err(err) => return err.into_dispatch(),
     };
-    match story::character::build_speakers_in_event_from_store(
-        &view.story_store().expect("checked"),
-        &event_id,
-    ) {
+    match story::character::build_speakers_in_event_for_view(&view, &event_id) {
         Ok(data) => DispatchResult::Outcome(ToolOutcome::structured(
             story::character::render_speakers_in_event(&data),
             data,

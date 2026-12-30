@@ -11,18 +11,106 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+const SINGLE_FLIGHT_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
-pub struct Datasets {
-    slots: Mutex<HashMap<String, Arc<Slot>>>,
+struct SlotState {
+    value: Option<Arc<dyn Any + Send + Sync>>,
+    loading: bool,
 }
 
-type Slot = Mutex<Option<Arc<dyn Any + Send + Sync>>>;
+#[derive(Default)]
+struct DatasetSlot {
+    state: Mutex<SlotState>,
+    ready: Condvar,
+    loaded: AtomicBool,
+}
+
+struct LoadGuard<'a> {
+    slot: &'a DatasetSlot,
+    done: bool,
+}
+
+impl Drop for LoadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Ok(mut state) = self.slot.state.lock() {
+                state.loading = false;
+            }
+            self.slot.ready.notify_all();
+        }
+    }
+}
+
+/// RAII handle for one `DataState` lineage. Shared via `Arc` between the
+/// `DataState` and all outstanding `Datasets` snapshots it creates; dropping
+/// the final reference retires that lineage's watermarks from process-global
+/// diagnostics and story-index registries.
+pub(crate) struct LineageToken {
+    state_id: u64,
+}
+
+impl LineageToken {
+    pub(crate) fn new(state_id: u64) -> Self {
+        Self { state_id }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.state_id
+    }
+}
+
+impl Drop for LineageToken {
+    fn drop(&mut self) {
+        if self.state_id != 0 {
+            crate::diagnostics::retire_lineage(self.state_id);
+            crate::domain::story::search::retire_lineage(self.state_id);
+        }
+    }
+}
+
+pub struct Datasets {
+    owner_state_id: u64,
+    _lineage_token: Option<Arc<LineageToken>>,
+    generation: u64,
+    slots: Mutex<HashMap<String, Arc<DatasetSlot>>>,
+}
+
+impl Default for Datasets {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Datasets {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_lineage(0, crate::diagnostics::next_cache_generation())
+    }
+
+    pub(crate) fn with_lineage(owner_state_id: u64, generation: u64) -> Self {
+        Self {
+            owner_state_id,
+            _lineage_token: None,
+            generation,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn with_lineage_token(lineage: Arc<LineageToken>, generation: u64) -> Self {
+        Self {
+            owner_state_id: lineage.id(),
+            _lineage_token: Some(lineage),
+            generation,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn lineage(&self) -> (u64, u64) {
+        (self.owner_state_id, self.generation)
     }
 
     /// `get_or_load`: return the cached parse, or run `load` once and cache
@@ -44,32 +132,144 @@ impl Datasets {
         load: impl FnOnce() -> Result<T, String>,
         count_of: impl FnOnce(&T) -> u64,
     ) -> Result<Arc<T>, String> {
+        self.get_or_load_with_metric(name, load, |v| Some(count_of(v)))
+    }
+
+    /// Loaded-null variant: caches `Option<T>` while publishing `None` through
+    /// the generation gate as `{loaded: false, count: 0}` atomically inside
+    /// cache publication (before the final caller cancellation check).
+    pub(crate) fn get_or_load_optional<T: Send + Sync + 'static>(
+        &self,
+        name: &str,
+        load: impl FnOnce() -> Result<Option<T>, String>,
+        count_of: impl FnOnce(&T) -> u64,
+    ) -> Result<Arc<Option<T>>, String> {
+        self.get_or_load_with_metric(name, load, |opt| opt.as_ref().map(count_of))
+    }
+
+    fn get_or_load_with_metric<T: Send + Sync + 'static>(
+        &self,
+        name: &str,
+        load: impl FnOnce() -> Result<T, String>,
+        metric_of: impl FnOnce(&T) -> Option<u64>,
+    ) -> Result<Arc<T>, String> {
         // Serialize a cold load per slot, not per dataset collection: derived
         // loaders may acquire other slots in this same generation.
         let slot = {
             let mut slots = self.slots.lock().expect("datasets lock");
             Arc::clone(slots.entry(name.to_string()).or_default())
         };
-        let mut cached = slot.lock().expect("dataset slot lock");
-        if let Some(hit) = cached.as_ref() {
-            if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
-                crate::diagnostics::record_hit(name);
-                return Ok(typed);
+        let mut state = slot.state.lock().expect("dataset slot lock");
+        loop {
+            crate::text::cancellation::check()?;
+            if let Some(hit) = state.value.as_ref() {
+                if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
+                    crate::diagnostics::record_hit(name);
+                    return Ok(typed);
+                }
             }
+            if !state.loading {
+                state.loading = true;
+                break;
+            }
+            let (next, _) = slot
+                .ready
+                .wait_timeout(state, SINGLE_FLIGHT_POLL)
+                .expect("dataset slot lock");
+            state = next;
         }
+        drop(state);
+
+        let mut guard = LoadGuard {
+            slot: &slot,
+            done: false,
+        };
         crate::diagnostics::record_miss(name);
         let value = match load() {
             Ok(value) => value,
             Err(err) => {
-                crate::diagnostics::record_load_failed(name);
+                // Only clear global loaded/count diagnostics on genuine load
+                // failures belonging to the current generation.
+                if crate::text::cancellation::check().is_ok() {
+                    crate::diagnostics::record_load_failed_for_generation(
+                        name,
+                        self.owner_state_id,
+                        self.generation,
+                    );
+                }
                 return Err(err);
             }
         };
-        let count = count_of(&value);
+        let metric = metric_of(&value);
         let value = Arc::new(value);
-        crate::diagnostics::record_loaded(name, count);
-        *cached = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
+        {
+            let mut state = slot.state.lock().expect("dataset slot lock");
+            state.value = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
+            state.loading = false;
+            slot.loaded.store(true, Ordering::Release);
+            guard.done = true;
+            match metric {
+                Some(count) => crate::diagnostics::record_loaded_for_generation(
+                    name,
+                    count,
+                    self.owner_state_id,
+                    self.generation,
+                ),
+                None => crate::diagnostics::record_loaded_absent_for_generation(
+                    name,
+                    self.owner_state_id,
+                    self.generation,
+                ),
+            }
+        }
+        slot.ready.notify_all();
+        crate::text::cancellation::check()?;
         Ok(value)
+    }
+
+    /// Per-generation internal state not tracked in `/debug/cache` diagnostics.
+    pub(crate) fn get_or_init_state<T: Default + Send + Sync + 'static>(
+        &self,
+        name: &str,
+    ) -> Arc<T> {
+        let slot = {
+            let mut slots = self.slots.lock().expect("datasets lock");
+            Arc::clone(slots.entry(name.to_string()).or_default())
+        };
+        let mut state = slot.state.lock().expect("dataset slot lock");
+        if let Some(hit) = state.value.as_ref() {
+            if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
+                return typed;
+            }
+        }
+        let value = Arc::new(T::default());
+        state.value = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
+        slot.loaded.store(true, Ordering::Release);
+        value
+    }
+
+    /// Look up existing internal state without allocating a slot on steady-state hits.
+    pub(crate) fn get_state<T: Send + Sync + 'static>(&self, name: &str) -> Option<Arc<T>> {
+        let slot = {
+            let slots = self.slots.lock().expect("datasets lock");
+            slots.get(name).cloned()
+        }?;
+        let state = slot.state.lock().expect("dataset slot lock");
+        state
+            .value
+            .as_ref()
+            .and_then(|hit| Arc::clone(hit).downcast::<T>().ok())
+    }
+
+    /// Lock-free readiness check: true iff `name` already has a published
+    /// cache entry in this generation, unaffected by concurrent cache-hit
+    /// contention on the slot mutex.
+    pub(crate) fn is_loaded(&self, name: &str) -> bool {
+        let slot = {
+            let slots = self.slots.lock().expect("datasets lock");
+            slots.get(name).cloned()
+        };
+        slot.is_some_and(|slot| slot.loaded.load(Ordering::Acquire))
     }
 
     /// Slot count (diagnostics / tests).
@@ -83,7 +283,7 @@ impl Datasets {
             .collect();
         slots
             .iter()
-            .filter(|slot| slot.lock().expect("dataset slot lock").is_some())
+            .filter(|slot| slot.loaded.load(Ordering::Acquire))
             .count()
     }
 
@@ -160,5 +360,84 @@ mod tests {
         assert_eq!(loads.load(Ordering::SeqCst), 1);
         assert!(values.iter().all(|value| Arc::ptr_eq(value, &values[0])));
         assert_eq!(ds.len(), 2);
+    }
+
+    #[test]
+    fn cancelled_cold_load_waiter_exits_while_builder_runs() {
+        use std::sync::mpsc;
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let ds = Arc::new(Datasets::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let release_guard = ReleaseOnDrop(Arc::clone(&release));
+
+        let b_ds = Arc::clone(&ds);
+        let b_release = Arc::clone(&release);
+        let builder = std::thread::spawn(move || {
+            b_ds.get_or_load("slow", || {
+                let _ = entered_tx.send(());
+                while !b_release.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(vec![42i64])
+            })
+            .unwrap()
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("builder should start");
+
+        let token = Arc::new(AtomicBool::new(false));
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let w_ds = Arc::clone(&ds);
+        let w_token = Arc::clone(&token);
+        let waiter = std::thread::spawn(move || {
+            let _scope = crate::text::cancellation::Scope::enter(w_token);
+            let res = w_ds.get_or_load("slow", || Ok(vec![99i64]));
+            let _ = waiter_tx.send(res);
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        token.store(true, Ordering::Release);
+
+        // Waiter must exit promptly (bounded wait) while builder is still blocked.
+        let waiter_res = waiter_rx.recv_timeout(Duration::from_secs(2));
+        let builder_still_blocked = !release.load(Ordering::Acquire);
+        drop(release_guard);
+        let built = builder.join().unwrap();
+        let _ = waiter.join();
+
+        let waiter_err = waiter_res
+            .expect("cancelled waiter timed out while builder was running")
+            .expect_err("cancelled waiter must fail");
+        assert!(!waiter_err.is_empty());
+        assert!(builder_still_blocked);
+        assert_eq!(*built, vec![42]);
+    }
+
+    #[test]
+    fn completed_raw_load_is_cached_for_fresh_callers_even_when_initiator_expires() {
+        let ds = Datasets::new();
+        let token = Arc::new(AtomicBool::new(false));
+        let err = {
+            let _scope = crate::text::cancellation::Scope::enter(Arc::clone(&token));
+            ds.get_or_load("raw_table", || {
+                token.store(true, Ordering::Release);
+                Ok(vec![1i64, 2, 3])
+            })
+        }
+        .expect_err("expired initiator still observes cancellation");
+        assert!(!err.is_empty());
+        assert!(ds.is_loaded("raw_table"));
+        let cached = ds
+            .get_or_load("raw_table", || Ok(vec![99i64]))
+            .expect("fresh caller reuses completed raw load");
+        assert_eq!(*cached, vec![1, 2, 3]);
     }
 }

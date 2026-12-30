@@ -18,7 +18,10 @@ pub fn list_modes(app: &AppHandle, arguments: &Value) -> DispatchResult {
             &joined,
         )));
     }
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     let outcome = match modes::list_modes(&view, path.as_deref(), limit as usize, offset as u64) {
         Ok(data) => ToolOutcome {
             summary_override: data.warning_summary(),
@@ -38,7 +41,10 @@ pub fn get_mode_entry(app: &AppHandle, arguments: &Value) -> DispatchResult {
             &joined,
         )));
     }
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     let outcome = match modes::get_mode_entry(&view, &path.expect("required_string ok")) {
         Ok(data) => ToolOutcome::structured(modes::render_mode_entry(&data), json!(data)),
         Err(text) => ToolOutcome::text(text),

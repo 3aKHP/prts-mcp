@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::{watch, Mutex};
 use tokio::time::Instant;
 
-use crate::diagnostics::RuntimeMetrics;
+use crate::diagnostics::{RuntimeMetrics, SessionSnapshot};
 use crate::protocol::dispatch::ConnectionState;
 use crate::tools::output::OutputChannel;
 
@@ -142,7 +142,8 @@ impl SessionTable {
     }
 
     pub async fn remove(&self, id: &str) -> bool {
-        if self.inner.lock().await.remove(id).is_none() {
+        let mut sessions = self.inner.lock().await;
+        if sessions.remove(id).is_none() {
             return false;
         }
         if let Some(metrics) = &self.metrics {
@@ -176,6 +177,26 @@ impl SessionTable {
             .values()
             .map(|s| s.observed)
             .collect()
+    }
+
+    /// Capture live session observations, wall-clock timestamp, and cumulative
+    /// session counters atomically under the session-table lock.
+    pub async fn snapshot_for_metrics(&self) -> SessionSnapshot {
+        let sessions = self.inner.lock().await;
+        let observations = sessions.values().map(|s| s.observed).collect();
+        let observed_at_ms = epoch_ms();
+        let (initialized_total, closed_total, evicted_total) = self
+            .metrics
+            .as_deref()
+            .map(RuntimeMetrics::session_totals)
+            .unwrap_or((0, 0, 0));
+        SessionSnapshot {
+            observations,
+            observed_at_ms,
+            initialized_total,
+            closed_total,
+            evicted_total,
+        }
     }
 }
 

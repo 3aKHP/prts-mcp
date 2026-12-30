@@ -142,6 +142,21 @@ fn compact_event_table(mut table: Map<String, Value>) -> Map<String, Value> {
     table
 }
 
+/// Index-building variant of [`load_event_table`]: confirmed absence or
+/// malformed JSON in the optional `story_supplement.json` still degrades to
+/// the plain review table, while transient I/O errors propagate so interrupted
+/// index checkpoints are never discarded against a truncated manifest.
+pub(crate) fn load_event_table_for_index(
+    store: &ZipStore,
+) -> Result<Arc<Map<String, Value>>, String> {
+    if !store.uses_database() {
+        return load_event_table_uncached(store, true).map(Arc::new);
+    }
+    store.cached_object("story:events", || {
+        load_event_table_uncached(store, true).map(compact_event_table)
+    })
+}
+
 fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<String, Value>, String> {
     // Caller caches by descriptor; this is the raw build.
     let table = store
@@ -150,13 +165,26 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
     let Some(mut merged) = table.as_object().cloned() else {
         return Ok(Map::new());
     };
-    if !store.exists(STORY_SUPPLEMENT).unwrap_or(false) {
+    let has_supplement = match store.exists(STORY_SUPPLEMENT) {
+        Ok(exists) => exists,
+        Err(err) if err.is_permanent_entry_error() => false,
+        Err(error) if strict => return Err(error.to_string()),
+        Err(_) => {
+            crate::text::cancellation::check()?;
+            false
+        }
+    };
+    if !has_supplement {
         return Ok(merged);
     }
     let raw = match store.read_json(STORY_SUPPLEMENT) {
         Ok(raw) => raw,
+        Err(err) if err.is_permanent_entry_error() => return Ok(merged),
         Err(error) if strict => return Err(error.to_string()),
-        Err(_) => return Ok(merged),
+        Err(_) => {
+            crate::text::cancellation::check()?;
+            return Ok(merged);
+        }
     };
     let Some(events) = raw.get("events").and_then(Value::as_array) else {
         return Ok(merged);
@@ -442,6 +470,9 @@ pub fn list_stories(
 
 /// `loadChapterSummariesFromStore`: storyinfo first, summaries overrides.
 pub fn load_chapter_summaries(store: &ZipStore) -> Arc<Map<String, Value>> {
+    if crate::text::cancellation::check().is_err() {
+        return Arc::new(Map::new());
+    }
     if !store.uses_database() {
         return Arc::new(load_chapter_summaries_uncached(store, false).unwrap_or_default());
     }
@@ -450,6 +481,9 @@ pub fn load_chapter_summaries(store: &ZipStore) -> Arc<Map<String, Value>> {
             load_chapter_summaries_uncached(store, true)
         })
         .unwrap_or_else(|_| {
+            if crate::text::cancellation::check().is_err() {
+                return Arc::new(Map::new());
+            }
             Arc::new(load_chapter_summaries_uncached(store, false).unwrap_or_default())
         })
 }
@@ -460,13 +494,26 @@ fn load_chapter_summaries_uncached(
 ) -> Result<Map<String, Value>, String> {
     let mut summaries = Map::new();
     for path in [STORYINFO, SUMMARIES] {
-        if !store.exists(path).unwrap_or(false) {
+        crate::text::cancellation::check()?;
+        let exists = match store.exists(path) {
+            Ok(exists) => exists,
+            Err(error) if strict => return Err(error.to_string()),
+            Err(_) => {
+                crate::text::cancellation::check()?;
+                false
+            }
+        };
+        if !exists {
             continue;
         }
+        crate::text::cancellation::check()?;
         let raw = match store.read_json(path) {
             Ok(raw) => raw,
             Err(error) if strict => return Err(error.to_string()),
-            Err(_) => continue,
+            Err(_) => {
+                crate::text::cancellation::check()?;
+                continue;
+            }
         };
         let Some(obj) = raw.as_object() else {
             continue;
@@ -491,8 +538,15 @@ pub fn chapter_summary(
     if let Some(text) = summaries.get(story_key).and_then(Value::as_str) {
         return text.to_string();
     }
+    // Never start a fallback chapter ZIP/SQLite read after caller timeout.
+    if crate::text::cancellation::check().is_err() {
+        return String::new();
+    }
     let path = story_zip_path(story_key);
     if store.exists(&path).unwrap_or(false) {
+        if crate::text::cancellation::check().is_err() {
+            return String::new();
+        }
         if let Ok(raw) = store.read_json(&path) {
             if let Some(info) = raw.get("storyInfo").and_then(Value::as_str) {
                 return info.trim().to_string();
@@ -513,8 +567,11 @@ pub fn build_stories_listing(
     let mut chapter_summaries = Arc::new(Map::new());
     let mut event_summary = String::new();
     if include_summaries {
+        crate::text::cancellation::check()?;
         chapter_summaries = load_chapter_summaries(store);
+        crate::text::cancellation::check()?;
         if store.exists(EVENT_SUMMARIES).unwrap_or(false) {
+            crate::text::cancellation::check()?;
             if let Ok(raw) = store.cached_object("story:event-summaries", || {
                 let value = store
                     .read_json(EVENT_SUMMARIES)
@@ -527,26 +584,27 @@ pub fn build_stories_listing(
             }
         }
     }
-    let chapter_values: Vec<Value> = chapters
-        .iter()
-        .map(|ch| {
-            let mut obj = Map::new();
-            obj.insert("story_code".into(), json!(ch.story_code));
-            obj.insert("story_name".into(), json!(ch.story_name));
-            obj.insert("story_key".into(), json!(ch.story_key));
+    let mut chapter_values = Vec::with_capacity(chapters.len());
+    for ch in &chapters {
+        if include_summaries {
+            crate::text::cancellation::check()?;
+        }
+        let mut obj = Map::new();
+        obj.insert("story_code".into(), json!(ch.story_code));
+        obj.insert("story_name".into(), json!(ch.story_name));
+        obj.insert("story_key".into(), json!(ch.story_key));
+        obj.insert(
+            "avg_tag".into(),
+            ch.avg_tag.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        if include_summaries {
             obj.insert(
-                "avg_tag".into(),
-                ch.avg_tag.clone().map(Value::String).unwrap_or(Value::Null),
+                "summary".into(),
+                json!(chapter_summary(store, &ch.story_key, &chapter_summaries)),
             );
-            if include_summaries {
-                obj.insert(
-                    "summary".into(),
-                    json!(chapter_summary(store, &ch.story_key, &chapter_summaries)),
-                );
-            }
-            Value::Object(obj)
-        })
-        .collect();
+        }
+        chapter_values.push(Value::Object(obj));
+    }
     let mut payload = Map::new();
     payload.insert("event_id".into(), json!(event_id));
     payload.insert("total".into(), json!(chapters.len()));
@@ -608,21 +666,72 @@ pub struct StoryChapter {
 
 /// `readStoryFromStore`; Err is the thrown message (callers classify
 /// "not found"/corrupt vs other).
-pub fn read_story_from_store(
+/// Chapter-skip policy matching the frozen TS reader contract: confirmed
+/// missing chapters, invalid chapter keys, and malformed JSON are skipped,
+/// while archive integrity / checksum failures (`StoreError::Io`) and
+/// transient storage errors propagate so damaged archives are never silently
+/// omitted from activities or cached as an incomplete search corpus.
+fn is_skippable_story_chapter_error(err: &crate::storage::StoreError) -> bool {
+    matches!(
+        err,
+        crate::storage::StoreError::NotFound(_)
+            | crate::storage::StoreError::ZipEntryNotFound(_)
+            | crate::storage::StoreError::UnsafePath(_)
+            | crate::storage::StoreError::BadJson { .. }
+    )
+}
+
+/// Typed failure classification for `read_story_for_index`: permanent archive
+/// integrity errors (bad CRC, damaged ZIP header, corrupt deflate, oversized
+/// entry) propagate without retaining partial checkpoints in `Datasets`, while
+/// transient storage errors remain retryable with checkpoint preservation.
+pub(crate) enum StoryReadError {
+    Permanent(String),
+    Retryable(String),
+}
+
+impl StoryReadError {
+    fn from_store(err: crate::storage::StoreError) -> Self {
+        if err.is_permanent_entry_error() {
+            Self::Permanent(err.to_string())
+        } else {
+            Self::Retryable(err.to_string())
+        }
+    }
+}
+
+/// Typed chapter reader for story-index building: confirmed missing entries,
+/// invalid chapter references, and malformed JSON return `Ok(None)`
+/// (deterministic skip), while archive integrity failures and transient I/O
+/// errors propagate with typed retryability.
+pub(crate) fn read_story_for_index(
+    store: &ZipStore,
+    story_key: &str,
+) -> Result<Option<StoryChapter>, StoryReadError> {
+    match read_story_checked(store, story_key, true) {
+        Ok(chapter) => Ok(chapter),
+        Err(err) if is_skippable_story_chapter_error(&err) => Ok(None),
+        Err(err) => Err(StoryReadError::from_store(err)),
+    }
+}
+
+fn read_story_checked(
     store: &ZipStore,
     story_key: &str,
     include_narration: bool,
-) -> Result<StoryChapter, String> {
+) -> Result<Option<StoryChapter>, crate::storage::StoreError> {
     let inner_path = story_zip_path(story_key);
-    if !store.exists(&inner_path).unwrap_or(false) {
-        return Err(format!("Story not found in store: \"{story_key}\""));
+    match store.exists(&inner_path) {
+        Ok(false) => return Ok(None),
+        Err(err) => return Err(err),
+        Ok(true) => {}
     }
-    let raw = store.read_json(&inner_path).map_err(|e| e.to_string())?;
+    let raw = store.read_json(&inner_path)?;
     let lines = parse_story_list(
         raw.get("storyList").unwrap_or(&Value::Null),
         include_narration,
     );
-    Ok(StoryChapter {
+    Ok(Some(StoryChapter {
         story_key: story_key.to_string(),
         story_code: raw
             .get("storyCode")
@@ -649,7 +758,24 @@ pub fn read_story_from_store(
             .unwrap_or("")
             .to_string(),
         lines,
-    })
+    }))
+}
+
+pub fn read_story_from_store(
+    store: &ZipStore,
+    story_key: &str,
+    include_narration: bool,
+) -> Result<StoryChapter, String> {
+    match read_story_checked(store, story_key, include_narration) {
+        Ok(Some(chapter)) => Ok(chapter),
+        Ok(None)
+        | Err(
+            crate::storage::StoreError::NotFound(_)
+            | crate::storage::StoreError::ZipEntryNotFound(_)
+            | crate::storage::StoreError::UnsafePath(_),
+        ) => Err(format!("Story not found in store: \"{story_key}\"")),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 pub struct ActivityResult {
@@ -702,26 +828,20 @@ pub fn read_activity_from_store(
     let mut chapters = Vec::new();
     let mut event_name = String::new();
     for summary in &selected {
-        match read_story_from_store(store, &summary.story_key, include_narration) {
-            Ok(chapter) => {
+        crate::text::cancellation::check()?;
+        match read_story_checked(store, &summary.story_key, include_narration) {
+            Ok(Some(chapter)) => {
                 if event_name.is_empty() {
                     event_name = chapter.event_name.clone();
                 }
                 chapters.push(chapter);
             }
-            Err(message) => {
-                // Corrupt JSON and missing chapters skip; other errors
-                // propagate (mirrors SyntaxError / "not found" classes).
-                if message.contains("not found") {
-                    continue;
-                }
-                if message.contains("JSON parse failure") {
-                    continue;
-                }
-                return Err(message);
-            }
+            Ok(None) => continue,
+            Err(err) if is_skippable_story_chapter_error(&err) => continue,
+            Err(err) => return Err(err.to_string()),
         }
     }
+    crate::text::cancellation::check()?;
     Ok(ActivityResult {
         event_id: event_id.to_string(),
         event_name,

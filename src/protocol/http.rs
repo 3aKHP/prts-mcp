@@ -500,11 +500,46 @@ fn not_found() -> Response {
     response
 }
 
+static DIAGNOSTICS_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn diagnostics_timeout() -> Response {
+    json_response(
+        StatusCode::GATEWAY_TIMEOUT,
+        json!({"error": "diagnostics timed out"}),
+    )
+}
+
+async fn debug_response(snapshot: impl FnOnce() -> Value + Send + 'static) -> Response {
+    tokio::time::timeout(crate::tools::QUERY_TIMEOUT, async move {
+        let permit = DIAGNOSTICS_SLOTS
+            .acquire()
+            .await
+            .expect("diagnostics semaphore remains open");
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel = crate::tools::CancelOnDrop(Arc::clone(&token));
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = crate::text::cancellation::Scope::enter(token);
+            if crate::text::cancellation::check().is_err() {
+                return diagnostics_timeout();
+            }
+            json_response(StatusCode::OK, snapshot())
+        })
+        .await
+        .unwrap_or_else(|error| {
+            crate::log_err(&format!("Diagnostics worker failed: {error}"));
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+    })
+    .await
+    .unwrap_or_else(|_| diagnostics_timeout())
+}
+
 async fn debug_cache(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
     if !shared.debug_authorized(&headers) {
         return not_found();
     }
-    json_response(StatusCode::OK, crate::diagnostics::cache_snapshot())
+    debug_response(crate::diagnostics::cache_snapshot).await
 }
 
 async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
@@ -515,18 +550,65 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
     if !shared.debug_authorized(&headers) {
         return not_found();
     }
-    let observations = shared.sessions.observations().await;
-    let idle_timeout = shared.sessions.idle_timeout_ms();
-    let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
-    let view = shared.app.snapshot();
-    let config = shared.app.config();
-    snapshot["data_backend"] = json!({
-        "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
-        "effective": view.effective_backend(),
-        "fallback": config.allow_json_fallback && view.effective_backend() == "json",
-        "fallback_reason": (config.allow_json_fallback && view.database.is_none()).then_some("no_validated_database"),
-    });
-    json_response(StatusCode::OK, snapshot)
+    tokio::time::timeout(crate::tools::QUERY_TIMEOUT, async move {
+        let permit = DIAGNOSTICS_SLOTS
+            .acquire()
+            .await
+            .expect("diagnostics semaphore remains open");
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel = crate::tools::CancelOnDrop(Arc::clone(&token));
+        let app = shared.app.clone();
+        let snap_token = Arc::clone(&token);
+        let (effective_backend, has_database, permit) = match tokio::task::spawn_blocking(move || {
+            let _scope = crate::text::cancellation::Scope::enter(snap_token);
+            let view = app.snapshot_cancellable()?;
+            let effective = view.effective_backend();
+            let has_db = view.database.is_some();
+            // Drop the DataView snapshot on this blocking worker rather than
+            // handing an Arc<DataView> across the async join boundary.
+            drop(view);
+            Ok::<_, String>((effective, has_db, permit))
+        })
+        .await
+        {
+            Ok(Ok(triple)) => triple,
+            Ok(Err(_)) => return diagnostics_timeout(),
+            Err(error) => {
+                crate::log_err(&format!("Diagnostics worker failed: {error}"));
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+        // Capture live session observations, timestamp, and cumulative session
+        // counters together under the session-table lock right after cold
+        // backend resolution so blocking-pool queueing cannot drift them apart.
+        let session_snapshot = shared.sessions.snapshot_for_metrics().await;
+        let idle_timeout = shared.sessions.idle_timeout_ms();
+        let app = shared.app.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = crate::text::cancellation::Scope::enter(token);
+            if crate::text::cancellation::check().is_err() {
+                return diagnostics_timeout();
+            }
+            let mut snapshot =
+                metrics.snapshot_with_sessions(crate::SERVER_VERSION, idle_timeout, &session_snapshot);
+            let config = app.config();
+            snapshot["data_backend"] = json!({
+                "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
+                "effective": effective_backend,
+                "fallback": config.allow_json_fallback && effective_backend == "json",
+                "fallback_reason": (config.allow_json_fallback && !has_database).then_some("no_validated_database"),
+            });
+            json_response(StatusCode::OK, snapshot)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            crate::log_err(&format!("Diagnostics worker failed: {error}"));
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+    })
+    .await
+    .unwrap_or_else(|_| diagnostics_timeout())
 }
 
 async fn mcp_endpoint(
@@ -993,6 +1075,26 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn debug_snapshots_run_off_worker_and_preserve_auth_and_schema() {
+        let worker = std::thread::current().id();
+        let response = debug_response(move || json!(std::thread::current().id() != worker)).await;
+        assert_eq!(read_json(response).await, true);
+
+        let mut shared = shared();
+        Arc::get_mut(&mut shared).unwrap().debug_token = Some("test".into());
+        let denied = debug_metrics(State(shared.clone()), HeaderMap::new()).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test".parse().unwrap());
+        let metrics = debug_metrics(State(shared.clone()), headers.clone()).await;
+        let metrics = read_json(metrics).await;
+        assert_eq!(metrics["schema_version"], "prts-mcp.rust.metrics/v1");
+        assert_eq!(metrics["data_backend"]["preference"], "sqlite");
+        let cache = debug_cache(State(shared), headers).await;
+        assert_eq!(read_json(cache).await.as_object().unwrap().len(), 11);
     }
 
     #[tokio::test]
@@ -1474,5 +1576,23 @@ mod tests {
         assert!(body.next().await.is_none());
         assert_eq!(start.elapsed(), Duration::from_secs(32));
         assert!(!sessions.contains(&id).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn debug_response_timeout_cancels_before_running_snapshot() {
+        let permit1 = DIAGNOSTICS_SLOTS.acquire().await.unwrap();
+        let permit2 = DIAGNOSTICS_SLOTS.acquire().await.unwrap();
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let response = debug_response(move || {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            json!({"ok": true})
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(read_json(response).await["error"], "diagnostics timed out");
+        drop(permit1);
+        drop(permit2);
+        assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

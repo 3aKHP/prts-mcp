@@ -1,5 +1,6 @@
 /* LicenseRef-MITNC-1.0. Standalone ECMAScript regexp bridge; no JavaScript VM is linked. */
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include "cutils.h"
@@ -23,11 +24,24 @@ static uintptr_t stack_position(void) {
 #endif
 }
 
+#define REGEX_HEAP_LIMIT (16u * 1024 * 1024)
+#define PRTS_RE_HEAP_LIMIT (-4) /* distinct from LRE_RET_* */
+
+/* Include the header in the charge and preserve malloc's alignment. The
+   returned bytecode can outlive RegexCall, so never store a pointer to it. */
+typedef union {
+    max_align_t alignment;
+    size_t bytes;
+} RegexAllocation;
+
 /* Each synchronous entry records its own stack origin, including worker threads. */
 typedef struct {
     uintptr_t stack_origin;
     int (*cancel)(void *);
     void *cancel_opaque;
+    size_t heap_used;
+    size_t heap_limit;
+    bool heap_exhausted;
 } RegexCall;
 bool lre_check_stack_overflow(void *opaque, size_t extra) {
     uintptr_t origin = ((RegexCall *)opaque)->stack_origin;
@@ -40,16 +54,38 @@ int lre_check_timeout(void *opaque) {
     return call->cancel ? call->cancel(call->cancel_opaque) : 0;
 }
 void *lre_realloc(void *opaque, void *ptr, size_t size) {
-    (void)opaque;
-    if (!size) { free(ptr); return NULL; }
-    return realloc(ptr, size);
+    RegexCall *call = opaque;
+    RegexAllocation *old = ptr ? (RegexAllocation *)ptr - 1 : NULL;
+    size_t retained = call->heap_used - (old ? old->bytes : 0);
+    if (!size) {
+        free(old);
+        call->heap_used = retained;
+        return NULL;
+    }
+    size_t available = call->heap_limit - retained;
+    if (available < sizeof(*old) || size > available - sizeof(*old)) {
+        call->heap_exhausted = true;
+        return NULL;
+    }
+    size_t bytes = sizeof(*old) + size;
+    RegexAllocation *block = realloc(old, bytes);
+    if (!block) return NULL; /* old block and accounting remain intact */
+    block->bytes = bytes;
+    call->heap_used = retained + bytes;
+    return block + 1;
 }
 uint8_t *prts_re_compile(const char *pattern, size_t length, int flags,
-                        int *length_out, char *error, int error_length) {
-    RegexCall call = { stack_position(), NULL, NULL };
-    return lre_compile(length_out, error, error_length, pattern, length, flags, &call);
+                        int *length_out, char *error, int error_length,
+                        int (*cancel)(void *), void *cancel_opaque) {
+    RegexCall call = { stack_position(), cancel, cancel_opaque, 0, REGEX_HEAP_LIMIT, false };
+    uint8_t *code = lre_compile(length_out, error, error_length, pattern, length, flags, &call);
+    if (!code && call.heap_exhausted)
+        js__pstrcpy(error, error_length, "Regular expression heap limit exceeded");
+    return code;
 }
-void prts_re_free(void *ptr) { free(ptr); }
+void prts_re_free(void *ptr) {
+    if (ptr) free((RegexAllocation *)ptr - 1);
+}
 int prts_re_exec(const uint8_t *bytecode, const uint16_t *text, int length,
                  int start, int *match_start, int *match_end,
                  int (*cancel)(void *), void *cancel_opaque) {
@@ -59,14 +95,14 @@ int prts_re_exec(const uint8_t *bytecode, const uint16_t *text, int length,
     if (alloc_count < 2 || alloc_count > (int)(sizeof(captures) / sizeof(captures[0]))) {
         return LRE_RET_BYTECODE_ERROR;
     }
-    RegexCall call = { stack_position(), cancel, cancel_opaque };
+    RegexCall call = { stack_position(), cancel, cancel_opaque, 0, REGEX_HEAP_LIMIT, false };
     int result = lre_exec(captures, bytecode, (const uint8_t *)text,
                           start, length, 1, &call);
     if (result == 1) {
         *match_start = (int)((captures[0] - (const uint8_t *)text) / 2);
         *match_end = (int)((captures[1] - (const uint8_t *)text) / 2);
     }
-    return result;
+    return call.heap_exhausted ? PRTS_RE_HEAP_LIMIT : result;
 }
 
 /* A mandatory prefix is proven from the compiler's linear bytecode, never
