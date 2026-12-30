@@ -30,7 +30,13 @@ pub struct ConnectionState {
     /// the modern codec; `server/discover` probes stay in the probe phase so
     /// subsequent invalid/unsupported envelopes still surface `-32602`/`-32022`.
     pub modern_pinned: bool,
+    /// Active stdio `subscriptions/listen` request IDs (capped at 1,024 per
+    /// SDK 2.0.0 `DEFAULT_MAX_SUBSCRIPTIONS`).
+    stdio_subscriptions: Vec<Value>,
 }
+
+const DEFAULT_MAX_SUBSCRIPTIONS: usize = 1024;
+const SUBSCRIPTION_ID_META_KEY: &str = "io.modelcontextprotocol/subscriptionId";
 
 /// What a processed message yields for the transport layer.
 pub enum WireOutcome {
@@ -244,23 +250,23 @@ async fn handle_legacy_message(
             status_hint: StatusHint::Ok,
         },
         "initialize" => {
-            if state.legacy_initialized {
-                return Dispatched {
-                    outcome: WireOutcome::Response(jsonrpc::error(
-                        id,
-                        -32600,
-                        "Invalid Request: Server already initialized",
-                        None,
-                    )),
-                    status_hint: StatusHint::BadRequest,
-                };
-            }
             if !is_valid_legacy_initialize(message) {
                 return Dispatched {
                     outcome: WireOutcome::Response(jsonrpc::error(
                         id,
                         -32602,
                         "Invalid params",
+                        None,
+                    )),
+                    status_hint: StatusHint::Ok,
+                };
+            }
+            if state.legacy_initialized {
+                return Dispatched {
+                    outcome: WireOutcome::Response(jsonrpc::error(
+                        id,
+                        -32600,
+                        "Invalid Request: Server already initialized",
                         None,
                     )),
                     status_hint: StatusHint::BadRequest,
@@ -514,6 +520,74 @@ async fn handle_modern_message(
     }
 }
 
+/// SDK 2.0.0 `StdioListenRouter.serve`: validate `params.notifications`
+/// (`SubscriptionFilterSchema`), narrow against advertised capabilities
+/// (`tools.listChanged: true`), register the subscription, and return
+/// `notifications/subscriptions/acknowledged` stamped with `subscriptionId`.
+fn serve_stdio_listen(state: &mut ConnectionState, message: &Value) -> Value {
+    let version = match validate_stdio_listen_envelope(message) {
+        Ok(v) => v,
+        Err(error) => return error,
+    };
+    if version != MODERN_PROTOCOL_VERSION {
+        return unsupported_version(message, version);
+    }
+    let id = jsonrpc::request_id(message);
+    let already_open = state
+        .stdio_subscriptions
+        .iter()
+        .any(|existing| existing == &id);
+    if !already_open && state.stdio_subscriptions.len() >= DEFAULT_MAX_SUBSCRIPTIONS {
+        return jsonrpc::error(id, -32603, "Subscription limit reached", None);
+    }
+    let Some(filter) = message
+        .pointer("/params/notifications")
+        .and_then(Value::as_object)
+    else {
+        return jsonrpc::error(
+            id,
+            -32602,
+            "Invalid params: 'notifications' is required and must be a valid SubscriptionFilter",
+            None,
+        );
+    };
+    let valid_bool = |key: &str| filter.get(key).is_none_or(Value::is_boolean);
+    let valid_uris = filter.get("resourceSubscriptions").is_none_or(|v| {
+        v.as_array()
+            .is_some_and(|arr| arr.iter().all(Value::is_string))
+    });
+    if !(valid_bool("toolsListChanged")
+        && valid_bool("promptsListChanged")
+        && valid_bool("resourcesListChanged")
+        && valid_uris)
+    {
+        return jsonrpc::error(
+            id,
+            -32602,
+            "Invalid params: 'notifications' is required and must be a valid SubscriptionFilter",
+            None,
+        );
+    }
+    // Narrow to advertised capabilities (`capabilities.tools.listChanged: true`).
+    let mut honored = serde_json::Map::new();
+    if filter.get("toolsListChanged").and_then(Value::as_bool) == Some(true) {
+        honored.insert("toolsListChanged".into(), json!(true));
+    }
+    if !already_open {
+        state.stdio_subscriptions.push(id.clone());
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/subscriptions/acknowledged",
+        "params": {
+            "notifications": Value::Object(honored),
+            "_meta": {
+                SUBSCRIPTION_ID_META_KEY: id
+            }
+        }
+    })
+}
+
 /// Entry point for stdio: one line = one message; era follows the observed
 /// rules (modern envelope works on a legacy connection; a legacy initialize
 /// after modern is established is rejected with -32022).
@@ -542,29 +616,23 @@ pub async fn handle_stdio_message(
             return Some(unsupported_version(message, requested));
         }
         if jsonrpc::is_notification(message) {
+            if jsonrpc::method_of(message) == Some("notifications/cancelled") {
+                if let Some(request_id) = message.pointer("/params/requestId") {
+                    state.stdio_subscriptions.retain(|id| id != request_id);
+                }
+            }
             return None;
         }
         // SDK 2.0.0: on a pinned modern stdio connection, `subscriptions/listen`
-        // runs entry-level `tryServeListen` (envelope + revision check),
-        // supported modern methods (`server/discover`, `tools/list`,
-        // `tools/call`) run the pinned codec's `checkInboundEnvelope` (schema
-        // check without re-running opening revision negotiation), and
-        // unsupported methods (`ping`, etc.) resolve to `-32601` first.
+        // runs entry-level `tryServeListen` (envelope + revision + filter check
+        // and acknowledgment), supported modern methods (`server/discover`,
+        // `tools/list`, `tools/call`) run the pinned codec's
+        // `checkInboundEnvelope` (schema check without re-running opening
+        // revision negotiation), and unsupported methods (`ping`, etc.) resolve
+        // to `-32601` first.
         match jsonrpc::method_of(message) {
             Some("subscriptions/listen") => {
-                let version = match validate_stdio_listen_envelope(message) {
-                    Ok(v) => v,
-                    Err(error) => return Some(error),
-                };
-                if version != MODERN_PROTOCOL_VERSION {
-                    return Some(unsupported_version(message, version));
-                }
-                return Some(jsonrpc::error(
-                    jsonrpc::request_id(message),
-                    -32601,
-                    "Method not found",
-                    None,
-                ));
+                return Some(serve_stdio_listen(state, message));
             }
             Some("server/discover" | "tools/list" | "tools/call") => {
                 if let Err(error) = validate_pinned_modern_envelope(message) {
@@ -621,6 +689,9 @@ pub async fn handle_stdio_message(
         state.modern_pinned = true;
         if jsonrpc::is_notification(message) {
             return None;
+        }
+        if jsonrpc::method_of(message) == Some("subscriptions/listen") {
+            return Some(serve_stdio_listen(state, message));
         }
         let dispatched = handle_modern_message(message, channel, app, tools).await;
         return match dispatched.outcome {
@@ -1038,8 +1109,7 @@ mod tests {
         let mut state = ConnectionState {
             legacy_initialized: true,
             legacy_pinned: true,
-            modern_established: false,
-            modern_pinned: false,
+            ..ConnectionState::default()
         };
         let malformed = json!({"jsonrpc":"2.0","method":"initialize","params":[]});
         let dispatched =
@@ -1343,6 +1413,81 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(listen_unsupported["error"]["code"], -32022);
+
+        // Validated `subscriptions/listen` checks `params.notifications` and
+        // acknowledges honored capabilities (both pinned and on opening).
+        let listen_missing_filter = json!({
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "subscriptions/listen",
+            "params": {
+                "_meta": {
+                    ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+                    ENVELOPE_CLIENT_CAPABILITIES: {}
+                }
+            }
+        });
+        let err = handle_stdio_message(
+            &mut state,
+            &listen_missing_filter,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(err["error"]["code"], -32602);
+
+        let listen_ok = json!({
+            "jsonrpc": "2.0",
+            "id": "sub-1",
+            "method": "subscriptions/listen",
+            "params": {
+                "_meta": {
+                    ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+                    ENVELOPE_CLIENT_CAPABILITIES: {}
+                },
+                "notifications": {
+                    "toolsListChanged": true,
+                    "promptsListChanged": true
+                }
+            }
+        });
+        let mut opening_listen_state = ConnectionState::default();
+        let ack = handle_stdio_message(
+            &mut opening_listen_state,
+            &listen_ok,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(opening_listen_state.modern_pinned);
+        assert_eq!(ack["method"], "notifications/subscriptions/acknowledged");
+        assert_eq!(
+            ack["params"]["notifications"],
+            json!({"toolsListChanged": true})
+        );
+        assert_eq!(
+            ack["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            json!("sub-1")
+        );
+        let cancel = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "sub-1" }
+        });
+        assert!(handle_stdio_message(
+            &mut opening_listen_state,
+            &cancel,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .is_none());
+        assert!(opening_listen_state.stdio_subscriptions.is_empty());
 
         // After `server/discover` -> bare `ping`, stdio pins legacy so a
         // subsequent modern `tools/list` returns legacy shape and a later

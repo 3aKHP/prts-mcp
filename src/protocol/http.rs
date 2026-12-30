@@ -1145,11 +1145,11 @@ async fn handle_legacy_post(
             return json_response(StatusCode::BAD_REQUEST, error);
         }
     }
-    // Separate method-based stale-session recovery from schema-based session
-    // allocation so malformed `initialize` frames receive 400/-32000 (never
-    // 404/-32002) with or without a stale session ID and never allocate sessions.
-    let is_init_method =
-        jsonrpc::method_of(&body) == Some("initialize") && !jsonrpc::is_notification(&body);
+    // Separate method-based stale-session recovery (matching frozen server.ts,
+    // independent of ID presence) from schema-based session allocation so
+    // malformed `initialize` frames receive 400/-32000 (never 404/-32002) with
+    // or without a stale session ID and never allocate sessions.
+    let is_init_method = jsonrpc::method_of(&body) == Some("initialize");
     let is_valid_init = dispatch::is_valid_legacy_initialize(&body);
     if let Some(session_id) = session_header {
         if let Some((state, channel)) = shared.sessions.touch(&session_id).await {
@@ -2981,5 +2981,35 @@ mod tests {
             );
             assert_eq!(body["id"], Value::Null);
         }
+
+        // A batch containing a valid request followed by a malformed
+        // `initialize` must keep both responses in-band over SSE (matching
+        // SDK 2.0.0) rather than discarding the first response behind HTTP 400.
+        let malformed_batch = json!([
+            { "jsonrpc": "2.0", "id": 4, "method": "ping" },
+            { "jsonrpc": "2.0", "id": 5, "method": "initialize", "params": {} }
+        ]);
+        let mut headers = post_headers();
+        headers.insert("mcp-session-id", session_id.parse().unwrap());
+        let resp = post(&shared, headers, &malformed_batch).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sse = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(sse.contains(r#""id":4"#) && sse.contains(r#""result":{}"#));
+        assert!(sse.contains(r#""id":5"#) && sse.contains(r#""code":-32602"#));
+
+        // An ID-less malformed `initialize` with a stale session header gets
+        // 400/-32000 (matching the no-session response, never 404/-32002).
+        let idless_init = json!({"jsonrpc": "2.0", "method": "initialize", "params": {}});
+        let mut stale_headers = post_headers();
+        stale_headers.insert("mcp-session-id", "stale-session-id".parse().unwrap());
+        let resp = post(&shared, stale_headers, &idless_init).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(resp).await["error"]["code"], -32000);
     }
 }
