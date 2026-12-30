@@ -5,7 +5,7 @@
 //! not exist here — dynamic generation-pointer resolution lives in
 //! `app::DataState`, and `config` stays free of downstream imports.
 
-use self::sync::{parse_mirrors, resolve_auto_sync_interval_ms, GitHubToken};
+use self::sync::{resolve_auto_sync_interval_ms, GitHubToken};
 use crate::contracts::output::{parse_channel, OutputChannel};
 use std::path::{Path, PathBuf};
 
@@ -119,8 +119,12 @@ pub struct RuntimeConfig {
     pub auto_sync_interval_ms: u64,
     /// Only used for direct GitHub Release list requests.
     pub github_token: Option<GitHubToken>,
-    /// GITHUB_MIRRORS parsed at startup.
+    /// GITHUB_MIRRORS parsed at startup (single authoritative runtime mirror list).
     pub github_mirrors: Vec<String>,
+    /// 1-based positions of nonempty slash-only `GITHUB_MIRRORS` entries (such
+    /// as `"///"`) discarded by `parse_mirrors`, retained solely for strict
+    /// management validation and redacted diagnostics.
+    pub(crate) github_mirror_dropped_indices: Vec<usize>,
     /// SESSION_IDLE_TIMEOUT_MS: None disables idle eviction (`<= 0` sentinel);
     /// unset defaults to 24h. Fractional seconds are legal (positive finite
     /// decimal), so this stays f64.
@@ -316,10 +320,52 @@ fn excel_path_of(root: &Path) -> PathBuf {
     root.join("zh_CN").join("gamedata").join("excel")
 }
 
-/// An undecodable token must still override file settings. The replacement
-/// character cannot pass GitHubToken's ASCII validation.
+/// Replace only undecodable OS-string sequences with NUL so valid Unicode
+/// characters (including literal U+FFFD) remain distinguishable from invalid
+/// environment byte sequences.
+fn lossy_with_nul(value: &std::ffi::OsStr) -> String {
+    #[cfg(unix)]
+    {
+        let mut out = String::with_capacity(value.len());
+        for chunk in value.as_encoded_bytes().utf8_chunks() {
+            out.push_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                out.push('\0');
+            }
+        }
+        out
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        char::decode_utf16(value.encode_wide())
+            .map(|r| r.unwrap_or('\0'))
+            .collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        value.to_string_lossy().replace('\u{FFFD}', "\0")
+    }
+}
+
+/// Undecodable token, mirror, and instance-name values must still override file
+/// settings. Undecodable sequences are replaced with NUL (for mirrors) or
+/// U+FFFD (for ASCII token/instance-name checks), so strict validation rejects
+/// them while valid UTF-8 characters (including literal U+FFFD in mirror paths)
+/// stay accepted.
 pub(crate) fn environment_string(key: &str, value: std::ffi::OsString) -> Option<String> {
-    if key == "GITHUB_TOKEN" || (cfg!(windows) && key.eq_ignore_ascii_case("GITHUB_TOKEN")) {
+    let is_mirrors =
+        key == "GITHUB_MIRRORS" || (cfg!(windows) && key.eq_ignore_ascii_case("GITHUB_MIRRORS"));
+    if is_mirrors {
+        return Some(match value.into_string() {
+            Ok(valid) => valid,
+            Err(invalid) => lossy_with_nul(&invalid),
+        });
+    }
+    let preserve_lossy = ["GITHUB_TOKEN", "PRTS_INSTANCE_NAME"]
+        .into_iter()
+        .any(|target| key == target || (cfg!(windows) && key.eq_ignore_ascii_case(target)));
+    if preserve_lossy {
         Some(value.to_string_lossy().into_owned())
     } else {
         value.into_string().ok()
@@ -327,6 +373,25 @@ pub(crate) fn environment_string(key: &str, value: std::ffi::OsString) -> Option
 }
 
 impl RuntimeConfig {
+    /// Management validation rejects the whole candidate. Legacy startup
+    /// keeps its warn-and-skip policy for individual unsupported mirrors.
+    pub(crate) fn validate_management(&self) -> Result<(), String> {
+        if !schema::valid_name(&self.instance_name) {
+            return Err("配置值无效: PRTS_INSTANCE_NAME".into());
+        }
+        if self
+            .control_endpoint
+            .as_deref()
+            .is_some_and(|path| !schema::valid_endpoint(path))
+        {
+            return Err("配置值无效: PRTS_CONTROL_ENDPOINT".into());
+        }
+        sync::validate_mirrors_with_dropped(
+            &self.github_mirrors,
+            &self.github_mirror_dropped_indices,
+        )
+    }
+
     pub fn from_env() -> Self {
         let mut config = Self::try_from_lookup_with_home(
             |name| environment_string(name, std::env::var_os(name)?),
@@ -429,6 +494,8 @@ impl RuntimeConfig {
             is_custom_gamedata || !story_sync_enabled,
             DataBackend::Sqlite,
         )?;
+        let (github_mirrors, github_mirror_dropped_indices) =
+            sync::parse_mirrors_with_dropped(lookup("GITHUB_MIRRORS").as_deref().unwrap_or(""));
         Ok(Self {
             network: network::NetworkConfig::from_lookup(&lookup),
             control_endpoint: lookup("PRTS_CONTROL_ENDPOINT")
@@ -463,7 +530,8 @@ impl RuntimeConfig {
                 .filter(|t| !t.is_empty())
                 .map(|t| t.parse())
                 .transpose()?,
-            github_mirrors: parse_mirrors(lookup("GITHUB_MIRRORS").as_deref().unwrap_or("")),
+            github_mirrors,
+            github_mirror_dropped_indices,
             session_idle_timeout_ms: match lookup("SESSION_IDLE_TIMEOUT_MS") {
                 None => Some(86_400_000.0),
                 Some(raw) => parse_session_idle_timeout(&raw),
@@ -965,5 +1033,30 @@ mod injected_path_tests {
         assert_eq!(config.gamedata_path, PathBuf::from("/data/gamedata"));
         assert_eq!(config.levels_path, PathBuf::from("/data/gamedata-levels"));
         assert!(!config.is_custom_gamedata);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn github_mirrors_distinguishes_invalid_utf8_from_literal_replacement_char() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let literal_fffd = environment_string(
+            "GITHUB_MIRRORS",
+            OsString::from("https://mirror.example/a\u{FFFD}b"),
+        )
+        .expect("valid UTF-8 mirror preserved");
+        assert!(sync::supported_mirror(&literal_fffd));
+
+        let invalid_utf8 = environment_string(
+            "GITHUB_MIRRORS",
+            OsString::from_vec(b"https://good.example,https://bad\xff.example".to_vec()),
+        )
+        .expect("invalid UTF-8 env overrides file config");
+        let (mirrors, dropped) = sync::parse_mirrors_with_dropped(&invalid_utf8);
+        let (accepted, warnings) = sync::filter_supported_mirrors_with_dropped(mirrors, &dropped);
+        assert_eq!(accepted, vec!["https://good.example"]);
+        assert_eq!(warnings.len(), 1);
+        assert!(sync::validate_mirrors_raw(&invalid_utf8).is_err());
     }
 }

@@ -11,7 +11,7 @@ mod github;
 #[path = "../../tests/support/sync_wire.rs"]
 mod wire_tests;
 use crate::config::sync::{
-    anonymous, filter_supported_mirrors, is_valid_https_domain, loopback_http,
+    anonymous, filter_supported_mirrors_with_dropped, is_valid_https_domain, loopback_http,
 };
 pub use crate::config::sync::{parse_mirrors, GitHubToken};
 use crate::config::DataSource;
@@ -35,16 +35,18 @@ const MAX_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const GITHUB_UA: &str = "PRTS-MCP-Bot/0.1 (Arknights fan-creation helper)";
 
 /// Errors distinguishable by the state machine: a direct-404 is a typed
-/// "asset confirmed absent", a direct 4xx stops the cascade, everything else
-/// (network, 5xx, mirror exhaustion) is retryable-elsewhere.
+/// "asset confirmed absent". Direct 4xx and local I/O failures stop the
+/// cascade; network and body transfer failures may use another mirror.
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
-    #[error("HTTP 404: {0}")]
+    #[error("HTTP 404")]
     AssetNotFound(String),
     #[error("HTTP {0}")]
     Http(u16),
     #[error("{0}")]
     Network(String),
+    #[error("local file I/O: {0}")]
+    LocalIo(#[from] std::io::Error),
     #[error("invalid JSON: {0}")]
     InvalidJson(String),
 }
@@ -186,6 +188,18 @@ fn timed_out(_: tokio::time::error::Elapsed) -> TransportError {
     TransportError::Network("sync request timeout".into())
 }
 
+/// The same deadline covers the response and its destination. A stalled
+/// destination cannot be fixed by requesting the body from another mirror.
+async fn local_io_until(
+    deadline: Instant,
+    operation: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<(), TransportError> {
+    timeout_at(deadline, operation).await.map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "download file I/O timeout")
+    })??;
+    Ok(())
+}
+
 struct Transfer {
     response: Response,
     deadline: Instant,
@@ -208,36 +222,87 @@ impl Transfer {
         limit: u64,
         mut hasher: Option<Sha256>,
     ) -> Result<(u64, Option<String>), TransportError> {
-        timeout_at(self.deadline, async {
-            let mut bytes = 0_u64;
-            while let Some(chunk) = self
-                .response
-                .chunk()
-                .await
-                .map_err(|e| TransportError::Network(e.without_url().to_string()))?
-            {
-                bytes = bytes
-                    .checked_add(chunk.len() as u64)
-                    .filter(|n| *n <= limit)
-                    .ok_or_else(|| {
-                        TransportError::Network("download exceeds declared length".into())
-                    })?;
-                output
-                    .write_all(&chunk)
-                    .await
-                    .map_err(|e| TransportError::Network(e.to_string()))?;
-                if let Some(hash) = &mut hasher {
-                    hash.update(&chunk);
+        let mut bytes = 0_u64;
+        while let Some(chunk) = timeout_at(self.deadline, self.response.chunk())
+            .await
+            .map_err(timed_out)?
+            .map_err(|e| TransportError::Network(e.without_url().to_string()))?
+        {
+            bytes = bytes
+                .checked_add(chunk.len() as u64)
+                .filter(|n| *n <= limit)
+                .ok_or_else(|| {
+                    TransportError::Network("download exceeds declared length".into())
+                })?;
+            local_io_until(self.deadline, output.write_all(&chunk)).await?;
+            if let Some(hash) = &mut hasher {
+                hash.update(&chunk);
+            }
+        }
+        local_io_until(self.deadline, output.flush()).await?;
+        Ok((bytes, hasher.map(Sha256::finish)))
+    }
+
+    async fn write_buffered(
+        self,
+        file: &mut (impl AsyncWrite + Unpin),
+        limit: u64,
+        compute_hash: bool,
+    ) -> Result<(u64, Option<String>), TransportError> {
+        let deadline = self.deadline;
+        let writer = tokio::io::BufWriter::new(&mut *file);
+        let result = self
+            .write_to(writer, limit, compute_hash.then(Sha256::new))
+            .await;
+        if matches!(result, Err(TransportError::Network(_))) {
+            // Dropping BufWriter discards unsent bytes, but Tokio may already
+            // have queued a file write. Surface its error before retrying.
+            local_io_until(deadline, file.flush()).await?;
+        }
+        result
+    }
+
+    async fn write_file(
+        self,
+        dest: &Path,
+        limit: u64,
+        compute_hash: bool,
+    ) -> Result<(u64, Option<String>), TransportError> {
+        struct PartGuard(Option<std::path::PathBuf>);
+        impl Drop for PartGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
                 }
             }
-            output
-                .flush()
-                .await
-                .map_err(|e| TransportError::Network(e.to_string()))?;
-            Ok((bytes, hasher.map(Sha256::finish)))
-        })
-        .await
-        .map_err(timed_out)?
+        }
+
+        self.check_length(limit)?;
+        let part = dest.with_file_name(format!(
+            ".{}.{}.part",
+            dest.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download"),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let file = std::fs::File::create_new(&part)?;
+        let mut guard = PartGuard(Some(part.clone()));
+        let mut file = tokio::fs::File::from_std(file);
+        let deadline = self.deadline;
+        let result = self.write_buffered(&mut file, limit, compute_hash).await;
+        if result.is_ok() {
+            local_io_until(deadline, file.sync_all()).await?;
+        }
+        drop(file);
+        // Before retrying a body failure, surface any local cleanup failure.
+        // Drop still covers cancellation and failed sync/rename.
+        if result.is_err() {
+            std::fs::remove_file(&part)?;
+        } else {
+            std::fs::rename(&part, dest)?;
+        }
+        guard.0 = None;
+        result
     }
 }
 
@@ -264,6 +329,15 @@ impl ReqwestTransport {
         token: Option<GitHubToken>,
         network: &crate::config::network::NetworkConfig,
     ) -> Result<Self, String> {
+        Self::with_network_and_dropped(mirrors, &[], token, network)
+    }
+
+    pub(crate) fn with_network_and_dropped(
+        mirrors: Vec<String>,
+        dropped_indices: &[usize],
+        token: Option<GitHubToken>,
+        network: &crate::config::network::NetworkConfig,
+    ) -> Result<Self, String> {
         let builder = network.client_builder().redirect(Policy::none());
         // Unit tests also exercise plain HTTP through a local authenticated
         // proxy with reserved .invalid names. The URL checks below still apply.
@@ -274,7 +348,7 @@ impl ReqwestTransport {
             .build()
             .map_err(|_| "无法构建同步 HTTP 客户端")?;
         let api = ReleaseApi::new(network.client_builder(), token)?;
-        let (mirrors, warnings) = filter_supported_mirrors(mirrors);
+        let (mirrors, warnings) = filter_supported_mirrors_with_dropped(mirrors, dropped_indices);
         for warning in warnings {
             crate::log_warn(&warning);
         }
@@ -422,79 +496,61 @@ impl ReqwestTransport {
         limit: u64,
         compute_hash: bool,
     ) -> Result<(u64, Option<String>), TransportError> {
+        self.download_with_mirrors(url, dest, limit, compute_hash, |candidate| async move {
+            self.attempt(Target::Public(&candidate), timeout_ms).await
+        })
+        .await
+    }
+
+    async fn download_with_mirrors<
+        F: std::future::Future<Output = Result<Transfer, TransportError>>,
+    >(
+        &self,
+        url: &str,
+        dest: &Path,
+        limit: u64,
+        compute_hash: bool,
+        mut attempt: impl FnMut(Url) -> F,
+    ) -> Result<(u64, Option<String>), TransportError> {
         let primary = self.public_url(url)?;
         let limit = limit.min(MAX_ASSET_BYTES);
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| TransportError::Network(e.to_string()))?;
+            std::fs::create_dir_all(parent)?;
         }
-        let write_candidate = |transfer: Transfer| async move {
-            struct PartGuard(Option<std::path::PathBuf>);
-            impl Drop for PartGuard {
-                fn drop(&mut self) {
-                    if let Some(path) = self.0.take() {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
-            }
-
-            transfer.check_length(limit)?;
-            let part = dest.with_file_name(format!(
-                ".{}.{}.part",
-                dest.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("download"),
-                uuid::Uuid::new_v4().simple()
-            ));
-            let mut guard = PartGuard(Some(part.clone()));
-            let std_file =
-                std::fs::File::create(&part).map_err(|e| TransportError::Network(e.to_string()))?;
-            let file = tokio::fs::File::from_std(std_file);
-            let hasher = compute_hash.then(Sha256::new);
-            let mut writer = tokio::io::BufWriter::new(file);
-            let written = transfer.write_to(&mut writer, limit, hasher).await?;
-            drop(writer);
-            // Commit atomically as a non-cancellable step once all bytes are flushed.
-            std::fs::rename(&part, dest).map_err(|e| TransportError::Network(e.to_string()))?;
-            guard.0 = None;
-            Ok(written)
-        };
-
-        let mut last_error = match self.attempt(Target::Public(&primary), timeout_ms).await {
-            Ok(transfer) => {
-                let status = transfer.response.status();
-                if status.is_success() {
-                    match write_candidate(transfer).await {
-                        Ok(result) => return Ok(result),
-                        Err(err) => err,
-                    }
-                } else if status == StatusCode::NOT_FOUND {
-                    return Err(TransportError::AssetNotFound(primary.as_str().to_owned()));
-                } else if status.is_client_error() {
-                    return Err(TransportError::Http(status.as_u16()));
-                } else {
-                    TransportError::Http(status.as_u16())
-                }
-            }
-            Err(err) => err,
-        };
-        for mirror in &self.mirrors {
-            let Ok(candidate) = self.public_url(&format!("{mirror}/{}", primary.as_str())) else {
-                continue;
-            };
-            match self.attempt(Target::Public(&candidate), timeout_ms).await {
-                Ok(transfer) if transfer.response.status().is_success() => {
-                    match write_candidate(transfer).await {
-                        Ok(result) => return Ok(result),
-                        Err(err) => last_error = err,
-                    }
-                }
+        let mut mirrors = self
+            .mirrors
+            .iter()
+            .filter_map(|mirror| self.public_url(&format!("{mirror}/{primary}")).ok());
+        let mut candidate = primary.clone();
+        let mut direct = true;
+        loop {
+            let result = match attempt(candidate).await {
                 Ok(transfer) => {
-                    last_error = TransportError::Http(transfer.response.status().as_u16())
+                    let status = transfer.response.status();
+                    if status.is_success() {
+                        transfer.write_file(dest, limit, compute_hash).await
+                    } else if direct && status == StatusCode::NOT_FOUND {
+                        return Err(TransportError::AssetNotFound(primary.to_string()));
+                    } else if direct && status.is_client_error() {
+                        return Err(TransportError::Http(status.as_u16()));
+                    } else {
+                        Err(TransportError::Http(status.as_u16()))
+                    }
                 }
-                Err(err) => last_error = err,
+                Err(err) => Err(err),
+            };
+            if !matches!(
+                result,
+                Err(TransportError::Network(_) | TransportError::Http(_))
+            ) {
+                return result;
             }
+            let Some(next) = mirrors.next() else {
+                return result;
+            };
+            candidate = next;
+            direct = false;
         }
-        Err(last_error)
     }
 }
 
@@ -650,6 +706,31 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(2));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stalled_write_and_flush_use_the_original_deadline() {
+        // A one-byte pipe with no reader stalls a direct write. A larger
+        // buffer accepts the entire chunk and stalls only during flush.
+        for capacity in [1, 16] {
+            let (writer, _reader) = tokio::io::duplex(1);
+            let output = tokio::io::BufWriter::with_capacity(capacity, writer);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let transfer = Transfer {
+                response: axum::http::Response::new("body").into(),
+                deadline,
+            };
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let error =
+                tokio::time::timeout(Duration::from_secs(3), transfer.write_to(output, 4, None))
+                    .await
+                    .expect("unbounded local I/O")
+                    .unwrap_err();
+            assert!(
+                matches!(error, TransportError::LocalIo(err) if err.kind() == std::io::ErrorKind::TimedOut)
+            );
+            assert_eq!(Instant::now(), deadline);
+        }
+    }
+
     #[tokio::test]
     async fn chunks_are_bounded_even_without_content_length() {
         let stream = tokio_stream::iter([Ok::<_, std::io::Error>("abc"), Ok("def")]);
@@ -663,6 +744,131 @@ mod tests {
         let err = transfer.write_to(&mut output, 4, None).await.unwrap_err();
         assert!(err.to_string().contains("exceeds"));
         assert_eq!(output, b"abc");
+    }
+
+    fn truncated_transfer(deadline: Instant) -> Transfer {
+        // Bypass the outer 8 KiB buffer so the first write reaches the file.
+        let stream = tokio_stream::iter([
+            Ok(vec![0_u8; 16 * 1024]),
+            Err(std::io::Error::other("truncated body")),
+        ]);
+        Transfer {
+            response: axum::http::Response::new(reqwest::Body::wrap_stream(stream)).into(),
+            deadline,
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_file_error_takes_precedence_over_truncated_body() {
+        let path = std::env::temp_dir().join(format!("prts-drain-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"").unwrap();
+        // Tokio accepts the bytes before the read-only handle fails in its worker.
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let result = truncated_transfer(Instant::now() + Duration::from_secs(5))
+            .write_buffered(&mut file, MAX_DATA_BYTES, true)
+            .await;
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            matches!(result, Err(TransportError::LocalIo(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_flush_after_truncated_body_uses_remaining_deadline() {
+        let (writer, _reader) = tokio::io::duplex(1);
+        let mut pending = tokio::io::BufWriter::with_capacity(32 * 1024, writer);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let transfer = truncated_transfer(deadline);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            transfer.write_buffered(&mut pending, MAX_DATA_BYTES, false),
+        )
+        .await
+        .expect("unbounded drain");
+        assert!(
+            matches!(result, Err(TransportError::LocalIo(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert_eq!(Instant::now(), deadline);
+    }
+
+    #[tokio::test]
+    async fn local_rename_failure_never_requests_a_mirror() {
+        let transport = ReqwestTransport::new(vec!["https://mirror.example".into()], None);
+        let dir = std::env::temp_dir().join(format!("prts-dest-{}", uuid::Uuid::new_v4()));
+        let dest = dir.join("existing-directory");
+        std::fs::create_dir_all(&dest).unwrap();
+        for compute_hash in [true, false] {
+            let mut requests = Vec::new();
+            let result = transport
+                .download_with_mirrors(
+                    "https://github.com/file",
+                    &dest,
+                    1024,
+                    compute_hash,
+                    |url| {
+                        requests.push(url.to_string());
+                        std::future::ready(Ok(Transfer {
+                            response: axum::http::Response::new("body").into(),
+                            deadline: Instant::now() + Duration::from_secs(5),
+                        }))
+                    },
+                )
+                .await;
+            assert!(matches!(result, Err(TransportError::LocalIo(_))));
+            assert_eq!(requests, ["https://github.com/file"]);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn body_failure_retries_but_mirror_disk_failure_stops_the_cascade() {
+        let transport = ReqwestTransport::new(
+            vec![
+                "https://first.example".into(),
+                "https://second.example".into(),
+            ],
+            None,
+        );
+        let dir = std::env::temp_dir().join(format!("prts-retry-{}", uuid::Uuid::new_v4()));
+        let dest = dir.join("file");
+        for fail_rename in [false, true] {
+            if fail_rename {
+                std::fs::create_dir(&dest).unwrap();
+            }
+            let mut requests = Vec::new();
+            let result = transport
+                .download_with_mirrors("https://github.com/file", &dest, 1024, false, |url| {
+                    requests.push(url.host_str().unwrap().to_owned());
+                    let response = if requests.len() == 1 {
+                        let stream = tokio_stream::iter([
+                            Ok("partial"),
+                            Err(std::io::Error::other("broken body")),
+                        ]);
+                        axum::http::Response::new(reqwest::Body::wrap_stream(stream)).into()
+                    } else {
+                        axum::http::Response::new("good").into()
+                    };
+                    std::future::ready(Ok(Transfer {
+                        response,
+                        deadline: Instant::now() + Duration::from_secs(5),
+                    }))
+                })
+                .await;
+            assert_eq!(requests, ["github.com", "first.example"]);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            if fail_rename {
+                assert!(matches!(result, Err(TransportError::LocalIo(_))));
+            } else {
+                assert_eq!(result.unwrap(), (4, None));
+                assert_eq!(std::fs::read(&dest).unwrap(), b"good");
+                std::fs::remove_file(&dest).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -848,7 +1054,8 @@ mod tests {
             "not-a-valid-url-secret-token",
         ]
         .join(",");
-        let (accepted, warnings) = filter_supported_mirrors(parse_mirrors(&raw_env));
+        let (accepted, warnings) =
+            filter_supported_mirrors_with_dropped(parse_mirrors(&raw_env), &[]);
         assert_eq!(
             accepted,
             vec![

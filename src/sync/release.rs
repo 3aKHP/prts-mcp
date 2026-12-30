@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use super::activation::{with_archive_activation_lock, LockTiming};
 use super::discovery::{check_latest_release, parse_release_suffix, tag_suffix};
-use super::primitives::{atomic_write_json, now_iso, now_ms, parse_iso_ms, random_suffix};
+use super::primitives::{atomic_write_json_async, now_iso, now_ms, parse_iso_ms, random_suffix};
 use super::transport::Transport;
 use super::types::{ReleaseSpec, SyncError, SyncResult, SyncStatus, CACHE_TTL_SECONDS};
 use crate::sync::transport::TransportError;
@@ -71,17 +71,18 @@ fn load_release_meta(spec: &ReleaseSpec) -> Option<CacheMeta> {
     })
 }
 
-fn save_release_meta(spec: &ReleaseSpec, meta: &CacheMeta) -> Result<(), SyncError> {
-    atomic_write_json(
-        &release_cache_path(spec),
-        &json!({
-            "repo": meta.repo,
-            "branch": meta.branch,
-            "commit_sha": meta.commit_sha,
-            "fetched_at": meta.fetched_at,
-            "files": meta.files,
-        }),
-    )
+fn release_meta_value(meta: &CacheMeta) -> Value {
+    json!({
+        "repo": meta.repo,
+        "branch": meta.branch,
+        "commit_sha": meta.commit_sha,
+        "fetched_at": meta.fetched_at,
+        "files": meta.files,
+    })
+}
+
+async fn save_release_meta(spec: &ReleaseSpec, meta: &CacheMeta) -> Result<(), SyncError> {
+    atomic_write_json_async(release_cache_path(spec), release_meta_value(meta)).await
 }
 
 fn cache_is_fresh(cache: &CacheMeta) -> bool {
@@ -150,9 +151,37 @@ fn release_zip_error(spec: &ReleaseSpec) -> Option<String> {
     }
 }
 
+/// RAII cleanup guard for an unrenamed temporary file so future cancellation
+/// at any `.await` point (including async metadata staging) never leaks large
+/// downloaded archives on disk.
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp file guard still armed")
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.0.take().expect("temp file guard already disarmed")
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// `downloadReleaseAsset`: stream to a temp file (incremental sha256),
-/// verify the factory manifest when enabled, validate entries, then atomically
-/// replace the zip and persist release metadata. Failures keep the old zip.
+/// verify the factory manifest when enabled, validate entries, stage and fsync
+/// release metadata off Tokio worker threads, then replace the zip and commit
+/// metadata synchronously without intervening await points.
 /// `downloadReleaseAsset` — public for interop tests that need the exact
 /// writer (zip + release_meta) the state machine uses.
 pub async fn download_release_asset(
@@ -162,65 +191,66 @@ pub async fn download_release_asset(
     asset_url: &str,
     timeout_ms: u64,
 ) -> Result<(), SyncError> {
+    download_release_asset_with_meta_hook(transport, spec, tag, asset_url, timeout_ms, || {}).await
+}
+
+async fn download_release_asset_with_meta_hook<F>(
+    transport: &dyn Transport,
+    spec: &ReleaseSpec,
+    tag: &str,
+    asset_url: &str,
+    timeout_ms: u64,
+    after_meta_stage: F,
+) -> Result<(), SyncError>
+where
+    F: FnOnce() + Send + 'static,
+{
     let dir = spec
         .local_zip
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let tmp = dir.join(format!(
+    let mut tmp = TempFileGuard::new(dir.join(format!(
         ".{}.{}.tmp",
         zip_basename(&spec.local_zip),
         random_suffix()
-    ));
+    )));
     std::fs::create_dir_all(&dir)?;
-    let result = async {
-        let stats = transport
-            .download(asset_url, &tmp, timeout_ms)
-            .await
-            .map_err(|e| SyncError::Message(format!("{e} downloading {}", spec.asset_name)))?;
-        if spec.verify_manifest {
-            verify_release_manifest(transport, spec, tag, stats, timeout_ms).await?;
-        }
-        let missing = crate::sync::validation::zip_missing_entries(&tmp, &spec.validator)?;
-        if !missing.is_empty() {
-            return Err(SyncError::Message(format!(
-                "Downloaded {} is missing required entries: {}",
-                spec.asset_name,
-                missing.join(", ")
-            )));
-        }
-        std::fs::rename(&tmp, &spec.local_zip)?;
-        // Strip the namespace prefix: data-<vid> → <vid>, datarev-<vid>-rN → <vid>-rN.
-        save_release_meta(
-            spec,
-            &CacheMeta {
-                repo: spec.repo_slug(),
-                branch: "releases".to_string(),
-                commit_sha: tag_suffix(tag),
-                fetched_at: now_iso(),
-                files: vec![spec.asset_name.clone()],
-            },
-        )?;
-        Ok(())
+    let stats = transport
+        .download(asset_url, tmp.path(), timeout_ms)
+        .await
+        .map_err(|e| SyncError::Message(format!("{e} downloading {}", spec.asset_name)))?;
+    if spec.verify_manifest {
+        verify_release_manifest(transport, spec, tag, stats, timeout_ms).await?;
     }
-    .await;
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let missing = crate::sync::validation::zip_missing_entries(tmp.path(), &spec.validator)?;
+    if !missing.is_empty() {
+        return Err(SyncError::Message(format!(
+            "Downloaded {} is missing required entries: {}",
+            spec.asset_name,
+            missing.join(", ")
+        )));
     }
-    result
-}
-
-fn js_display(value: Option<&Value>) -> String {
-    // String(value) in the TS mismatch message: numbers print bare, a
-    // missing field prints "undefined".
-    match value {
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Bool(b)) => b.to_string(),
-        Some(Value::Null) => "null".to_string(),
-        None => "undefined".to_string(),
-        Some(other) => other.to_string(),
-    }
+    // Stage and fsync release metadata BEFORE replacing the live ZIP so
+    // cancellation or sync_all failure leaves the existing ZIP/metadata
+    // pair untouched and TempFileGuard removes the downloaded ZIP temp file.
+    // Strip the namespace prefix: data-<vid> → <vid>, datarev-<vid>-rN → <vid>-rN.
+    let meta = CacheMeta {
+        repo: spec.repo_slug(),
+        branch: "releases".to_string(),
+        commit_sha: tag_suffix(tag),
+        fetched_at: now_iso(),
+        files: vec![spec.asset_name.clone()],
+    };
+    let staged_meta = super::primitives::stage_atomic_write_json_async_with_hook(
+        release_cache_path(spec),
+        release_meta_value(&meta),
+        after_meta_stage,
+    )
+    .await?;
+    std::fs::rename(tmp.path(), &spec.local_zip)?;
+    let _ = tmp.disarm();
+    staged_meta.commit()
 }
 
 async fn verify_release_manifest(
@@ -243,41 +273,38 @@ async fn verify_release_manifest(
     };
     let response = match transport.fetch_json(&manifest_url, timeout_ms).await {
         Ok(value) => value,
-        Err(TransportError::AssetNotFound(url)) => {
-            // Direct URL confirmed 404 → release predates the manifest asset.
-            // datarev releases must always carry one — fail closed (#100).
-            if !tag.starts_with("datarev-") {
-                return Ok(());
-            }
-            return Err(SyncError::Message(format!(
-                "manifest unavailable for {tag}: HTTP 404: {url}"
-            )));
+        // A direct 404 is allowed only for legacy releases predating manifests.
+        Err(TransportError::AssetNotFound(_)) if !tag.starts_with("datarev-") => return Ok(()),
+        Err(TransportError::AssetNotFound(_)) => {
+            return Err(SyncError::message("manifest unavailable: HTTP 404"))
         }
-        Err(err) => {
-            return Err(SyncError::Message(format!(
-                "manifest unavailable for {tag}: {err}"
+        Err(TransportError::Http(status)) => {
+            return Err(SyncError::message(format!(
+                "manifest unavailable: HTTP {status}"
             )))
         }
+        Err(TransportError::InvalidJson(_)) => {
+            return Err(SyncError::message("manifest is invalid JSON"))
+        }
+        Err(_) => return Err(SyncError::message("manifest unavailable: transfer failed")),
     };
     if !response.is_object() {
-        return Err(SyncError::Message(format!(
-            "manifest for {tag} is invalid: manifest root must be an object"
-        )));
+        return Err(SyncError::message("manifest root must be an object"));
     }
     if response.get("contractVersion").and_then(|v| v.as_str())
         != Some(super::types::DATA_CONTRACT_VERSION)
     {
-        return Err(SyncError::Message(format!(
-            "manifest for {tag} has unsupported contractVersion"
-        )));
+        return Err(SyncError::message(
+            "manifest has unsupported contractVersion",
+        ));
     }
     if let Some(parsed) = super::discovery::parse_data_tag(tag) {
         if let Some(source) = response.get("source") {
             if source.get("versionId").and_then(|v| v.as_str()) != Some(parsed.version_id.as_str())
             {
-                return Err(SyncError::Message(format!(
-                    "manifest source version does not match release tag {tag}"
-                )));
+                return Err(SyncError::message(
+                    "manifest source version does not match release tag",
+                ));
             }
         }
         if parsed.revision > 1 {
@@ -287,8 +314,7 @@ async fn verify_release_manifest(
                 != Some(parsed.revision as f64)
             {
                 return Err(SyncError::Message(format!(
-                    "manifest for {tag} declares publicationRevision {}, expected {}",
-                    js_display(response.get("publicationRevision")),
+                    "manifest publicationRevision mismatch, expected {}",
                     parsed.revision
                 )));
             }
@@ -301,20 +327,16 @@ async fn verify_release_manifest(
     let sha = expected
         .and_then(|e| e.get("sha256"))
         .and_then(|v| v.as_str());
-    if size.is_none() || sha.is_none() {
-        return Err(SyncError::Message(format!(
-            "manifest for {tag} has no valid entry for {}",
+    let (Some(size), Some(sha)) = (size, sha) else {
+        return Err(SyncError::message(format!(
+            "manifest has no valid entry for {}",
             spec.asset_name
         )));
-    }
-    if size.unwrap() != stats.bytes as f64 || sha.unwrap() != stats.sha256 {
-        return Err(SyncError::Message(format!(
-            "manifest mismatch for {}: expected {}/{}, got {}/{}",
-            spec.asset_name,
-            size.map(|v| v as u64).unwrap_or_default(),
-            sha.unwrap_or_default(),
-            stats.bytes,
-            stats.sha256
+    };
+    if size != stats.bytes as f64 || sha != stats.sha256 {
+        return Err(SyncError::message(format!(
+            "manifest mismatch for {}: size or SHA-256 differs",
+            spec.asset_name
         )));
     }
     // The zip was hashed while streaming; no re-read is needed here.
@@ -440,7 +462,8 @@ async fn sync_release_locked(
                     fetched_at: now_iso(),
                     ..cache.clone()
                 },
-            )?;
+            )
+            .await?;
             // Report the *installed* sha: this branch also covers refused
             // downgrades, where upstream is older than installed.
             return Ok(SyncResult::new(
@@ -453,18 +476,15 @@ async fn sync_release_locked(
 
     match download_release_asset(transport, spec, &tag, &url, DEFAULT_ASSET_TIMEOUT_MS).await {
         Ok(()) => Ok(SyncResult::new(SyncStatus::Updated, Some(commit_sha), None)),
-        Err(err) => {
-            let error = err.to_string();
-            Ok(if zip_ok {
-                SyncResult::new(
-                    SyncStatus::OfflineFallback,
-                    cache.as_ref().map(|c| c.commit_sha.clone()),
-                    Some(error),
-                )
-            } else {
-                SyncResult::new(SyncStatus::NoData, None, Some(error))
-            })
-        }
+        Err(err) => Ok(if zip_ok {
+            SyncResult::new(
+                SyncStatus::OfflineFallback,
+                cache.as_ref().map(|c| c.commit_sha.clone()),
+                Some(err.to_string()),
+            )
+        } else {
+            SyncResult::new(SyncStatus::NoData, None, Some(err.to_string()))
+        }),
     }
 }
 
@@ -1390,6 +1410,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manifest_errors_redact_release_and_response_values() {
+        let (_, spec) = temp_spec_bare("manifest-redaction");
+        let injected = "secret\r\nforged";
+        let tag = format!("datarev-{injected}-r2");
+        let url = format!("https://github.com/{tag}/manifest.json");
+        let contract = crate::sync::types::DATA_CONTRACT_VERSION;
+        for (response, expected) in [
+            (Err(TransportError::AssetNotFound(url.clone())), "HTTP 404"),
+            (Err(TransportError::Network(url)), "transfer failed"),
+            (Ok(Value::Null), "manifest root"),
+            (
+                Ok(json!({"contractVersion": injected})),
+                "unsupported contractVersion",
+            ),
+            (
+                Ok(json!({"contractVersion": contract, "source": {"versionId": "other"}})),
+                "source version",
+            ),
+            (
+                Ok(json!({"contractVersion": contract, "publicationRevision": injected})),
+                "publicationRevision",
+            ),
+            (
+                Ok(json!({"contractVersion": contract, "publicationRevision": 2})),
+                "no valid entry",
+            ),
+            (
+                Ok(
+                    json!({"contractVersion": contract, "publicationRevision": 2, "assets": {"zh_CN.zip": {"size": 1, "sha256": injected}}}),
+                ),
+                "manifest mismatch",
+            ),
+        ] {
+            let transport = FakeTransport::new(vec![]);
+            transport.push_json("manifest.json", response);
+            let stats = DownloadStats {
+                bytes: 1,
+                sha256: "abc".into(),
+            };
+            let error = verify_release_manifest(&transport, &spec, &tag, stats, 100)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            for needle in ["secret", "forged", "github.com", "datarev-"] {
+                assert!(!error.contains(needle), "{error}");
+            }
+            assert!(!error.contains(['\r', '\n']));
+        }
+    }
+
+    #[tokio::test]
     async fn manifest_shape_errors_fail_closed() {
         for (name, manifest, needle) in [
             (
@@ -1532,5 +1604,113 @@ mod tests {
             .unwrap()
             .contains("missing required entries"));
         assert!(!spec.local_zip.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_during_metadata_staging_cleans_up_downloaded_zip_and_staged_meta() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (dir, spec) = temp_spec("abort-meta-stage");
+        std::fs::create_dir_all(spec.local_zip.parent().unwrap()).unwrap();
+        std::fs::write(&spec.local_zip, b"previous-zip-bytes").unwrap();
+
+        let transport = std::sync::Arc::new(FakeTransport::new(vec![]));
+        transport.push_download("github.com/asset", Ok(story_zip_bytes()));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let task_spec = spec.clone();
+        let task_transport = std::sync::Arc::clone(&transport);
+        let handle = tokio::spawn(async move {
+            download_release_asset_with_meta_hook(
+                task_transport.as_ref(),
+                &task_spec,
+                &format!("data-{VID}"),
+                "https://github.com/asset",
+                1000,
+                move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    let _ = done_tx.send(());
+                },
+            )
+            .await
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("metadata staging should start after zip download");
+        handle.abort();
+        let _ = handle.await;
+
+        let _ = release_tx.send(());
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("detached staging worker should finish");
+        let archive_dir = spec.local_zip.parent().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::fs::read_dir(archive_dir).unwrap().count() > 1
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(
+            std::fs::read(&spec.local_zip).unwrap(),
+            b"previous-zip-bytes",
+            "aborted download must preserve previous ZIP"
+        );
+        let entries: Vec<_> = std::fs::read_dir(archive_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["zh_CN.zip"],
+            "downloaded tmp ZIP and staged meta must be cleaned up"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_destination_is_rejected_without_relocating_contents() {
+        let (dir, spec) = temp_spec("dir-destination");
+        std::fs::create_dir_all(&spec.local_zip).unwrap();
+        let sentinel = spec.local_zip.join("keep.txt");
+        std::fs::write(&sentinel, b"do-not-move").unwrap();
+
+        let transport = FakeTransport::new(vec![]);
+        transport.push_download("github.com/asset", Ok(story_zip_bytes()));
+        let err = download_release_asset(
+            &transport,
+            &spec,
+            &format!("data-{VID}"),
+            "https://github.com/asset",
+            1000,
+        )
+        .await
+        .expect_err("directory destination must be rejected");
+        assert!(matches!(err, SyncError::Io(_)), "{err}");
+        assert!(spec.local_zip.is_dir(), "directory must remain intact");
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"do-not-move",
+            "directory contents must not be moved or deleted"
+        );
+        let entries: Vec<_> = std::fs::read_dir(spec.local_zip.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["zh_CN.zip"],
+            "no temp or backup files should remain"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

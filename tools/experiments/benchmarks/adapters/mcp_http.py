@@ -40,6 +40,8 @@ class Client:
                 'io.modelcontextprotocol/clientInfo':{'name':'comparative-evaluation','version':'1'},
                 'io.modelcontextprotocol/clientCapabilities':{}}
             headers['Mcp-Method'] = method
+            if method == 'tools/call':
+                headers['Mcp-Name'] = parameters['name']
         if parameters is not None:
             request['params'] = parameters
         if not notify:
