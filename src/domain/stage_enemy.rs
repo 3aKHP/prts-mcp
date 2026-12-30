@@ -270,11 +270,16 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     continue;
                 };
                 let path = level_path(level_id);
-                // Checkpoint confirmed-absent levels so partial datasets on slow
-                // storage make forward progress across retries, while leaving
-                // transient filesystem I/O errors uncheckpointed for retry.
+                // Checkpoint confirmed-absent or permanently corrupt/unsafe
+                // levels so partial datasets on slow storage make forward
+                // progress across retries, while leaving transient storage I/O
+                // errors uncheckpointed for retry.
                 match store.exists(&path) {
                     Ok(false) => {
+                        state.completed.insert(ordinal, Vec::new());
+                        continue;
+                    }
+                    Err(err) if err.is_permanent_entry_error() => {
                         state.completed.insert(ordinal, Vec::new());
                         continue;
                     }
@@ -291,11 +296,7 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     .read_json_projected(&path, Projection::Fields(&[("waves", Projection::All)]))
                 {
                     Ok(level) => level,
-                    Err(
-                        crate::storage::StoreError::BadJson { .. }
-                        | crate::storage::StoreError::NotFound(_)
-                        | crate::storage::StoreError::ZipEntryNotFound(_),
-                    ) => {
+                    Err(err) if err.is_permanent_entry_error() => {
                         state.completed.insert(ordinal, Vec::new());
                         continue;
                     }

@@ -157,25 +157,6 @@ pub(crate) fn load_event_table_for_index(
     })
 }
 
-/// Errors indicating an optional story supplement or chapter entry is
-/// permanently absent or malformed (missing entry, bad JSON, unsupported zip
-/// compression, corrupt/truncated deflate stream, bad CRC, or decompressed
-/// entry over the safety limit) rather than a transient storage I/O failure.
-fn is_permanent_story_entry_error(err: &crate::storage::StoreError) -> bool {
-    match err {
-        crate::storage::StoreError::NotFound(_)
-        | crate::storage::StoreError::ZipEntryNotFound(_)
-        | crate::storage::StoreError::BadJson { .. } => true,
-        crate::storage::StoreError::Io(io_err) => matches!(
-            io_err.kind(),
-            std::io::ErrorKind::InvalidData
-                | std::io::ErrorKind::InvalidInput
-                | std::io::ErrorKind::UnexpectedEof
-        ),
-        _ => false,
-    }
-}
-
 fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<String, Value>, String> {
     // Caller caches by descriptor; this is the raw build.
     let table = store
@@ -186,7 +167,7 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
     };
     let has_supplement = match store.exists(STORY_SUPPLEMENT) {
         Ok(exists) => exists,
-        Err(err) if is_permanent_story_entry_error(&err) => false,
+        Err(err) if err.is_permanent_entry_error() => false,
         Err(error) if strict => return Err(error.to_string()),
         Err(_) => false,
     };
@@ -195,7 +176,7 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
     }
     let raw = match store.read_json(STORY_SUPPLEMENT) {
         Ok(raw) => raw,
-        Err(err) if is_permanent_story_entry_error(&err) => return Ok(merged),
+        Err(err) if err.is_permanent_entry_error() => return Ok(merged),
         Err(error) if strict => return Err(error.to_string()),
         Err(_) => return Ok(merged),
     };
@@ -675,16 +656,62 @@ pub(crate) fn read_story_for_index(
     let inner_path = story_zip_path(story_key);
     match store.exists(&inner_path) {
         Ok(false) => return Ok(None),
-        Err(err) if is_permanent_story_entry_error(&err) => return Ok(None),
+        Err(err) if err.is_permanent_entry_error() => return Ok(None),
         Err(err) => return Err(err.to_string()),
         Ok(true) => {}
     }
     let raw = match store.read_json(&inner_path) {
         Ok(raw) => raw,
-        Err(err) if is_permanent_story_entry_error(&err) => return Ok(None),
+        Err(err) if err.is_permanent_entry_error() => return Ok(None),
         Err(err) => return Err(err.to_string()),
     };
     let lines = parse_story_list(raw.get("storyList").unwrap_or(&Value::Null), true);
+    Ok(Some(StoryChapter {
+        story_key: story_key.to_string(),
+        story_code: raw
+            .get("storyCode")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        story_name: raw
+            .get("storyName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        avg_tag: raw
+            .get("avgTag")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        event_name: raw
+            .get("eventName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        story_info: raw
+            .get("storyInfo")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        lines,
+    }))
+}
+
+fn read_story_checked(
+    store: &ZipStore,
+    story_key: &str,
+    include_narration: bool,
+) -> Result<Option<StoryChapter>, crate::storage::StoreError> {
+    let inner_path = story_zip_path(story_key);
+    match store.exists(&inner_path) {
+        Ok(false) => return Ok(None),
+        Err(err) => return Err(err),
+        Ok(true) => {}
+    }
+    let raw = store.read_json(&inner_path)?;
+    let lines = parse_story_list(
+        raw.get("storyList").unwrap_or(&Value::Null),
+        include_narration,
+    );
     Ok(Some(StoryChapter {
         story_key: story_key.to_string(),
         story_code: raw
@@ -724,39 +751,11 @@ pub fn read_story_from_store(
     if !store.exists(&inner_path).unwrap_or(false) {
         return Err(format!("Story not found in store: \"{story_key}\""));
     }
-    let raw = store.read_json(&inner_path).map_err(|e| e.to_string())?;
-    let lines = parse_story_list(
-        raw.get("storyList").unwrap_or(&Value::Null),
-        include_narration,
-    );
-    Ok(StoryChapter {
-        story_key: story_key.to_string(),
-        story_code: raw
-            .get("storyCode")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        story_name: raw
-            .get("storyName")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        avg_tag: raw
-            .get("avgTag")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        event_name: raw
-            .get("eventName")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        story_info: raw
-            .get("storyInfo")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        lines,
-    })
+    match read_story_checked(store, story_key, include_narration) {
+        Ok(Some(chapter)) => Ok(chapter),
+        Ok(None) => Err(format!("Story not found in store: \"{story_key}\"")),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 pub struct ActivityResult {
@@ -810,24 +809,16 @@ pub fn read_activity_from_store(
     let mut event_name = String::new();
     for summary in &selected {
         crate::text::cancellation::check()?;
-        match read_story_from_store(store, &summary.story_key, include_narration) {
-            Ok(chapter) => {
+        match read_story_checked(store, &summary.story_key, include_narration) {
+            Ok(Some(chapter)) => {
                 if event_name.is_empty() {
                     event_name = chapter.event_name.clone();
                 }
                 chapters.push(chapter);
             }
-            Err(message) => {
-                // Corrupt JSON and missing chapters skip; other errors
-                // propagate (mirrors SyntaxError / "not found" classes).
-                if message.contains("not found") {
-                    continue;
-                }
-                if message.contains("JSON parse failure") {
-                    continue;
-                }
-                return Err(message);
-            }
+            Ok(None) => continue,
+            Err(err) if err.is_permanent_entry_error() => continue,
+            Err(err) => return Err(err.to_string()),
         }
     }
     crate::text::cancellation::check()?;

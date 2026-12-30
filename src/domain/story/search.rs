@@ -222,16 +222,34 @@ pub(crate) fn story_search_index_with_datasets(
         )?));
     }
     let mut build_guard = StoryBuildGuard { cache, done: false };
+    let mut superseded_before_evict = false;
     {
         let mut guard = cache.state.lock().expect("story index lock");
-        // Evict any obsolete generation's index before starting a potentially
-        // interrupted rebuild so we never retain both an old complete index and
-        // a new partial checkpoint simultaneously, and mark the slot unloaded
-        // until the rebuild succeeds.
-        if guard.current.take().is_some() {
-            crate::diagnostics::record_load_failed(SLOT);
+        // Recheck lineage under the eviction lock in case a newer generation
+        // hit the cache and advanced `owner_generation` during the unlocked
+        // filesystem supersession probe above.
+        if snapshot_lineage.is_some_and(|(state_id, gen)| {
+            state_id != 0 && guard.owner_state_id == state_id && gen < guard.owner_generation
+        }) {
+            guard.building = false;
+            build_guard.done = true;
+            superseded_before_evict = true;
+        } else {
+            // Evict any obsolete generation's index before starting a
+            // potentially interrupted rebuild so we never retain both an old
+            // complete index and a new partial checkpoint simultaneously, and
+            // mark the slot unloaded until the rebuild succeeds.
+            if guard.current.take().is_some() {
+                crate::diagnostics::record_load_failed(SLOT);
+            }
+            crate::diagnostics::record_miss(SLOT);
         }
-        crate::diagnostics::record_miss(SLOT);
+    }
+    if superseded_before_evict {
+        cache.ready.notify_all();
+        return Ok(Arc::new(build_story_search_index_resumable(
+            store, None, None,
+        )?));
     }
     let partial_slot =
         datasets.map(|ds| ds.get_or_init_state::<PartialStoryIndexSlot>(PARTIAL_SLOT));

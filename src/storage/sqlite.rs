@@ -17,6 +17,13 @@ pub const CONTRACT: &str = "prts-mcp-sqlite/v1";
 type SharedDatabases = HashMap<(PathBuf, String), Weak<GameDb>>;
 static DATABASES: OnceLock<Mutex<SharedDatabases>> = OnceLock::new();
 
+pub(crate) enum RawBlobError {
+    /// SQLite query or lock error (retryable storage failure).
+    Storage(String),
+    /// Zlib decompression or decoded-size-limit error (permanent blob corruption).
+    CorruptBlob(std::io::Error),
+}
+
 pub struct GameDb {
     pub path: PathBuf,
     pub(crate) identity: String,
@@ -275,29 +282,35 @@ impl GameDb {
     }
 
     pub fn raw(&self, namespace: &str, path: &str) -> Result<Vec<u8>, String> {
-        self.raw_optional(namespace, path)?
+        self.raw_optional(namespace, path)
+            .map_err(|e| match e {
+                RawBlobError::Storage(msg) => msg,
+                RawBlobError::CorruptBlob(io_err) => io_err.to_string(),
+            })?
             .ok_or_else(|| format!("source not found: {namespace}/{path}"))
     }
 
     /// Read and decompress one source blob, returning `Ok(None)` strictly when
-    /// the row is absent and `Err(_)` for SQLite I/O or decompression failures.
+    /// the row is absent, `Err(RawBlobError::CorruptBlob(_))` for permanent
+    /// decompression / size-limit errors, and `Err(RawBlobError::Storage(_))`
+    /// for SQLite query or lock errors.
     pub(crate) fn raw_optional(
         &self,
         namespace: &str,
         path: &str,
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<Option<Vec<u8>>, RawBlobError> {
         use rusqlite::OptionalExtension as _;
         let body: Option<Vec<u8>> = self
             .connection
             .lock()
-            .map_err(err)?
+            .map_err(|e| RawBlobError::Storage(err(e)))?
             .query_row(
                 "SELECT b.body FROM sources s JOIN source_blobs b ON b.sha256=s.sha256 WHERE s.namespace=?1 AND s.path=?2",
                 params![namespace, path],
                 |r| r.get(0),
             )
             .optional()
-            .map_err(err)?;
+            .map_err(|e| RawBlobError::Storage(err(e)))?;
         let Some(body) = body else {
             return Ok(None);
         };
@@ -307,7 +320,7 @@ impl GameDb {
             &mut decoded,
             super::store::MAX_ZIP_ENTRY_BYTES,
         )
-        .map_err(err)?;
+        .map_err(RawBlobError::CorruptBlob)?;
         Ok(Some(decoded))
     }
 

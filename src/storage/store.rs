@@ -22,6 +22,28 @@ pub enum StoreError {
     BadJson { path: String, message: String },
 }
 
+impl StoreError {
+    /// True when the error indicates a permanently absent, unsafe-path, or
+    /// malformed/corrupt archive or blob entry (missing file/entry, bad JSON,
+    /// unsupported zip compression, corrupt/truncated compressed stream, bad
+    /// CRC, or decompressed entry exceeding the safety limit) rather than a
+    /// transient storage I/O error.
+    pub(crate) fn is_permanent_entry_error(&self) -> bool {
+        match self {
+            Self::UnsafePath(_)
+            | Self::NotFound(_)
+            | Self::ZipEntryNotFound(_)
+            | Self::BadJson { .. } => true,
+            Self::Io(io_err) => matches!(
+                io_err.kind(),
+                std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::UnexpectedEof
+            ),
+        }
+    }
+}
+
 pub trait JsonStore: Send + Sync {
     /// TS `exists()` throws on unsafe paths, so this is fallible too; callers
     /// that only feed fixed dataset paths simply unwrap-or-propagate.
@@ -658,7 +680,12 @@ impl JsonStore for ZipStore {
             let bytes = match db.raw_optional("story", &inner) {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => return Err(StoreError::ZipEntryNotFound(path.to_string())),
-                Err(e) => return Err(StoreError::Io(std::io::Error::other(e))),
+                Err(super::sqlite::RawBlobError::CorruptBlob(io_err)) => {
+                    return Err(StoreError::Io(io_err));
+                }
+                Err(super::sqlite::RawBlobError::Storage(e)) => {
+                    return Err(StoreError::Io(std::io::Error::other(e)));
+                }
             };
             return serde_json::from_slice(&bytes).map_err(|e| StoreError::BadJson {
                 path: path.into(),
