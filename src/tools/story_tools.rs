@@ -59,6 +59,19 @@ pub fn list_story_events(app: &AppHandle, arguments: &Value) -> DispatchResult {
     }
 }
 
+fn event_error(error: reader::EventReadError, event_id: &str, prefix: &str) -> DispatchResult {
+    if crate::text::cancellation::check().is_err() {
+        return DispatchResult::RpcError(-32603, error.into_message());
+    }
+    let message = match error {
+        reader::EventReadError::Missing(_) => {
+            format!("未找到活动：\"{event_id}\"。请先调用 list_story_events 确认活动 ID。")
+        }
+        reader::EventReadError::Other(message) => format!("{prefix}：{message}"),
+    };
+    DispatchResult::Outcome(ToolOutcome::text(message))
+}
+
 pub fn list_stories(app: &AppHandle, arguments: &Value) -> DispatchResult {
     let mut args = Args::new(arguments);
     let event_id = args.required_string("event_id");
@@ -77,22 +90,12 @@ pub fn list_stories(app: &AppHandle, arguments: &Value) -> DispatchResult {
         Err(err) => return err.into_dispatch(),
     };
     let store = view.story_store().expect("checked");
-    match reader::build_stories_listing(&store, &event_id, include_summaries) {
+    match reader::build_stories_listing_checked(&store, &event_id, include_summaries) {
         Ok(data) => DispatchResult::Outcome(ToolOutcome::structured(
             reader::render_stories_listing(&data),
             data,
         )),
-        Err(message) => {
-            if crate::text::cancellation::check().is_err() {
-                return DispatchResult::RpcError(-32603, message);
-            }
-            if message.contains("not found") {
-                return DispatchResult::Outcome(ToolOutcome::text(format!(
-                    "未找到活动：\"{event_id}\"。请先调用 list_story_events 确认活动 ID。"
-                )));
-            }
-            DispatchResult::Outcome(ToolOutcome::text(format!("读取章节列表失败：{message}")))
-        }
+        Err(error) => event_error(error, &event_id, "读取章节列表失败"),
     }
 }
 
@@ -140,16 +143,14 @@ pub fn read_story(app: &AppHandle, arguments: &Value) -> DispatchResult {
         Err(err) => return err.into_dispatch(),
     };
     let store = view.story_store().expect("checked");
-    match reader::read_story_from_store(&store, &story_key, include_narration) {
-        Ok(chapter) => DispatchResult::Outcome(ToolOutcome::text(reader::format_chapter(&chapter))),
-        Err(message) => {
-            if message.contains("not found") || message.contains("Entry not found") {
-                return DispatchResult::Outcome(ToolOutcome::text(format!(
-                    "未找到剧情：\"{story_key}\"。请通过 list_stories 确认章节 key。"
-                )));
-            }
-            DispatchResult::Outcome(ToolOutcome::text(format!("读取剧情失败：{message}")))
+    match reader::lookup_story(&store, &story_key, include_narration) {
+        Ok(Some(chapter)) => {
+            DispatchResult::Outcome(ToolOutcome::text(reader::format_chapter(&chapter)))
         }
+        Ok(None) => DispatchResult::Outcome(ToolOutcome::text(format!(
+            "未找到剧情：\"{story_key}\"。请通过 list_stories 确认章节 key。"
+        ))),
+        Err(error) => DispatchResult::Outcome(ToolOutcome::text(format!("读取剧情失败：{error}"))),
     }
 }
 
@@ -173,7 +174,13 @@ pub fn read_activity(app: &AppHandle, arguments: &Value) -> DispatchResult {
         Err(err) => return err.into_dispatch(),
     };
     let store = view.story_store().expect("checked");
-    match reader::read_activity_from_store(&store, &event_id, include_narration, page, page_size) {
+    match reader::read_activity_from_store_checked(
+        &store,
+        &event_id,
+        include_narration,
+        page,
+        page_size,
+    ) {
         Ok(result) => {
             if result.page_out_of_range {
                 let total_pages = (result.total_chapters as f64 / page_size as f64).ceil() as i64;
@@ -231,17 +238,7 @@ pub fn read_activity(app: &AppHandle, arguments: &Value) -> DispatchResult {
             }
             DispatchResult::Outcome(ToolOutcome::text(parts.join("\n")))
         }
-        Err(message) => {
-            if crate::text::cancellation::check().is_err() {
-                return DispatchResult::RpcError(-32603, message);
-            }
-            if message.contains("not found") {
-                return DispatchResult::Outcome(ToolOutcome::text(format!(
-                    "未找到活动：\"{event_id}\"。请先调用 list_story_events 确认活动 ID。"
-                )));
-            }
-            DispatchResult::Outcome(ToolOutcome::text(format!("读取活动剧情失败：{message}")))
-        }
+        Err(error) => event_error(error, &event_id, "读取活动剧情失败"),
     }
 }
 
@@ -308,6 +305,7 @@ pub fn get_operator_memoirs(app: &AppHandle, arguments: &Value) -> DispatchResul
     match story::memoir::build_operator_memoirs_from_store(
         &view.story_store().expect("checked"),
         &name,
+        Some(&view.datasets),
     ) {
         Ok(data) => DispatchResult::Outcome(ToolOutcome {
             summary_override: Some(format!(

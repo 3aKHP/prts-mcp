@@ -162,7 +162,7 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
     let table = store
         .read_json(STORY_REVIEW_TABLE)
         .map_err(|e| e.to_string())?;
-    let Some(mut merged) = table.as_object().cloned() else {
+    let Value::Object(mut merged) = table else {
         return Ok(Map::new());
     };
     let has_supplement = match store.exists(STORY_SUPPLEMENT) {
@@ -397,7 +397,7 @@ pub fn build_story_events_listing(
 }
 
 pub fn render_story_events_listing(data: &Value) -> String {
-    let events = data["events"].as_array().cloned().unwrap_or_default();
+    let events = data["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if events.is_empty() {
         let category = data.pointer("/filters/category").and_then(Value::as_str);
         return format!("未找到符合条件的活动（category={}）。", py_repr(category));
@@ -556,14 +556,46 @@ pub fn chapter_summary(
     String::new()
 }
 
+pub(crate) enum EventReadError {
+    Missing(String),
+    Other(String),
+}
+
+impl From<String> for EventReadError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl EventReadError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Missing(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+fn event_chapters(store: &ZipStore, event_id: &str) -> Result<Vec<ChapterSummary>, EventReadError> {
+    let table = load_event_table(store)?;
+    list_stories(&table, event_id).map_err(EventReadError::Missing)
+}
+
 /// `buildStoriesListingFromStore`.
 pub fn build_stories_listing(
     store: &ZipStore,
     event_id: &str,
     include_summaries: bool,
 ) -> Result<Value, String> {
-    let table = load_event_table(store)?;
-    let chapters = list_stories(&table, event_id)?;
+    build_stories_listing_checked(store, event_id, include_summaries)
+        .map_err(EventReadError::into_message)
+}
+
+pub(crate) fn build_stories_listing_checked(
+    store: &ZipStore,
+    event_id: &str,
+    include_summaries: bool,
+) -> Result<Value, EventReadError> {
+    let chapters = event_chapters(store, event_id)?;
     let mut chapter_summaries = Arc::new(Map::new());
     let mut event_summary = String::new();
     if include_summaries {
@@ -576,7 +608,10 @@ pub fn build_stories_listing(
                 let value = store
                     .read_json(EVENT_SUMMARIES)
                     .map_err(|e| e.to_string())?;
-                Ok(value.as_object().cloned().unwrap_or_default())
+                Ok(match value {
+                    Value::Object(entries) => entries,
+                    _ => Map::new(),
+                })
             }) {
                 if let Some(text) = raw.get(event_id).and_then(Value::as_str) {
                     event_summary = text.trim().to_string();
@@ -617,7 +652,10 @@ pub fn build_stories_listing(
 }
 
 pub fn render_stories_listing(data: &Value) -> String {
-    let chapters = data["chapters"].as_array().cloned().unwrap_or_default();
+    let chapters = data["chapters"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if chapters.is_empty() {
         return format!("活动 {} 暂无剧情章节。", py_repr(data["event_id"].as_str()));
     }
@@ -626,7 +664,7 @@ pub fn render_stories_listing(data: &Value) -> String {
         lines.push(summary.to_string());
         lines.push(String::new());
     }
-    for ch in &chapters {
+    for ch in chapters {
         let tag = ch["avg_tag"]
             .as_str()
             .filter(|t| !t.is_empty())
@@ -664,8 +702,6 @@ pub struct StoryChapter {
     pub lines: Vec<StoryLine>,
 }
 
-/// `readStoryFromStore`; Err is the thrown message (callers classify
-/// "not found"/corrupt vs other).
 /// Chapter-skip policy matching the frozen TS reader contract: confirmed
 /// missing chapters, invalid chapter keys, and malformed JSON are skipped,
 /// while archive integrity / checksum failures (`StoreError::Io`) and
@@ -766,15 +802,22 @@ pub fn read_story_from_store(
     story_key: &str,
     include_narration: bool,
 ) -> Result<StoryChapter, String> {
+    lookup_story(store, story_key, include_narration)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("Story not found in store: \"{story_key}\""))
+}
+
+pub(crate) fn lookup_story(
+    store: &ZipStore,
+    story_key: &str,
+    include_narration: bool,
+) -> Result<Option<StoryChapter>, crate::storage::StoreError> {
+    use crate::storage::StoreError;
     match read_story_checked(store, story_key, include_narration) {
-        Ok(Some(chapter)) => Ok(chapter),
-        Ok(None)
-        | Err(
-            crate::storage::StoreError::NotFound(_)
-            | crate::storage::StoreError::ZipEntryNotFound(_)
-            | crate::storage::StoreError::UnsafePath(_),
-        ) => Err(format!("Story not found in store: \"{story_key}\"")),
-        Err(err) => Err(err.to_string()),
+        Err(
+            StoreError::NotFound(_) | StoreError::ZipEntryNotFound(_) | StoreError::UnsafePath(_),
+        ) => Ok(None),
+        result => result,
     }
 }
 
@@ -795,18 +838,28 @@ pub fn read_activity_from_store(
     page: Option<i64>,
     page_size: i64,
 ) -> Result<ActivityResult, String> {
-    let table = load_event_table(store)?;
-    let summaries = list_stories(&table, event_id)?;
+    read_activity_from_store_checked(store, event_id, include_narration, page, page_size)
+        .map_err(EventReadError::into_message)
+}
+
+pub(crate) fn read_activity_from_store_checked(
+    store: &ZipStore,
+    event_id: &str,
+    include_narration: bool,
+    page: Option<i64>,
+    page_size: i64,
+) -> Result<ActivityResult, EventReadError> {
+    let summaries = event_chapters(store, event_id)?;
     let total = summaries.len();
 
     if !(1..=20).contains(&page_size) {
-        return Err("page_size 参数必须在 1 到 20 之间".to_string());
+        return Err("page_size 参数必须在 1 到 20 之间".to_string().into());
     }
 
     let (selected, has_more, page_out_of_range) = match page {
         Some(page) => {
             if page < 1 {
-                return Err("page 参数必须 >= 1".to_string());
+                return Err("page 参数必须 >= 1".to_string().into());
             }
             let start = (page - 1)
                 .checked_mul(page_size)
@@ -814,20 +867,20 @@ pub fn read_activity_from_store(
                 .unwrap_or(usize::MAX);
             let end = start.saturating_add(page_size as usize);
             let selected = if start >= total {
-                Vec::new()
+                &[][..]
             } else {
-                summaries.get(start..end.min(total)).unwrap_or(&[]).to_vec()
+                &summaries[start..end.min(total)]
             };
             let has_more = end < total;
             let out = total > 0 && start >= total;
             (selected, has_more, out)
         }
-        None => (summaries.clone(), false, false),
+        None => (summaries.as_slice(), false, false),
     };
 
     let mut chapters = Vec::new();
     let mut event_name = String::new();
-    for summary in &selected {
+    for summary in selected {
         crate::text::cancellation::check()?;
         match read_story_checked(store, &summary.story_key, include_narration) {
             Ok(Some(chapter)) => {
@@ -838,7 +891,7 @@ pub fn read_activity_from_store(
             }
             Ok(None) => continue,
             Err(err) if is_skippable_story_chapter_error(&err) => continue,
-            Err(err) => return Err(err.to_string()),
+            Err(err) => return Err(err.to_string().into()),
         }
     }
     crate::text::cancellation::check()?;
@@ -879,6 +932,20 @@ pub fn format_chapter(chapter: &StoryChapter) -> String {
 #[cfg(test)]
 mod projection_tests {
     use super::*;
+
+    #[test]
+    fn chapter_skip_policy_depends_on_store_error_kind() {
+        use crate::storage::StoreError;
+        let io = StoreError::Io(std::io::Error::other("not found: JSON parse failure"));
+        assert!(!is_skippable_story_chapter_error(&io));
+        assert!(is_skippable_story_chapter_error(&StoreError::BadJson {
+            path: "chapter".into(),
+            message: "bad".into()
+        }));
+        assert!(is_skippable_story_chapter_error(
+            &StoreError::ZipEntryNotFound("chapter".into())
+        ));
+    }
 
     #[test]
     fn compact_metadata_preserves_listings_order_and_malformed_shapes() {

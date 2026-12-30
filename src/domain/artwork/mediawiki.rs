@@ -286,6 +286,7 @@ pub async fn list_artworks_mediawiki(
             "未找到「{operator_name}」的立绘。建议先用 search_prts 确认名称。"
         ));
     }
+    let markdown = render_list(operator_name, &artworks);
     let total = artworks.len();
     let data = json!({
         "operator_name": operator_name,
@@ -293,10 +294,6 @@ pub async fn list_artworks_mediawiki(
         "total": total,
         "artworks": artworks,
     });
-    let markdown = render_list(
-        operator_name,
-        &data["artworks"].as_array().cloned().unwrap_or_default(),
-    );
     ArtworkOutcome::Structured {
         data,
         markdown,

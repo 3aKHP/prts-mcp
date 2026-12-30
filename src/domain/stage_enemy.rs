@@ -205,7 +205,7 @@ pub fn render_stage_enemies(data: &Value) -> String {
         "# {} — 敌人列表",
         data["stage_label"].as_str().unwrap_or("")
     )];
-    for enemy in data["enemies"].as_array().cloned().unwrap_or_default() {
+    for enemy in data["enemies"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         lines.push(format!(
             "\n## {}（{}）",
             enemy["name"].as_str().unwrap_or(""),
@@ -478,7 +478,7 @@ pub(crate) fn build_enemy_appearances_routed(
     let stage_entries: Vec<Value> = page
         .iter()
         .map(|(stage_id, count)| {
-            let stage = stages.get(stage_id).cloned().unwrap_or_else(|| json!({}));
+            let stage = stages.get(stage_id).unwrap_or(&Value::Null);
             json!({
                 "stage_id": stage_id,
                 "stage_name": stage.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("（无名）"),
@@ -519,7 +519,7 @@ pub fn render_enemy_appearances(data: &Value) -> String {
         data["enemy_id"].as_str().unwrap_or(""),
         data["total"].as_i64().unwrap_or(0)
     )];
-    for stage in data["stages"].as_array().cloned().unwrap_or_default() {
+    for stage in data["stages"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         lines.push(format!(
             "- **{}** {}（{}）：{} 个",
             stage["stage_name"].as_str().unwrap_or(""),
