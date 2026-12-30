@@ -794,15 +794,43 @@ async fn mcp_endpoint_inner(
     response
 }
 
-fn single_valid_modern_version(headers: &HeaderMap) -> Option<&str> {
-    let mut values = headers.get_all("mcp-protocol-version").iter();
-    let first = values.next()?;
-    if values.next().is_some() {
-        return None;
+struct OwnedModernHeaders {
+    version: Option<String>,
+    method: Option<String>,
+    name: Option<String>,
+    duplicate_name: bool,
+}
+
+impl OwnedModernHeaders {
+    fn as_ref(&self) -> dispatch::ModernHeaders<'_> {
+        dispatch::ModernHeaders {
+            version: self.version.as_deref(),
+            method: self.method.as_deref(),
+            name: self.name.as_deref(),
+            duplicate_name: self.duplicate_name,
+        }
     }
-    let value = first.to_str().ok()?.trim_matches([' ', '\t']);
-    (!value.is_empty() && !value.contains(',') && value >= super::MODERN_PROTOCOL_VERSION)
-        .then_some(value)
+}
+
+/// Join repeated HTTP header fields with `", "` and trim RFC 9110 OWS
+/// (`SP` / `HTAB`), matching Fetch / Node `Headers.get` semantics used by
+/// the pinned SDK. Returns `Err(name)` only if any header value is non-UTF-8.
+fn joined_header(headers: &HeaderMap, name: &'static str) -> Result<Option<String>, &'static str> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    let mut combined = first.to_str().map_err(|_| name)?.to_owned();
+    for next in values {
+        combined.push_str(", ");
+        combined.push_str(next.to_str().map_err(|_| name)?);
+    }
+    let trimmed = combined.trim_matches([' ', '\t']);
+    Ok(Some(if trimmed.len() == combined.len() {
+        combined
+    } else {
+        trimmed.to_owned()
+    }))
 }
 
 fn missing_envelope_response(body: &Value, version: &str) -> Response {
@@ -827,46 +855,25 @@ fn missing_envelope_response(body: &Value, version: &str) -> Response {
     )
 }
 
-fn has_modern_protocol_version_header(headers: &HeaderMap) -> bool {
-    headers.get_all("mcp-protocol-version").iter().any(|h| {
-        h.to_str().ok().is_some_and(|raw| {
-            raw.split(',')
-                .map(|part| part.trim_matches([' ', '\t']))
-                .any(|v| !v.is_empty() && v >= super::MODERN_PROTOCOL_VERSION)
-        })
-    })
-}
-
-/// All routing headers must be single fields. Mcp-Name may carry a literal
-/// comma in a URI and is compared with the body after decoding.
+/// Extract modern routing headers using Fetch/RFC 9110 comma-joining and OWS
+/// trimming so ambiguous, combined, or empty headers flow through standard
+/// mismatch validation and emit structured `data.mismatch` diagnostics.
 fn modern_routing_headers(
     headers: &HeaderMap,
     has_envelope: bool,
-) -> Result<Option<dispatch::ModernHeaders<'_>>, &'static str> {
-    // Preserve legacy classification when there is no modern envelope and no
-    // modern protocol version claim (including empty or repeated legacy
-    // MCP-Protocol-Version headers, matching frozen SDK `isLegacyRequest`).
-    if !has_envelope && !has_modern_protocol_version_header(headers) {
+) -> Result<Option<OwnedModernHeaders>, &'static str> {
+    let version = joined_header(headers, "mcp-protocol-version")?;
+    let header_names_modern = version
+        .as_deref()
+        .is_some_and(|v| !v.is_empty() && v >= super::MODERN_PROTOCOL_VERSION);
+    if !has_envelope && !header_names_modern {
         return Ok(None);
     }
-    let single = |name: &'static str| {
-        let mut values = headers.get_all(name).iter();
-        let Some(first) = values.next() else {
-            return Ok(None);
-        };
-        let value = first.to_str().map_err(|_| name)?.trim_matches([' ', '\t']);
-        if values.next().is_some()
-            || (name == "mcp-protocol-version" && (value.is_empty() || value.contains(',')))
-            || (name == "mcp-method" && value.contains(','))
-        {
-            return Err(name);
-        }
-        Ok(Some(value))
-    };
-    Ok(Some(dispatch::ModernHeaders {
-        version: single("mcp-protocol-version")?,
-        method: single("mcp-method")?,
-        name: single("mcp-name")?,
+    Ok(Some(OwnedModernHeaders {
+        version,
+        method: joined_header(headers, "mcp-method")?,
+        name: joined_header(headers, "mcp-name")?,
+        duplicate_name: headers.get_all("mcp-name").iter().nth(1).is_some(),
     }))
 }
 
@@ -919,21 +926,6 @@ async fn handle_post(
     // `MCP-Protocol-Version` headers with `-32020`, and otherwise route to
     // `handle_legacy_post`.
     let any_envelope = if dispatch::is_legacy_initialize_request(&body) {
-        if let Err(error) = dispatch::validate_modern_jsonrpc_shape(&body) {
-            return json_response(StatusCode::BAD_REQUEST, error);
-        }
-        if let Some(version) = single_valid_modern_version(&headers) {
-            let version_only = dispatch::ModernHeaders {
-                version: Some(version),
-                method: None,
-                name: None,
-            };
-            if let Some(error) =
-                dispatch::initialize_modern_header_mismatch(&body, Some(&version_only))
-            {
-                return json_response(StatusCode::BAD_REQUEST, error);
-            }
-        }
         false
     } else {
         jsonrpc::has_modern_envelope(&body)
@@ -945,56 +937,39 @@ async fn handle_post(
             if let Err(error) = dispatch::validate_modern_jsonrpc_shape(&body) {
                 return json_response(StatusCode::BAD_REQUEST, error);
             }
-            if let Some(version) = single_valid_modern_version(&headers) {
-                let version_only = dispatch::ModernHeaders {
-                    version: Some(version),
-                    method: None,
-                    name: None,
-                };
-                if let Some(error) =
-                    dispatch::initialize_modern_header_mismatch(&body, Some(&version_only))
-                {
-                    return json_response(StatusCode::BAD_REQUEST, error);
-                }
-            }
             if any_envelope {
                 if let Err(error) = dispatch::validate_modern_envelope_before_header_error(&body) {
                     return json_response(StatusCode::BAD_REQUEST, error);
                 }
-            } else if !dispatch::is_http_notification(&body)
-                && jsonrpc::method_of(&body) != Some("initialize")
-            {
-                // Preserve SDK 2.0.0 precedence: a valid modern version header
-                // with a missing `_meta` envelope returns `-32602` even when
-                // `Mcp-Method` or `Mcp-Name` is empty or combined.
-                if let Some(version) = single_valid_modern_version(&headers) {
-                    return missing_envelope_response(&body, version);
-                }
             }
-            return transport_error(
+            return json_response(
                 StatusCode::BAD_REQUEST,
-                -32020,
-                &format!("Bad Request: invalid or ambiguous {name} header"),
-                jsonrpc::request_id(&body),
+                dispatch::header_mismatch(
+                    &body,
+                    "(non-utf8)",
+                    format!("the {name} header is not valid UTF-8"),
+                ),
             );
         }
     };
+    let routing_ref = routing.as_ref();
 
     let is_notification = dispatch::is_http_notification(&body);
-    if let Some(version) = routing
+    if let Some(version) = routing_ref
         .version
         .filter(|_| !any_envelope && !is_notification)
     {
         if let Err(error) = dispatch::validate_modern_jsonrpc_shape(&body) {
             return json_response(StatusCode::BAD_REQUEST, error);
         }
-        if let Some(error) = dispatch::initialize_modern_header_mismatch(&body, Some(&routing)) {
+        if let Some(error) = dispatch::initialize_modern_header_mismatch(&body, Some(&routing_ref))
+        {
             return json_response(StatusCode::BAD_REQUEST, error);
         }
         return missing_envelope_response(&body, version);
     }
     let channel = resolve_channel(&query, &headers, shared.env_channel);
-    handle_modern(shared, &body, channel, Some(&routing)).await
+    handle_modern(shared, &body, channel, Some(&routing_ref)).await
 }
 
 async fn handle_get(
@@ -2606,8 +2581,44 @@ mod tests {
                 let body = read_json(response).await;
                 assert_eq!(body["error"]["code"], -32020);
                 assert_eq!(body["id"], 112);
+                assert!(
+                    body["error"]["data"]["mismatch"]["header"].is_string()
+                        && body["error"]["data"]["mismatch"]["body"].is_string(),
+                    "ambiguous {key} header must include structured data.mismatch: {body}"
+                );
             }
         }
+
+        // Combined Mcp-Method and empty MCP-Protocol-Version on modern
+        // tools/list both preserve SDK 2.0.0 data.mismatch diagnostics.
+        let mut combined_method = post_headers();
+        combined_method.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        combined_method.insert("mcp-method", "tools/list, other".parse().unwrap());
+        let resp = post(&shared, combined_method, &modern_list()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert_eq!(body["error"]["code"], -32020);
+        assert_eq!(
+            body["error"]["data"]["mismatch"]["header"],
+            "tools/list, other"
+        );
+        assert!(body["error"]["data"]["mismatch"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("tools/list, other"));
+
+        let mut empty_version = post_headers();
+        empty_version.insert("mcp-protocol-version", "".parse().unwrap());
+        empty_version.insert("mcp-method", "tools/list".parse().unwrap());
+        let resp = post(&shared, empty_version, &modern_list()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert_eq!(body["error"]["code"], -32020);
+        assert_eq!(body["error"]["data"]["mismatch"]["header"], "");
+        assert!(body["error"]["data"]["mismatch"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("2026-07-28"));
     }
 
     #[tokio::test]

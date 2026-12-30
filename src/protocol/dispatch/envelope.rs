@@ -327,12 +327,63 @@ fn check_legacy_tasks_capability(tasks: &Value) -> Result<(), Issue> {
     Ok(())
 }
 
+/// Upper bounds on collected schema validation diagnostics so a large
+/// adversarial request within the 2 MiB HTTP body limit cannot amplify into
+/// unbounded allocations or multi-hundred-megabyte error serialization.
+const MAX_VALIDATION_ISSUES: usize = 64;
+const MAX_VALIDATION_ISSUE_BYTES: usize = 16 * 1024;
+const LOG_LEVELS: [&str; 8] = [
+    "debug",
+    "info",
+    "notice",
+    "warning",
+    "error",
+    "critical",
+    "alert",
+    "emergency",
+];
+
+struct IssueCollector {
+    issues: Vec<Value>,
+    approx_bytes: usize,
+}
+
+impl IssueCollector {
+    fn new() -> Self {
+        Self {
+            issues: Vec::new(),
+            approx_bytes: 0,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.issues.len() >= MAX_VALIDATION_ISSUES
+            || self.approx_bytes >= MAX_VALIDATION_ISSUE_BYTES
+    }
+
+    fn push(&mut self, issue: Value) {
+        if self.is_full() {
+            return;
+        }
+        let len = serde_json::to_string(&issue).map_or(128, |s| s.len());
+        self.approx_bytes = self.approx_bytes.saturating_add(len);
+        self.issues.push(issue);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
 fn push_type_issue(
-    issues: &mut Vec<Value>,
+    issues: &mut IssueCollector,
     path: Vec<Value>,
     expected: &str,
     value: Option<&Value>,
 ) {
+    if issues.is_full() {
+        return;
+    }
     issues.push(json!({
         "expected": expected,
         "code": "invalid_type",
@@ -344,7 +395,10 @@ fn push_type_issue(
     }));
 }
 
-fn push_choice_issue(issues: &mut Vec<Value>, path: Vec<Value>, choices: &[&str]) {
+fn push_choice_issue(issues: &mut IssueCollector, path: Vec<Value>, choices: &[&str]) {
+    if issues.is_full() {
+        return;
+    }
     issues.push(json!({
         "code": "invalid_value",
         "values": choices,
@@ -361,25 +415,34 @@ fn path_with(base: &[Value], segment: Value) -> Vec<Value> {
 }
 
 fn collect_string_field(
-    issues: &mut Vec<Value>,
+    issues: &mut IssueCollector,
     parent: &Value,
     base: &[Value],
     key: &str,
     required: bool,
 ) {
+    if issues.is_full() {
+        return;
+    }
     let value = parent.get(key);
     if (required || value.is_some()) && !value.is_some_and(Value::is_string) {
         push_type_issue(issues, path_with(base, json!(key)), "string", value);
     }
 }
 
-fn collect_bool_field(issues: &mut Vec<Value>, parent: &Value, base: &[Value], key: &str) {
+fn collect_bool_field(issues: &mut IssueCollector, parent: &Value, base: &[Value], key: &str) {
+    if issues.is_full() {
+        return;
+    }
     if let Some(value) = parent.get(key).filter(|v| !v.is_boolean()) {
         push_type_issue(issues, path_with(base, json!(key)), "boolean", Some(value));
     }
 }
 
-fn collect_record_map(issues: &mut Vec<Value>, parent: &Value, base: &[Value], key: &str) {
+fn collect_record_map(issues: &mut IssueCollector, parent: &Value, base: &[Value], key: &str) {
+    if issues.is_full() {
+        return;
+    }
     let Some(value) = parent.get(key) else { return };
     let field_path = path_with(base, json!(key));
     let Some(map) = value.as_object() else {
@@ -387,6 +450,9 @@ fn collect_record_map(issues: &mut Vec<Value>, parent: &Value, base: &[Value], k
         return;
     };
     for (entry_key, entry_val) in map {
+        if issues.is_full() {
+            break;
+        }
         if !entry_val.is_object() {
             // Preserve exact string record keys (e.g. `"org.example/a"`, `"0"`)
             // as single string path segments rather than splitting on `.`.
@@ -401,11 +467,14 @@ fn collect_record_map(issues: &mut Vec<Value>, parent: &Value, base: &[Value], k
 }
 
 fn collect_object<'a>(
-    issues: &mut Vec<Value>,
+    issues: &mut IssueCollector,
     value: Option<&'a Value>,
     path: &[Value],
     expected: &str,
 ) -> Option<&'a Value> {
+    if issues.is_full() {
+        return None;
+    }
     let value = value?;
     if !value.is_object() {
         push_type_issue(issues, path.to_vec(), expected, Some(value));
@@ -414,7 +483,10 @@ fn collect_object<'a>(
     Some(value)
 }
 
-fn collect_icon_issues(issues: &mut Vec<Value>, icon: &Value, base: &[Value]) {
+fn collect_icon_issues(issues: &mut IssueCollector, icon: &Value, base: &[Value]) {
+    if issues.is_full() {
+        return;
+    }
     if !icon.is_object() {
         push_type_issue(issues, base.to_vec(), "object", Some(icon));
         return;
@@ -425,6 +497,9 @@ fn collect_icon_issues(issues: &mut Vec<Value>, icon: &Value, base: &[Value]) {
         let sizes_path = path_with(base, json!("sizes"));
         if let Some(arr) = sizes.as_array() {
             for (i, size) in arr.iter().enumerate() {
+                if issues.is_full() {
+                    break;
+                }
                 if !size.is_string() {
                     push_type_issue(
                         issues,
@@ -446,7 +521,10 @@ fn collect_icon_issues(issues: &mut Vec<Value>, icon: &Value, base: &[Value]) {
     }
 }
 
-fn collect_client_info_issues(issues: &mut Vec<Value>, info: &Value, base: &[Value]) {
+fn collect_client_info_issues(issues: &mut IssueCollector, info: &Value, base: &[Value]) {
+    if issues.is_full() {
+        return;
+    }
     if !info.is_object() {
         push_type_issue(issues, base.to_vec(), "object", Some(info));
         return;
@@ -457,6 +535,9 @@ fn collect_client_info_issues(issues: &mut Vec<Value>, info: &Value, base: &[Val
         let icons_path = path_with(base, json!("icons"));
         if let Some(arr) = icons.as_array() {
             for (i, icon) in arr.iter().enumerate() {
+                if issues.is_full() {
+                    break;
+                }
                 collect_icon_issues(issues, icon, &path_with(&icons_path, json!(i)));
             }
         } else {
@@ -468,7 +549,15 @@ fn collect_client_info_issues(issues: &mut Vec<Value>, info: &Value, base: &[Val
     collect_string_field(issues, info, base, "description", false);
 }
 
-fn collect_capabilities_issues(issues: &mut Vec<Value>, caps: &Value, base: &[Value]) {
+fn collect_capabilities_issues(
+    issues: &mut IssueCollector,
+    caps: &Value,
+    base: &[Value],
+    include_tasks: bool,
+) {
+    if issues.is_full() {
+        return;
+    }
     if !caps.is_object() {
         push_type_issue(issues, base.to_vec(), "object", Some(caps));
         return;
@@ -481,51 +570,68 @@ fn collect_capabilities_issues(issues: &mut Vec<Value>, caps: &Value, base: &[Va
         let tools_path = path_with(&sampling_path, json!("tools"));
         collect_object(issues, sampling.get("tools"), &tools_path, "record");
     }
-    let elicit_path = path_with(base, json!("elicitation"));
-    if let Some(elicit) = collect_object(issues, caps.get("elicitation"), &elicit_path, "object") {
-        let form_path = path_with(&elicit_path, json!("form"));
-        if let Some(form) = collect_object(issues, elicit.get("form"), &form_path, "object") {
-            collect_bool_field(issues, form, &form_path, "applyDefaults");
+    if let Some(elicit) = caps.get("elicitation") {
+        let elicit_path = path_with(base, json!("elicitation"));
+        if elicit.is_object() {
+            if let Some(form) = elicit.get("form") {
+                let form_path = path_with(&elicit_path, json!("form"));
+                if form.is_object() {
+                    collect_bool_field(issues, form, &form_path, "applyDefaults");
+                } else {
+                    // SDK models FormElicitationCapabilitySchema as
+                    // z.intersection(z.object({ applyDefaults? }), JSONObjectSchema).
+                    push_type_issue(issues, form_path.clone(), "object", Some(form));
+                    push_type_issue(issues, form_path, "record", Some(form));
+                }
+            }
+            let url_path = path_with(&elicit_path, json!("url"));
+            collect_object(issues, elicit.get("url"), &url_path, "record");
+        } else {
+            // SDK models ElicitationCapabilitySchema as
+            // z.intersection(z.object({ form?, url? }), JSONObjectSchema.optional()).
+            push_type_issue(issues, elicit_path.clone(), "object", Some(elicit));
+            push_type_issue(issues, elicit_path, "record", Some(elicit));
         }
-        let url_path = path_with(&elicit_path, json!("url"));
-        collect_object(issues, elicit.get("url"), &url_path, "record");
     }
     let roots_path = path_with(base, json!("roots"));
     if let Some(roots) = collect_object(issues, caps.get("roots"), &roots_path, "object") {
         collect_bool_field(issues, roots, &roots_path, "listChanged");
     }
-    collect_record_map(issues, caps, base, "extensions");
-    let tasks_path = path_with(base, json!("tasks"));
-    if let Some(tasks) = collect_object(issues, caps.get("tasks"), &tasks_path, "object") {
-        let list_path = path_with(&tasks_path, json!("list"));
-        collect_object(issues, tasks.get("list"), &list_path, "record");
-        let cancel_path = path_with(&tasks_path, json!("cancel"));
-        collect_object(issues, tasks.get("cancel"), &cancel_path, "record");
-        let reqs_path = path_with(&tasks_path, json!("requests"));
-        if let Some(reqs) = collect_object(issues, tasks.get("requests"), &reqs_path, "object") {
-            let t_sampling_path = path_with(&reqs_path, json!("sampling"));
-            if let Some(t_sampling) =
-                collect_object(issues, reqs.get("sampling"), &t_sampling_path, "object")
+    if include_tasks {
+        let tasks_path = path_with(base, json!("tasks"));
+        if let Some(tasks) = collect_object(issues, caps.get("tasks"), &tasks_path, "object") {
+            let list_path = path_with(&tasks_path, json!("list"));
+            collect_object(issues, tasks.get("list"), &list_path, "record");
+            let cancel_path = path_with(&tasks_path, json!("cancel"));
+            collect_object(issues, tasks.get("cancel"), &cancel_path, "record");
+            let reqs_path = path_with(&tasks_path, json!("requests"));
+            if let Some(reqs) = collect_object(issues, tasks.get("requests"), &reqs_path, "object")
             {
-                let cm_path = path_with(&t_sampling_path, json!("createMessage"));
-                collect_object(issues, t_sampling.get("createMessage"), &cm_path, "record");
-            }
-            let t_elicit_path = path_with(&reqs_path, json!("elicitation"));
-            if let Some(t_elicit) =
-                collect_object(issues, reqs.get("elicitation"), &t_elicit_path, "object")
-            {
-                let cr_path = path_with(&t_elicit_path, json!("create"));
-                collect_object(issues, t_elicit.get("create"), &cr_path, "record");
+                let t_sampling_path = path_with(&reqs_path, json!("sampling"));
+                if let Some(t_sampling) =
+                    collect_object(issues, reqs.get("sampling"), &t_sampling_path, "object")
+                {
+                    let cm_path = path_with(&t_sampling_path, json!("createMessage"));
+                    collect_object(issues, t_sampling.get("createMessage"), &cm_path, "record");
+                }
+                let t_elicit_path = path_with(&reqs_path, json!("elicitation"));
+                if let Some(t_elicit) =
+                    collect_object(issues, reqs.get("elicitation"), &t_elicit_path, "object")
+                {
+                    let cr_path = path_with(&t_elicit_path, json!("create"));
+                    collect_object(issues, t_elicit.get("create"), &cr_path, "record");
+                }
             }
         }
     }
+    collect_record_map(issues, caps, base, "extensions");
 }
 
 /// SDK 2.0.0 `isInitializeRequest` (`InitializeRequestSchema`): validates
 /// `method == "initialize"` and `params` containing string `protocolVersion`,
 /// valid `capabilities` (including legacy `tasks`), and valid `clientInfo`,
-/// collecting all nested field errors with structured path segments and Zod
-/// issue codes.
+/// collecting bounded nested field errors with structured path segments and
+/// Zod issue codes.
 pub(crate) fn validate_legacy_initialize_payload(message: &Value) -> Result<(), String> {
     if jsonrpc::method_of(message) != Some("initialize") {
         return Err(super::format_zod_issues(&[json!({
@@ -549,7 +655,7 @@ pub(crate) fn validate_legacy_initialize_payload(message: &Value) -> Result<(), 
             js_received(message.get("params")),
         )]));
     };
-    let mut issues = Vec::new();
+    let mut issues = IssueCollector::new();
     if !params.get("protocolVersion").is_some_and(Value::is_string) {
         issues.push(super::zod_type_issue(
             "string",
@@ -560,7 +666,7 @@ pub(crate) fn validate_legacy_initialize_payload(message: &Value) -> Result<(), 
     let caps_path = vec![json!("params"), json!("capabilities")];
     match params.get("capabilities") {
         None => push_type_issue(&mut issues, caps_path, "object", None),
-        Some(caps) => collect_capabilities_issues(&mut issues, caps, &caps_path),
+        Some(caps) => collect_capabilities_issues(&mut issues, caps, &caps_path, true),
     }
     let info_path = vec![json!("params"), json!("clientInfo")];
     match params.get("clientInfo") {
@@ -570,7 +676,7 @@ pub(crate) fn validate_legacy_initialize_payload(message: &Value) -> Result<(), 
     if issues.is_empty() {
         Ok(())
     } else {
-        Err(super::format_zod_issues(&issues))
+        Err(super::format_zod_issues(&issues.issues))
     }
 }
 
@@ -754,56 +860,42 @@ pub(super) fn validate_pinned_modern_envelope(message: &Value) -> Result<(), Val
         .pointer("/params/_meta")
         .and_then(Value::as_object)
         .expect("has_reserved_envelope_key confirmed _meta is an object");
-    let mut problems = Vec::new();
-    match fields.get(VERSION) {
-        Some(value) if value.is_string() => {}
-        other => problems.push(format!(
-            "{VERSION}: Invalid input: expected string, received {}",
-            js_received(other)
-        )),
+    let mut issues = IssueCollector::new();
+    if !fields.get(VERSION).is_some_and(Value::is_string) {
+        push_type_issue(
+            &mut issues,
+            vec![json!(VERSION)],
+            "string",
+            fields.get(VERSION),
+        );
     }
     if let Some(info) = fields.get(INFO) {
-        if let Err(issue) = check_client_info(info) {
-            problems.push(format!("{}: {}", issue.key, issue.problem));
-        }
+        collect_client_info_issues(&mut issues, info, &[json!(INFO)]);
     }
+    let caps_path = vec![json!(CAPS)];
     match fields.get(CAPS) {
-        Some(caps) => {
-            if let Err(issue) = check_capabilities(caps) {
-                problems.push(format!("{}: {}", issue.key, issue.problem));
-            }
-        }
-        None => problems.push(format!(
-            "{CAPS}: Invalid input: expected object, received undefined"
-        )),
+        Some(caps) => collect_capabilities_issues(&mut issues, caps, &caps_path, false),
+        None => push_type_issue(&mut issues, caps_path, "object", None),
     }
     if let Some(level) = fields.get(LOG_LEVEL) {
-        if let Err(issue) = check_choice(
-            level,
-            LOG_LEVEL,
-            &[
-                "debug",
-                "info",
-                "notice",
-                "warning",
-                "error",
-                "critical",
-                "alert",
-                "emergency",
-            ],
-        ) {
-            problems.push(format!("{}: {}", issue.key, issue.problem));
+        if !level.as_str().is_some_and(|s| LOG_LEVELS.contains(&s)) {
+            push_choice_issue(&mut issues, vec![json!(LOG_LEVEL)], &LOG_LEVELS);
         }
     }
-    if problems.is_empty() {
+    if issues.is_empty() {
         Ok(())
     } else {
+        let joined = issues
+            .issues
+            .iter()
+            .filter_map(|issue| issue.get("message").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("; ");
         Err(jsonrpc::error(
             jsonrpc::request_id(message),
             -32602,
             &format!(
-                "Invalid _meta envelope for protocol revision {MODERN_PROTOCOL_VERSION}: {}",
-                problems.join("; ")
+                "Invalid _meta envelope for protocol revision {MODERN_PROTOCOL_VERSION}: {joined}"
             ),
             None,
         ))
@@ -954,5 +1046,60 @@ mod tests {
                 && i["code"] == "invalid_value"
                 && i["values"] == json!(["light", "dark"])
         }));
+    }
+
+    #[test]
+    fn legacy_initialize_elicitation_intersection_emits_object_and_record_issues() {
+        for (caps, expected_path) in [
+            (
+                json!({ "elicitation": 22 }),
+                json!(["params", "capabilities", "elicitation"]),
+            ),
+            (
+                json!({ "elicitation": { "form": 22 } }),
+                json!(["params", "capabilities", "elicitation", "form"]),
+            ),
+        ] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": caps,
+                    "clientInfo": { "name": "c", "version": "1" }
+                }
+            });
+            let raw_err = validate_legacy_initialize_payload(&msg).unwrap_err();
+            let issues: Vec<Value> = serde_json::from_str(&raw_err).unwrap();
+            assert_eq!(issues.len(), 2);
+            assert_eq!(issues[0]["path"], expected_path);
+            assert_eq!(issues[0]["expected"], "object");
+            assert_eq!(issues[1]["path"], expected_path);
+            assert_eq!(issues[1]["expected"], "record");
+        }
+    }
+
+    #[test]
+    fn legacy_initialize_validation_diagnostics_are_bounded() {
+        let large_icons = vec![json!(1); 10_000];
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "c", "version": "1", "icons": large_icons }
+            }
+        });
+        let raw_err = validate_legacy_initialize_payload(&msg).unwrap_err();
+        let issues: Vec<Value> = serde_json::from_str(&raw_err).unwrap();
+        assert_eq!(issues.len(), MAX_VALIDATION_ISSUES);
+        assert!(
+            raw_err.len() < 32 * 1024,
+            "bounded diagnostics must stay small, got {} bytes",
+            raw_err.len()
+        );
     }
 }

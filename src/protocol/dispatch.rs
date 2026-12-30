@@ -156,7 +156,7 @@ fn zod_type_issue(expected: &str, path: &[&str], received: &str) -> Value {
 /// Ordinary SDK request validation errors (e.g., `tools/list`, `initialize`)
 /// serialize the Zod issue array directly without a method prefix.
 fn format_zod_issues(issues: &[Value]) -> String {
-    serde_json::to_string_pretty(&Value::Array(issues.to_vec())).unwrap_or_default()
+    serde_json::to_string_pretty(issues).unwrap_or_default()
 }
 
 /// The SDK-level `Invalid tools/call request: [...]` pretty-printed zod issue
@@ -453,6 +453,7 @@ pub(super) struct ModernHeaders<'a> {
     pub version: Option<&'a str>,
     pub method: Option<&'a str>,
     pub name: Option<&'a str>,
+    pub duplicate_name: bool,
 }
 
 /// Structural JSON-RPC notification predicate matching SDK 2.0.0: any message
@@ -475,7 +476,7 @@ pub(super) fn validate_modern_envelope_before_header_error(message: &Value) -> R
     }
 }
 
-fn header_mismatch(message: &Value, header: &str, body: String) -> Value {
+pub(super) fn header_mismatch(message: &Value, header: &str, body: String) -> Value {
     jsonrpc::error(
         jsonrpc::request_id(message),
         -32020,
@@ -569,9 +570,18 @@ fn validate_modern_request(
         ));
     }
     let field = match method {
-        "tools/call" | "prompts/get" => "name",
-        "resources/read" => "uri",
-        _ => return Ok(()),
+        "tools/call" | "prompts/get" => Some("name"),
+        "resources/read" => Some("uri"),
+        _ => None,
+    };
+    let Some(field) = field else {
+        if headers.duplicate_name {
+            return Err(mismatch(
+                headers.name.unwrap_or(""),
+                "duplicate Mcp-Name headers are not permitted".into(),
+            ));
+        }
+        return Ok(());
     };
     let name = jsonrpc::params_of(message)
         .and_then(|p| p.get(field))
@@ -599,6 +609,12 @@ fn validate_modern_request(
             format!(
                 r#"the body carries params.{field}="{name}" but the Mcp-Name header names "{decoded}""#
             ),
+        ));
+    }
+    if headers.duplicate_name {
+        return Err(mismatch(
+            header,
+            "duplicate Mcp-Name headers are not permitted".into(),
         ));
     }
     Ok(())
@@ -1901,10 +1917,41 @@ mod tests {
         .unwrap();
         assert_eq!(err["error"]["code"], -32602);
         let msg = err["error"]["message"].as_str().unwrap();
-        assert!(
-            msg.starts_with("Invalid _meta envelope for protocol revision 2026-07-28:")
-                && msg.contains(ENVELOPE_PROTOCOL_VERSION),
-            "partial envelope must report missing protocolVersion field: {msg}"
+        assert_eq!(
+            msg,
+            "Invalid _meta envelope for protocol revision 2026-07-28: Invalid input: expected string, received undefined",
+            "partial envelope must report missing protocolVersion issue without field prefix"
+        );
+
+        // SDK 2.0.0 pinned-modern `checkInboundEnvelope` collects ALL nested
+        // clientInfo / clientCapabilities issues and joins issue messages
+        // without field-name prefixes.
+        let empty_client_info_list = json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    ENVELOPE_PROTOCOL_VERSION: "2026-07-28",
+                    ENVELOPE_CLIENT_CAPABILITIES: {},
+                    "io.modelcontextprotocol/clientInfo": {}
+                }
+            }
+        });
+        let err = handle_stdio_message(
+            &mut opening_listen_state,
+            &empty_client_info_list,
+            OutputChannel::Content,
+            &app,
+            &tools,
+        )
+        .await
+        .unwrap();
+        assert_eq!(err["error"]["code"], -32602);
+        assert!(err["error"].get("data").is_none());
+        assert_eq!(
+            err["error"]["message"],
+            "Invalid _meta envelope for protocol revision 2026-07-28: Invalid input: expected string, received undefined; Invalid input: expected string, received undefined"
         );
 
         // After `server/discover` -> bare `ping`, stdio pins legacy so a
