@@ -443,10 +443,10 @@ async fn sync_images_locked(
             None
         };
         unpublished_guard
-            .with_dir_blocking(move |dir, cancelled| {
+            .with_dir_blocking(move |dir, cancel| {
                 std::fs::create_dir_all(dir)?;
                 if let Some(prior) = prior_copy {
-                    copy_tree_sync(&prior, dir, cancelled)?;
+                    copy_tree_sync(&prior, dir, cancel)?;
                     let _ = std::fs::remove_file(dir.join(INDEX_FILE));
                     let _ = std::fs::remove_file(dir.join(IMAGES_META));
                 }
@@ -584,13 +584,14 @@ fn pathdiff_rel_impl(from: &Path, to: &Path) -> Option<String> {
 
 /// `cp(src, dst, {recursive: true})` — full-tree synchronous copy of the prior
 /// generation into staging inside a guard-coordinated `spawn_blocking` step,
-/// checking cooperative cancellation between every entry.
+/// checking cooperative cancellation (both guard Drop and `Control::cancel`)
+/// between every entry.
 fn copy_tree_sync(
     src: &Path,
     dst: &Path,
-    cancelled: &std::sync::atomic::AtomicBool,
+    cancel: &super::primitives::StagingCancel,
 ) -> std::io::Result<()> {
-    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+    if cancel.is_cancelled() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Interrupted,
             "staging cancelled",
@@ -598,7 +599,7 @@ fn copy_tree_sync(
     }
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
-        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        if cancel.is_cancelled() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "staging cancelled",
@@ -609,7 +610,7 @@ fn copy_tree_sync(
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if file_type.is_dir() {
-            copy_tree_sync(&from, &to, cancelled)?;
+            copy_tree_sync(&from, &to, cancel)?;
         } else {
             std::fs::copy(&from, &to)?;
         }

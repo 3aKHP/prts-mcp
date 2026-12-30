@@ -327,53 +327,210 @@ fn check_legacy_tasks_capability(tasks: &Value) -> Result<(), Issue> {
     Ok(())
 }
 
-fn legacy_issue_path_segments(
-    legacy_prefix: &[&str],
-    modern_prefix: &str,
-    key: &str,
-) -> Vec<Value> {
-    let mut path: Vec<Value> = legacy_prefix.iter().map(|s| json!(s)).collect();
-    let rest = if key == modern_prefix {
-        ""
-    } else if let Some(stripped) = key
-        .strip_prefix(modern_prefix)
-        .and_then(|s| s.strip_prefix('.'))
-    {
-        stripped
-    } else {
-        key
-    };
-    if !rest.is_empty() {
-        for segment in rest.split('.') {
-            if let Ok(index) = segment.parse::<usize>() {
-                path.push(json!(index));
-            } else {
-                path.push(json!(segment));
-            }
-        }
-    }
+fn push_type_issue(
+    issues: &mut Vec<Value>,
+    path: Vec<Value>,
+    expected: &str,
+    value: Option<&Value>,
+) {
+    issues.push(json!({
+        "expected": expected,
+        "code": "invalid_type",
+        "path": path,
+        "message": format!(
+            "Invalid input: expected {expected}, received {}",
+            js_received(value)
+        ),
+    }));
+}
+
+fn push_choice_issue(issues: &mut Vec<Value>, path: Vec<Value>, choices: &[&str]) {
+    issues.push(json!({
+        "code": "invalid_value",
+        "values": choices,
+        "path": path,
+        "message": format!(r#"Invalid option: expected one of "{}""#, choices.join(r#""|""#)),
+    }));
+}
+
+fn path_with(base: &[Value], segment: Value) -> Vec<Value> {
+    let mut path = Vec::with_capacity(base.len() + 1);
+    path.extend_from_slice(base);
+    path.push(segment);
     path
 }
 
-fn legacy_zod_issue(legacy_prefix: &[&str], modern_prefix: &str, issue: Issue) -> Value {
-    json!({
-        "code": "invalid_type",
-        "path": legacy_issue_path_segments(legacy_prefix, modern_prefix, &issue.key),
-        "message": issue.problem,
-    })
+fn collect_string_field(
+    issues: &mut Vec<Value>,
+    parent: &Value,
+    base: &[Value],
+    key: &str,
+    required: bool,
+) {
+    let value = parent.get(key);
+    if (required || value.is_some()) && !value.is_some_and(Value::is_string) {
+        push_type_issue(issues, path_with(base, json!(key)), "string", value);
+    }
+}
+
+fn collect_bool_field(issues: &mut Vec<Value>, parent: &Value, base: &[Value], key: &str) {
+    if let Some(value) = parent.get(key).filter(|v| !v.is_boolean()) {
+        push_type_issue(issues, path_with(base, json!(key)), "boolean", Some(value));
+    }
+}
+
+fn collect_record_map(issues: &mut Vec<Value>, parent: &Value, base: &[Value], key: &str) {
+    let Some(value) = parent.get(key) else { return };
+    let field_path = path_with(base, json!(key));
+    let Some(map) = value.as_object() else {
+        push_type_issue(issues, field_path, "record", Some(value));
+        return;
+    };
+    for (entry_key, entry_val) in map {
+        if !entry_val.is_object() {
+            // Preserve exact string record keys (e.g. `"org.example/a"`, `"0"`)
+            // as single string path segments rather than splitting on `.`.
+            push_type_issue(
+                issues,
+                path_with(&field_path, Value::String(entry_key.clone())),
+                "record",
+                Some(entry_val),
+            );
+        }
+    }
+}
+
+fn collect_object<'a>(
+    issues: &mut Vec<Value>,
+    value: Option<&'a Value>,
+    path: &[Value],
+    expected: &str,
+) -> Option<&'a Value> {
+    let value = value?;
+    if !value.is_object() {
+        push_type_issue(issues, path.to_vec(), expected, Some(value));
+        return None;
+    }
+    Some(value)
+}
+
+fn collect_icon_issues(issues: &mut Vec<Value>, icon: &Value, base: &[Value]) {
+    if !icon.is_object() {
+        push_type_issue(issues, base.to_vec(), "object", Some(icon));
+        return;
+    }
+    collect_string_field(issues, icon, base, "src", true);
+    collect_string_field(issues, icon, base, "mimeType", false);
+    if let Some(sizes) = icon.get("sizes") {
+        let sizes_path = path_with(base, json!("sizes"));
+        if let Some(arr) = sizes.as_array() {
+            for (i, size) in arr.iter().enumerate() {
+                if !size.is_string() {
+                    push_type_issue(
+                        issues,
+                        path_with(&sizes_path, json!(i)),
+                        "string",
+                        Some(size),
+                    );
+                }
+            }
+        } else {
+            push_type_issue(issues, sizes_path, "array", Some(sizes));
+        }
+    }
+    if let Some(theme) = icon.get("theme") {
+        let choices = ["light", "dark"];
+        if !theme.as_str().is_some_and(|s| choices.contains(&s)) {
+            push_choice_issue(issues, path_with(base, json!("theme")), &choices);
+        }
+    }
+}
+
+fn collect_client_info_issues(issues: &mut Vec<Value>, info: &Value, base: &[Value]) {
+    if !info.is_object() {
+        push_type_issue(issues, base.to_vec(), "object", Some(info));
+        return;
+    }
+    collect_string_field(issues, info, base, "name", true);
+    collect_string_field(issues, info, base, "title", false);
+    if let Some(icons) = info.get("icons") {
+        let icons_path = path_with(base, json!("icons"));
+        if let Some(arr) = icons.as_array() {
+            for (i, icon) in arr.iter().enumerate() {
+                collect_icon_issues(issues, icon, &path_with(&icons_path, json!(i)));
+            }
+        } else {
+            push_type_issue(issues, icons_path, "array", Some(icons));
+        }
+    }
+    collect_string_field(issues, info, base, "version", true);
+    collect_string_field(issues, info, base, "websiteUrl", false);
+    collect_string_field(issues, info, base, "description", false);
+}
+
+fn collect_capabilities_issues(issues: &mut Vec<Value>, caps: &Value, base: &[Value]) {
+    if !caps.is_object() {
+        push_type_issue(issues, base.to_vec(), "object", Some(caps));
+        return;
+    }
+    collect_record_map(issues, caps, base, "experimental");
+    let sampling_path = path_with(base, json!("sampling"));
+    if let Some(sampling) = collect_object(issues, caps.get("sampling"), &sampling_path, "object") {
+        let ctx_path = path_with(&sampling_path, json!("context"));
+        collect_object(issues, sampling.get("context"), &ctx_path, "record");
+        let tools_path = path_with(&sampling_path, json!("tools"));
+        collect_object(issues, sampling.get("tools"), &tools_path, "record");
+    }
+    let elicit_path = path_with(base, json!("elicitation"));
+    if let Some(elicit) = collect_object(issues, caps.get("elicitation"), &elicit_path, "object") {
+        let form_path = path_with(&elicit_path, json!("form"));
+        if let Some(form) = collect_object(issues, elicit.get("form"), &form_path, "object") {
+            collect_bool_field(issues, form, &form_path, "applyDefaults");
+        }
+        let url_path = path_with(&elicit_path, json!("url"));
+        collect_object(issues, elicit.get("url"), &url_path, "record");
+    }
+    let roots_path = path_with(base, json!("roots"));
+    if let Some(roots) = collect_object(issues, caps.get("roots"), &roots_path, "object") {
+        collect_bool_field(issues, roots, &roots_path, "listChanged");
+    }
+    collect_record_map(issues, caps, base, "extensions");
+    let tasks_path = path_with(base, json!("tasks"));
+    if let Some(tasks) = collect_object(issues, caps.get("tasks"), &tasks_path, "object") {
+        let list_path = path_with(&tasks_path, json!("list"));
+        collect_object(issues, tasks.get("list"), &list_path, "record");
+        let cancel_path = path_with(&tasks_path, json!("cancel"));
+        collect_object(issues, tasks.get("cancel"), &cancel_path, "record");
+        let reqs_path = path_with(&tasks_path, json!("requests"));
+        if let Some(reqs) = collect_object(issues, tasks.get("requests"), &reqs_path, "object") {
+            let t_sampling_path = path_with(&reqs_path, json!("sampling"));
+            if let Some(t_sampling) =
+                collect_object(issues, reqs.get("sampling"), &t_sampling_path, "object")
+            {
+                let cm_path = path_with(&t_sampling_path, json!("createMessage"));
+                collect_object(issues, t_sampling.get("createMessage"), &cm_path, "record");
+            }
+            let t_elicit_path = path_with(&reqs_path, json!("elicitation"));
+            if let Some(t_elicit) =
+                collect_object(issues, reqs.get("elicitation"), &t_elicit_path, "object")
+            {
+                let cr_path = path_with(&t_elicit_path, json!("create"));
+                collect_object(issues, t_elicit.get("create"), &cr_path, "record");
+            }
+        }
+    }
 }
 
 /// SDK 2.0.0 `isInitializeRequest` (`InitializeRequestSchema`): validates
 /// `method == "initialize"` and `params` containing string `protocolVersion`,
-/// valid `capabilities` (including legacy `tasks`), and valid `clientInfo`.
-/// Applies to both requests and ID-less frames (matching Zod's inner
-/// `InitializeRequestSchema`, used for established-session duplicate-init
-/// preflight), returning a JSON-parseable Zod issue array containing all
-/// invalid fields on failure.
+/// valid `capabilities` (including legacy `tasks`), and valid `clientInfo`,
+/// collecting all nested field errors with structured path segments and Zod
+/// issue codes.
 pub(crate) fn validate_legacy_initialize_payload(message: &Value) -> Result<(), String> {
     if jsonrpc::method_of(message) != Some("initialize") {
         return Err(super::format_zod_issues(&[json!({
             "code": "invalid_value",
+            "values": ["initialize"],
             "path": ["method"],
             "message": "Invalid input: expected \"initialize\"",
         })]));
@@ -400,44 +557,15 @@ pub(crate) fn validate_legacy_initialize_payload(message: &Value) -> Result<(), 
             js_received(params.get("protocolVersion")),
         ));
     }
+    let caps_path = vec![json!("params"), json!("capabilities")];
     match params.get("capabilities") {
-        None => issues.push(super::zod_type_issue(
-            "object",
-            &["params", "capabilities"],
-            "undefined",
-        )),
-        Some(caps) if !caps.is_object() => issues.push(super::zod_type_issue(
-            "object",
-            &["params", "capabilities"],
-            js_received(Some(caps)),
-        )),
-        Some(caps) => {
-            if let Err(issue) = check_capabilities(caps) {
-                issues.push(legacy_zod_issue(&["params", "capabilities"], CAPS, issue));
-            }
-            if let Some(tasks) = caps.get("tasks") {
-                if let Err(issue) = check_legacy_tasks_capability(tasks) {
-                    issues.push(legacy_zod_issue(&["params", "capabilities"], CAPS, issue));
-                }
-            }
-        }
+        None => push_type_issue(&mut issues, caps_path, "object", None),
+        Some(caps) => collect_capabilities_issues(&mut issues, caps, &caps_path),
     }
+    let info_path = vec![json!("params"), json!("clientInfo")];
     match params.get("clientInfo") {
-        None => issues.push(super::zod_type_issue(
-            "object",
-            &["params", "clientInfo"],
-            "undefined",
-        )),
-        Some(info) if !info.is_object() => issues.push(super::zod_type_issue(
-            "object",
-            &["params", "clientInfo"],
-            js_received(Some(info)),
-        )),
-        Some(info) => {
-            if let Err(issue) = check_client_info(info) {
-                issues.push(legacy_zod_issue(&["params", "clientInfo"], INFO, issue));
-            }
-        }
+        None => push_type_issue(&mut issues, info_path, "object", None),
+        Some(info) => collect_client_info_issues(&mut issues, info, &info_path),
     }
     if issues.is_empty() {
         Ok(())
@@ -446,8 +574,27 @@ pub(crate) fn validate_legacy_initialize_payload(message: &Value) -> Result<(), 
     }
 }
 
+/// Allocation-free boolean check for established-session duplicate-initialize
+/// preflight: short-circuits on non-`initialize` methods before validating.
 pub(crate) fn is_legacy_initialize_payload(message: &Value) -> bool {
-    validate_legacy_initialize_payload(message).is_ok()
+    if jsonrpc::method_of(message) != Some("initialize") {
+        return false;
+    }
+    if validate_modern_jsonrpc_shape(message).is_err() {
+        return false;
+    }
+    let Some(params) = message.get("params").and_then(Value::as_object) else {
+        return false;
+    };
+    params.get("protocolVersion").is_some_and(Value::is_string)
+        && params.get("capabilities").is_some_and(|c| {
+            check_capabilities(c).is_ok()
+                && c.get("tasks")
+                    .is_none_or(|t| check_legacy_tasks_capability(t).is_ok())
+        })
+        && params
+            .get("clientInfo")
+            .is_some_and(|i| check_client_info(i).is_ok())
 }
 
 /// Stricter ID-bearing legacy `initialize` check used for session allocation.
@@ -755,5 +902,57 @@ mod tests {
             message["params"]["_meta"]["progressToken"].as_f64(),
             Some(4503599627370494.0)
         );
+    }
+
+    #[test]
+    fn legacy_initialize_collects_all_nested_issues_with_structured_paths() {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {
+                    "extensions": {
+                        "org.example/a": 1,
+                        "0": 2
+                    }
+                },
+                "clientInfo": {
+                    "icons": [
+                        { "src": "https://example.com/i.png", "theme": "blue" }
+                    ]
+                }
+            }
+        });
+        let raw_err = validate_legacy_initialize_payload(&msg).unwrap_err();
+        let issues: Vec<Value> = serde_json::from_str(&raw_err).unwrap();
+
+        // Both missing `name` and missing `version` under `clientInfo` are reported.
+        assert!(issues
+            .iter()
+            .any(|i| i["path"] == json!(["params", "clientInfo", "name"])
+                && i["code"] == "invalid_type"
+                && i["expected"] == "string"));
+        assert!(issues
+            .iter()
+            .any(|i| i["path"] == json!(["params", "clientInfo", "version"])
+                && i["code"] == "invalid_type"
+                && i["expected"] == "string"));
+
+        // Dotted and numeric record keys remain intact single string path segments.
+        assert!(issues.iter().any(|i| {
+            i["path"] == json!(["params", "capabilities", "extensions", "org.example/a"])
+        }));
+        assert!(issues
+            .iter()
+            .any(|i| { i["path"] == json!(["params", "capabilities", "extensions", "0"]) }));
+
+        // Invalid icon theme preserves `invalid_value`, allowed `values`, and numeric array index.
+        assert!(issues.iter().any(|i| {
+            i["path"] == json!(["params", "clientInfo", "icons", 0, "theme"])
+                && i["code"] == "invalid_value"
+                && i["values"] == json!(["light", "dark"])
+        }));
     }
 }
