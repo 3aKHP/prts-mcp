@@ -327,11 +327,13 @@ fn check_legacy_tasks_capability(tasks: &Value) -> Result<(), Issue> {
 }
 
 /// SDK 2.0.0 `isInitializeRequest` (`InitializeRequestSchema`): requires
-/// `method == "initialize"`, a valid request `id`, and `params` containing
-/// string `protocolVersion`, valid `capabilities` (including legacy `tasks`),
-/// and valid `clientInfo`.
-pub(crate) fn is_valid_legacy_initialize(message: &Value) -> bool {
-    if jsonrpc::is_notification(message) || jsonrpc::method_of(message) != Some("initialize") {
+/// `method == "initialize"` and `params` containing string `protocolVersion`,
+/// valid `capabilities` (including legacy `tasks`), and valid `clientInfo`.
+/// Applies to both requests and ID-less frames (matching Zod's inner
+/// `InitializeRequestSchema`, used for established-session duplicate-init
+/// preflight).
+pub(crate) fn is_legacy_initialize_payload(message: &Value) -> bool {
+    if jsonrpc::method_of(message) != Some("initialize") {
         return false;
     }
     if validate_modern_jsonrpc_shape(message).is_err() {
@@ -349,6 +351,11 @@ pub(crate) fn is_valid_legacy_initialize(message: &Value) -> bool {
         && params
             .get("clientInfo")
             .is_some_and(|i| check_client_info(i).is_ok())
+}
+
+/// Stricter ID-bearing legacy `initialize` check used for session allocation.
+pub(crate) fn is_valid_legacy_initialize(message: &Value) -> bool {
+    !jsonrpc::is_notification(message) && is_legacy_initialize_payload(message)
 }
 
 /// Top-level JSON-RPC object keys allowed by the pinned SDK's strict

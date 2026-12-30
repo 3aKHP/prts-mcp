@@ -1154,11 +1154,12 @@ async fn handle_legacy_post(
     if let Some(session_id) = session_header {
         if let Some((state, channel)) = shared.sessions.touch(&session_id).await {
             // SDK 2.0.0 `handlePostRequest`: reject duplicate initialization
-            // (single or inside a batch) in preflight before protocol-version
+            // (single or inside a batch, including ID-less frames matching
+            // `InitializeRequestSchema`) in preflight before protocol-version
             // checks or dispatching any earlier messages in the payload.
             let is_init_payload = messages_of(&body)
                 .iter()
-                .any(dispatch::is_valid_legacy_initialize);
+                .any(dispatch::is_legacy_initialize_payload);
             if is_init_payload {
                 if state.legacy_initialized {
                     return transport_error(
@@ -3001,7 +3002,33 @@ mod tests {
         )
         .unwrap();
         assert!(sse.contains(r#""id":4"#) && sse.contains(r#""result":{}"#));
-        assert!(sse.contains(r#""id":5"#) && sse.contains(r#""code":-32602"#));
+        assert!(sse.contains(r#""id":5"#) && sse.contains(r#""code":-32603"#));
+
+        // An ID-less valid `initialize` on an established session (single or
+        // inside a batch after a tool call) must be rejected in preflight with
+        // HTTP 400 / -32600 without executing the tool.
+        let idless_valid_batch = json!([
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "probe", "arguments": {} }
+            },
+            {
+                "jsonrpc": "2.0",
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1.0" }
+                }
+            }
+        ]);
+        let mut headers = post_headers();
+        headers.insert("mcp-session-id", session_id.parse().unwrap());
+        let resp = post(&shared, headers, &idless_valid_batch).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(resp).await["error"]["code"], -32600);
 
         // An ID-less malformed `initialize` with a stale session header gets
         // 400/-32000 (matching the no-session response, never 404/-32002).

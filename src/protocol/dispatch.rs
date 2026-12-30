@@ -3,9 +3,11 @@
 
 mod envelope;
 
+use std::collections::HashSet;
+
 pub(super) use envelope::{
-    is_valid_jsonrpc_response, is_valid_legacy_initialize, validate_jsonrpc_message_union,
-    validate_modern_jsonrpc_shape,
+    is_legacy_initialize_payload, is_valid_jsonrpc_response, is_valid_legacy_initialize,
+    validate_jsonrpc_message_union, validate_modern_jsonrpc_shape,
 };
 use envelope::{
     validate_modern_envelope, validate_pinned_modern_envelope, validate_stdio_listen_envelope,
@@ -20,6 +22,30 @@ use super::{
 use crate::tools::output::OutputChannel;
 use crate::tools::{AppHandle, DispatchResult, ToolEntry};
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SubscriptionKey {
+    Str(String),
+    Int(i64),
+}
+
+fn subscription_key(value: &Value) -> Option<SubscriptionKey> {
+    if let Some(s) = value.as_str() {
+        return Some(SubscriptionKey::Str(s.to_owned()));
+    }
+    if let Some(i) = value.as_i64() {
+        return (-9_007_199_254_740_991..=9_007_199_254_740_991)
+            .contains(&i)
+            .then_some(SubscriptionKey::Int(i));
+    }
+    if let Some(u) = value.as_u64() {
+        return (u <= 9_007_199_254_740_991).then_some(SubscriptionKey::Int(u as i64));
+    }
+    value
+        .as_f64()
+        .filter(|n| n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0)
+        .map(|n| SubscriptionKey::Int(n as i64))
+}
+
 /// Per-connection (stdio) / per-session (HTTP legacy) protocol state.
 #[derive(Default, Clone)]
 pub struct ConnectionState {
@@ -30,9 +56,9 @@ pub struct ConnectionState {
     /// the modern codec; `server/discover` probes stay in the probe phase so
     /// subsequent invalid/unsupported envelopes still surface `-32602`/`-32022`.
     pub modern_pinned: bool,
-    /// Active stdio `subscriptions/listen` request IDs (capped at 1,024 per
-    /// SDK 2.0.0 `DEFAULT_MAX_SUBSCRIPTIONS`).
-    stdio_subscriptions: Vec<Value>,
+    /// Active stdio `subscriptions/listen` request IDs normalized with JS `Map`
+    /// key semantics (string vs safe-integer; capped at 1,024 per SDK 2.0.0).
+    stdio_subscriptions: HashSet<SubscriptionKey>,
 }
 
 const DEFAULT_MAX_SUBSCRIPTIONS: usize = 1024;
@@ -254,7 +280,7 @@ async fn handle_legacy_message(
                 return Dispatched {
                     outcome: WireOutcome::Response(jsonrpc::error(
                         id,
-                        -32602,
+                        -32603,
                         "Invalid params",
                         None,
                     )),
@@ -533,11 +559,9 @@ fn serve_stdio_listen(state: &mut ConnectionState, message: &Value) -> Value {
         return unsupported_version(message, version);
     }
     let id = jsonrpc::request_id(message);
-    let already_open = state
-        .stdio_subscriptions
-        .iter()
-        .any(|existing| existing == &id);
-    if !already_open && state.stdio_subscriptions.len() >= DEFAULT_MAX_SUBSCRIPTIONS {
+    // SDK 2.0.0 `StdioListenRouter.serve` checks capacity unconditionally
+    // before filter validation or insertion (even for a reused ID).
+    if state.stdio_subscriptions.len() >= DEFAULT_MAX_SUBSCRIPTIONS {
         return jsonrpc::error(id, -32603, "Subscription limit reached", None);
     }
     let Some(filter) = message
@@ -573,8 +597,8 @@ fn serve_stdio_listen(state: &mut ConnectionState, message: &Value) -> Value {
     if filter.get("toolsListChanged").and_then(Value::as_bool) == Some(true) {
         honored.insert("toolsListChanged".into(), json!(true));
     }
-    if !already_open {
-        state.stdio_subscriptions.push(id.clone());
+    if let Some(key) = subscription_key(&id) {
+        state.stdio_subscriptions.insert(key);
     }
     json!({
         "jsonrpc": "2.0",
@@ -617,8 +641,11 @@ pub async fn handle_stdio_message(
         }
         if jsonrpc::is_notification(message) {
             if jsonrpc::method_of(message) == Some("notifications/cancelled") {
-                if let Some(request_id) = message.pointer("/params/requestId") {
-                    state.stdio_subscriptions.retain(|id| id != request_id);
+                if let Some(key) = message
+                    .pointer("/params/requestId")
+                    .and_then(subscription_key)
+                {
+                    state.stdio_subscriptions.remove(&key);
                 }
             }
             return None;
@@ -1489,6 +1516,88 @@ mod tests {
         .is_none());
         assert!(opening_listen_state.stdio_subscriptions.is_empty());
 
+        // Numeric subscription IDs normalize across float/int (`1.0` == `1`)
+        // while staying distinct from string `"1"`, and capacity rejects even
+        // reused IDs at 1,024 active subscriptions.
+        let listen_float = json!({
+            "jsonrpc": "2.0",
+            "id": 1.0,
+            "method": "subscriptions/listen",
+            "params": {
+                "_meta": {
+                    ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+                    ENVELOPE_CLIENT_CAPABILITIES: {}
+                },
+                "notifications": { "toolsListChanged": true }
+            }
+        });
+        let listen_str_one = json!({
+            "jsonrpc": "2.0",
+            "id": "1",
+            "method": "subscriptions/listen",
+            "params": {
+                "_meta": {
+                    ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+                    ENVELOPE_CLIENT_CAPABILITIES: {}
+                },
+                "notifications": { "toolsListChanged": true }
+            }
+        });
+        assert!(handle_stdio_message(
+            &mut opening_listen_state,
+            &listen_float,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .is_some());
+        assert!(handle_stdio_message(
+            &mut opening_listen_state,
+            &listen_str_one,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .is_some());
+        assert_eq!(opening_listen_state.stdio_subscriptions.len(), 2);
+        let cancel_int = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 1 }
+        });
+        assert!(handle_stdio_message(
+            &mut opening_listen_state,
+            &cancel_int,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .is_none());
+        assert_eq!(opening_listen_state.stdio_subscriptions.len(), 1);
+        assert!(opening_listen_state
+            .stdio_subscriptions
+            .contains(&SubscriptionKey::Str("1".into())));
+
+        for idx in 0..(DEFAULT_MAX_SUBSCRIPTIONS as i64) {
+            opening_listen_state
+                .stdio_subscriptions
+                .insert(SubscriptionKey::Int(idx));
+        }
+        let at_cap = handle_stdio_message(
+            &mut opening_listen_state,
+            &listen_str_one,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(at_cap["error"]["code"], -32603);
+        assert_eq!(at_cap["error"]["message"], "Subscription limit reached");
+
         // After `server/discover` -> bare `ping`, stdio pins legacy so a
         // subsequent modern `tools/list` returns legacy shape and a later
         // legacy `initialize` succeeds (after rejecting an incomplete one).
@@ -1539,7 +1648,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(err["error"]["code"], -32602);
+        assert_eq!(err["error"]["code"], -32603);
         assert!(!fallback_state.legacy_initialized);
         let ok_init = handle_stdio_message(
             &mut fallback_state,
