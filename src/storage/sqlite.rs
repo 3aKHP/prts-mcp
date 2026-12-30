@@ -314,7 +314,16 @@ impl GameDb {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|e| RawBlobError::Storage(err(e)))?;
+            .map_err(|e| match e {
+                rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::FromSqlConversionFailure(..) => {
+                    RawBlobError::CorruptBlob(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        err(e),
+                    ))
+                }
+                other => RawBlobError::Storage(err(other)),
+            })?;
         drop(conn);
         let Some(body_opt) = row else {
             return Ok(None);

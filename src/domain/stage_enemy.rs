@@ -714,4 +714,46 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn cyclic_level_symlink_is_skipped_without_failing_valid_stages() {
+        let root = std::env::temp_dir().join(format!("prts-enemy-eloop-{}", uuid::Uuid::new_v4()));
+        let excel = root.join("excel");
+        let levels = root.join("levels");
+        let main_dir = levels.join("zh_CN/gamedata/levels/obt/main");
+        std::fs::create_dir_all(&excel).unwrap();
+        std::fs::create_dir_all(&main_dir).unwrap();
+        std::os::unix::fs::symlink(
+            main_dir.join("level_loop.json"),
+            main_dir.join("level_loop.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            excel.join("stage_table.json"),
+            r#"{"stages":{"s_loop":{"stageId":"s_loop","code":"0-0","name":"Loop","levelId":"obt/main/level_loop"},"s_ok":{"stageId":"s_ok","code":"1-1","name":"OK","levelId":"obt/main/level_ok"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            main_dir.join("level_ok.json"),
+            r#"{"waves":[{"fragments":[{"actions":[{"actionType":"SPAWN","key":"enemy_ok","count":5}]}]}]}"#,
+        )
+        .unwrap();
+        let view = DataView {
+            excel_root: Some(excel),
+            levels_root: Some(levels),
+            story_zip: None,
+            excel_zip: None,
+            levels_zip: None,
+            database: None,
+            datasets: Arc::new(Datasets::default()),
+        };
+        let built = enemy_appearance_index(&view)
+            .expect("cyclic symlink level must be skipped instead of failing the index");
+        assert_eq!(
+            built.get("enemy_ok").map(Vec::as_slice),
+            Some(&[("s_ok".to_string(), 5)][..])
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

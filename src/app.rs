@@ -316,8 +316,12 @@ impl DataState {
     /// Test/refresh hook: force the next snapshot to re-resolve.
     pub fn invalidate(&self) {
         let mut cache = self.cache.lock().expect("DataState lock");
-        let _previous = cache.entry.take();
+        let previous = cache.entry.take();
         cache.epoch = cache.epoch.wrapping_add(1);
+        if previous.is_some() {
+            let generation = crate::diagnostics::next_cache_generation();
+            crate::diagnostics::advance_activation_generation(generation);
+        }
     }
 
     pub fn config(&self) -> &Arc<RuntimeConfig> {

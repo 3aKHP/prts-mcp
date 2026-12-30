@@ -34,16 +34,50 @@ impl StoreError {
             | Self::NotFound(_)
             | Self::ZipEntryNotFound(_)
             | Self::BadJson { .. } => true,
-            Self::Io(io_err) => matches!(
-                io_err.kind(),
-                std::io::ErrorKind::InvalidData
-                    | std::io::ErrorKind::InvalidInput
-                    | std::io::ErrorKind::InvalidFilename
-                    | std::io::ErrorKind::NotADirectory
-                    | std::io::ErrorKind::IsADirectory
-                    | std::io::ErrorKind::UnexpectedEof
-            ),
+            Self::Io(io_err) => {
+                is_filesystem_loop(io_err)
+                    || matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::InvalidData
+                            | std::io::ErrorKind::InvalidInput
+                            | std::io::ErrorKind::InvalidFilename
+                            | std::io::ErrorKind::NotADirectory
+                            | std::io::ErrorKind::IsADirectory
+                            | std::io::ErrorKind::UnexpectedEof
+                    )
+            }
         }
+    }
+}
+
+fn is_filesystem_loop(io_err: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        io_err.raw_os_error() == Some(40)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        io_err.raw_os_error() == Some(62)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = io_err;
+        false
     }
 }
 
