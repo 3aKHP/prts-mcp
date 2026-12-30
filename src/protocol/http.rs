@@ -764,15 +764,12 @@ async fn handle_post(
                     return json_response(StatusCode::BAD_REQUEST, error);
                 }
             }
-            let target = messages
-                .iter()
-                .find(|m| !dispatch::is_http_notification(m))
-                .unwrap_or(&body);
+            // Whole-batch transport rejections use null id (matching SDK echoableRequestId).
             return transport_error(
                 StatusCode::BAD_REQUEST,
                 -32020,
                 &format!("Bad Request: invalid or ambiguous {name} header"),
-                jsonrpc::request_id(target),
+                jsonrpc::request_id(&body),
             );
         }
     };
@@ -784,17 +781,14 @@ async fn handle_post(
         .filter(|_| !any_envelope && !notifications_only)
     {
         for message in messages {
-            if let Err(error) = dispatch::validate_request_id(message) {
+            if let Err(error) = dispatch::validate_modern_jsonrpc_shape(message) {
                 return json_response(StatusCode::BAD_REQUEST, error);
             }
         }
-        let target = messages
-            .iter()
-            .find(|m| !dispatch::is_http_notification(m))
-            .unwrap_or(&body);
         // A modern revision cannot fall back to legacy. Distinguish a missing
-        // metadata object from an object missing specific reserved fields.
-        let missing = match target.pointer("/params/_meta").and_then(Value::as_object) {
+        // metadata object from an object missing specific reserved fields;
+        // whole-batch rejections keep null id.
+        let missing = match body.pointer("/params/_meta").and_then(Value::as_object) {
             None => vec!["_meta"],
             Some(meta) => dispatch::REQUIRED_META
                 .into_iter()
@@ -804,7 +798,7 @@ async fn handle_post(
         return json_response(
             StatusCode::BAD_REQUEST,
             jsonrpc::error(
-                jsonrpc::request_id(target),
+                jsonrpc::request_id(&body),
                 -32602,
                 &format!(
                     "Invalid params: the MCP-Protocol-Version header names protocol revision {version}, but the request is missing the required per-request envelope key(s): {}",
@@ -1414,7 +1408,7 @@ mod tests {
             let response = post(
                 &shared,
                 headers,
-                &json!({"id":3, "method":"tools/list","params":{"_meta":meta}}),
+                &json!({"jsonrpc":"2.0","id":3, "method":"tools/list","params":{"_meta":meta}}),
             )
             .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -1682,6 +1676,33 @@ mod tests {
         let error = read_json(response).await;
         assert_eq!(error["error"]["code"], -32600);
         assert_eq!(error["id"], Value::Null);
+
+        // Multi-item batch with valid IDs keeps null id on whole-batch routing errors,
+        // and malformed JSON-RPC metadata fails with -32600 before missing-envelope -32602.
+        let multi = json!([
+            {"jsonrpc":"2.0","id":7,"method":"tools/list"},
+            {"jsonrpc":"2.0","id":9,"method":"tools/list"}
+        ]);
+        let mut dup = post_headers();
+        dup.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        dup.append("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let response = post(&shared, dup, &multi).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32020);
+        assert_eq!(error["id"], Value::Null);
+
+        let bad_meta = json!({
+            "jsonrpc":"2.0","id":7,"method":"tools/list",
+            "params":{"_meta":{"progressToken":false}}
+        });
+        let mut single_modern = post_headers();
+        single_modern.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let response = post(&shared, single_modern, &bad_meta).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["id"], 7);
     }
 
     #[tokio::test]

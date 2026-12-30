@@ -220,6 +220,14 @@ pub(crate) fn validate_request_id(message: &Value) -> Result<(), Value> {
     Ok(())
 }
 
+/// Top-level JSON-RPC object keys allowed by the pinned SDK's strict
+/// `JSONRPCRequestSchema` / `JSONRPCNotificationSchema` (extensions belong
+/// inside `params._meta`, not at the top level).
+fn has_only_jsonrpc_keys(obj: &serde_json::Map<String, Value>, allow_id: bool) -> bool {
+    obj.keys()
+        .all(|k| matches!(k.as_str(), "jsonrpc" | "method" | "params") || (allow_id && k == "id"))
+}
+
 /// Shared `RequestMetaSchema` field checks (`progressToken` and
 /// `io.modelcontextprotocol/related-task`) enforced by the pinned SDK at the
 /// JSON-RPC message boundary before per-request envelope checks.
@@ -253,6 +261,32 @@ fn check_notification_meta(message: &Value) -> Result<(), Value> {
         return Err(invalid_message());
     };
     check_meta_fields(Value::Null, meta_obj)
+}
+
+/// Validate shared JSON-RPC 2.0 message structure, allowed top-level keys,
+/// request ID, `params` object shape (when present), and `RequestMetaSchema`
+/// fields before either missing-envelope diagnostics or modern dispatch.
+pub(crate) fn validate_modern_jsonrpc_shape(message: &Value) -> Result<(), Value> {
+    validate_request_id(message)?;
+    let id = jsonrpc::request_id(message);
+    let Some(obj) = message.as_object() else {
+        return Err(invalid_message_with_id(id));
+    };
+    let valid_outer = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && obj.get("method").and_then(Value::as_str).is_some()
+        && has_only_jsonrpc_keys(obj, true);
+    if !valid_outer {
+        return Err(invalid_message_with_id(id));
+    }
+    if let Some(params) = obj.get("params") {
+        let Some(params_obj) = params.as_object() else {
+            return Err(invalid_message_with_id(id));
+        };
+        if let Some(meta_obj) = params_obj.get("_meta").and_then(Value::as_object) {
+            check_meta_fields(id, meta_obj)?;
+        }
+    }
+    Ok(())
 }
 
 fn request_version(meta: Option<&Value>) -> Result<&str, Issue> {
@@ -295,17 +329,7 @@ fn version_string(value: &Value) -> Result<&str, Issue> {
 }
 
 pub(super) fn validate_modern_envelope(message: &Value) -> Result<&str, Value> {
-    validate_request_id(message)?;
-    let id = jsonrpc::request_id(message);
-    let valid_outer = message.is_object()
-        && message.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-        && message.get("method").and_then(Value::as_str).is_some();
-    if !valid_outer {
-        return Err(invalid_message_with_id(id));
-    }
-    if let Some(meta_obj) = message.pointer("/params/_meta").and_then(Value::as_object) {
-        check_meta_fields(id, meta_obj)?;
-    }
+    validate_modern_jsonrpc_shape(message)?;
     request_version(message.pointer("/params/_meta")).map_err(|issue| issue.response(message))
 }
 
@@ -317,10 +341,12 @@ pub(super) fn notification_version<'a>(
     message: &'a Value,
     header: Option<&'a str>,
 ) -> Result<&'a str, Value> {
-    let valid_outer = message.is_object()
-        && message.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-        && message.get("method").and_then(Value::as_str).is_some()
-        && message.get("id").is_none();
+    let valid_outer = message.as_object().is_some_and(|obj| {
+        obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+            && obj.get("method").and_then(Value::as_str).is_some()
+            && !obj.contains_key("id")
+            && has_only_jsonrpc_keys(obj, false)
+    });
     if !valid_outer {
         return Err(invalid_message());
     }

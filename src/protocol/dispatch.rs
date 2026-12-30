@@ -4,7 +4,7 @@
 mod envelope;
 
 use envelope::validate_modern_envelope;
-pub(super) use envelope::validate_request_id;
+pub(super) use envelope::{validate_modern_jsonrpc_shape, validate_request_id};
 use serde_json::{json, Value};
 
 use super::jsonrpc;
@@ -641,10 +641,17 @@ mod tests {
             assert_eq!(error["error"]["code"], -32600, "{field}: {error}");
             assert_eq!(error["id"], 7);
         }
-        // Invalid outer JSON-RPC version or missing string method must fail with -32600.
+        // Invalid outer JSON-RPC version, missing string method, or unexpected
+        // top-level keys (such as `result`/`error`) must fail with -32600.
         let mut wrong_version = request(valid.clone());
         wrong_version["jsonrpc"] = json!("1.0");
         let err = validate_modern_envelope(&wrong_version).unwrap_err();
+        assert_eq!(err["error"]["code"], -32600);
+        assert_eq!(err["id"], 7);
+
+        let mut with_result = request(valid.clone());
+        with_result["result"] = json!({});
+        let err = validate_modern_envelope(&with_result).unwrap_err();
         assert_eq!(err["error"]["code"], -32600);
         assert_eq!(err["id"], 7);
 

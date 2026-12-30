@@ -171,7 +171,7 @@ LOCAL_IMAGE = false
 编写与修改配置文件时请注意：
 
 - **字段命名与范围**：`[runtime]` 表下的键名直接沿用[运行时环境变量完整参考](environment-variables.md)中的业务变量名，涵盖运行参数、网络代理（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`，环境变量兼容小写别名且优先级更高）、Wiki 附加 CA（`NODE_EXTRA_CA_CERTS`）及本机管理设置（`PRTS_CONTROL_ENDPOINT`、`PRTS_INSTANCE_NAME`）。操作系统基础目录发现（如 `XDG_DATA_HOME`、`LOCALAPPDATA`）、容器内部布局标记（`PRTS_MCP_ROOT`）以及内部启动桥参数不属于配置文件字段。
-- **强类型与管理校验边界**：TOML 文件中的全部字段均执行严格校验——布尔开关必须使用原生布尔字面量 `true` / `false`，端口与同步间隔秒数使用整数，会话超时毫秒数允许有限数值，路径必须为非空字符串，未知字段名、非法枚举值或互相冲突的配置组合均会被拒绝。对于通过环境变量传入的值，普通运行时字段（如 `PORT`、`PRTS_TRANSPORT`）仍遵循既有宽松回退规则；但 `config validate`、`config set` 与 `runtime config diff` / `reload` 会对 `GITHUB_MIRRORS`、`PRTS_INSTANCE_NAME` 与 `PRTS_CONTROL_ENDPOINT` 执行严格校验，拒绝不受支持的镜像条目或非法管理端点（`config validate` 退出码 `2`），而服务启动与 `config show` 会对不支持的 `GITHUB_MIRRORS` 环境变量条目输出脱敏序号告警并跳过。部署预检脚本应留意该差异。
+- **强类型与管理校验边界**：TOML 文件中的全部字段均执行严格校验——布尔开关必须使用原生布尔字面量 `true` / `false`，端口与同步间隔秒数使用整数，会话超时毫秒数允许有限数值，路径必须为非空字符串，未知字段名、非法枚举值或互相冲突的配置组合均会被拒绝。`config set` / `config unset` 仅针对待写入的 TOML 文件内容做全量校验（不受当前进程环境变量覆盖影响）；`config validate` 与 `runtime config diff` / `reload` 则校验合并后的管理配置，在普通运行时环境变量（如 `PORT`、`PRTS_TRANSPORT`）继续沿用宽松回退解析的同时，严格拒绝来自文件或环境变量的不受支持 `GITHUB_MIRRORS` 条目（含非 UTF-8 值）与非法 `PRTS_INSTANCE_NAME` / `PRTS_CONTROL_ENDPOINT`（`config validate` 退出码 `2`）；而服务启动与 `config show` 不会因不受支持的 `GITHUB_MIRRORS` 终止，而是向 `stderr` 输出脱敏序号告警并跳过无效条目。部署预检脚本应留意上述区别。
 - **切勿盲目取消所有注释**：模板中被注释掉的高级选项具有特定联动语义。例如，显式写入 `PRTS_DATA_BACKEND = "sqlite"` 会关闭首次同步完成前的默认 JSON 备用回退；写入 `GAMEDATA_PATH` 则会直接关闭对应的 JSON 自动同步。只需取消注释你需要修改的字段即可。
 
 ### 3.3 使用命令行安全编辑配置（`config set` / `unset`）
