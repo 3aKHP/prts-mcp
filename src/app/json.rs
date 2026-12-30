@@ -11,7 +11,10 @@ use std::sync::Arc;
 const REQUIRED_LEVELS_ENTRY: &str = "zh_CN/gamedata/levels/enemydata/enemy_database.json";
 
 fn story_archive(path: &Path) -> Option<PathBuf> {
-    (path.is_file() && !crate::storage::sqlite::is_database(path)).then(|| path.to_owned())
+    (path.is_file()
+        && !crate::storage::sqlite::is_database(path)
+        && !crate::sync::release::has_pending_rollback(path))
+    .then(|| path.to_owned())
 }
 
 fn open_bundle_zip(path: &Path, required: &[String]) -> Option<Arc<ZipDirectoryBackend>> {
@@ -136,14 +139,19 @@ fn resolve_view_with_legacy_story(config: &RuntimeConfig, legacy_story: &Path) -
     }
 }
 
-/// The signature covers the pair file, both extract_meta files, and bundled archives.
+/// The signature covers the pair file, both extract_meta files, the story
+/// archive and its rollback journal, and bundled archives.
 pub(super) fn activation_signature(config: &RuntimeConfig) -> String {
     let pair = gamedata_pair_path_for_read(&config.gamedata_path, &config.levels_path);
     let mut signature = format!(
-        "{};{};{}",
+        "{};{};{};{};{}",
         path_token(&pair),
         path_token(&extract_meta_path(&config.gamedata_path)),
         path_token(&extract_meta_path(&config.levels_path)),
+        path_token(&config.storyjson_zip),
+        path_token(&crate::sync::release::rollback_journal_path(
+            &config.storyjson_zip
+        )),
     );
     if let Some(bundle_root) = &config.bundle_root {
         let roots = BundleRoots::of(bundle_root);
@@ -151,6 +159,8 @@ pub(super) fn activation_signature(config: &RuntimeConfig) -> String {
         signature.push_str(&path_token(&roots.excel_zip));
         signature.push(';');
         signature.push_str(&path_token(&roots.levels_zip));
+        signature.push(';');
+        signature.push_str(&path_token(&roots.storyjson_zip));
     }
     signature
 }
