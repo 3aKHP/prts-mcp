@@ -1,5 +1,27 @@
+use crate::storage::{DirectoryStore, JsonStore, StoreError};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Keep absence distinct from I/O failure until the domain selects its
+/// wording. Tool entry points handle absent roots with the configured path.
+pub(super) enum ExcelFileError {
+    Unavailable,
+    Missing(PathBuf),
+    Storage(StoreError),
+}
+
+impl ExcelFileError {
+    pub(super) fn message(self, label: &str) -> String {
+        match self {
+            Self::Unavailable => format!("{label}数据暂不可用。"),
+            Self::Missing(path) => format!(
+                "{label}数据文件不存在：{}。数据目录可能为空，或挂载路径有误（GAMEDATA_PATH 应指向游戏数据根目录）。",
+                path.display()
+            ),
+            Self::Storage(error) => error.to_string(),
+        }
+    }
+}
 
 /// The dynamic data view: what each dataset should actually read right now.
 /// `datasets` is the per-generation parsed-table cache (TS datasetAccess
@@ -94,6 +116,24 @@ impl DataView {
             ),
             (None, None) => crate::storage::DirectoryStore::new(root),
         })
+    }
+
+    pub(super) fn has_excel_file(&self, file: &str) -> Result<bool, String> {
+        match self.require_excel_file(file) {
+            Ok(_) => Ok(true),
+            Err(ExcelFileError::Unavailable | ExcelFileError::Missing(_)) => Ok(false),
+            Err(ExcelFileError::Storage(err)) => Err(err.to_string()),
+        }
+    }
+
+    pub(super) fn require_excel_file(&self, file: &str) -> Result<DirectoryStore, ExcelFileError> {
+        let store = self.excel_store().ok_or(ExcelFileError::Unavailable)?;
+        if !store.exists(file).map_err(ExcelFileError::Storage)? {
+            return Err(ExcelFileError::Missing(
+                store.resolve(file).map_err(ExcelFileError::Storage)?,
+            ));
+        }
+        Ok(store)
     }
 
     pub fn levels_store(&self) -> Option<crate::storage::DirectoryStore> {

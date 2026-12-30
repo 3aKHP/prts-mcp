@@ -12,7 +12,6 @@ use serde_json::{json, Map, Value};
 use crate::domain::messages;
 use crate::domain::view::DataView;
 use crate::storage::projection::Projection;
-use crate::storage::{DirectoryStore, JsonStore};
 use crate::text::sanitizer::strip_wikitext;
 
 const PROFESSION_ZH: &[(&str, &str)] = &[
@@ -115,22 +114,6 @@ fn zh_lookup(table: &[(&str, &str)], raw: &str) -> String {
 // Shared table access (dataset cache)
 // ---------------------------------------------------------------------------
 
-/// TS loadJson's operator-file error wording (label + resolved diagnostics
-/// path + the mounting hint).
-fn operator_file_error(label: &str, store: &DirectoryStore, file: &str) -> String {
-    let shown = store
-        .resolve(file)
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| file.to_string());
-    format!(
-        "{label}数据文件不存在：{shown}。数据目录可能为空，或挂载路径有误（GAMEDATA_PATH 应指向游戏数据根目录）。"
-    )
-}
-
-fn excel_store(view: &DataView) -> Option<DirectoryStore> {
-    view.excel_store()
-}
-
 fn load_excel_table(
     view: &DataView,
     slot: &str,
@@ -139,17 +122,11 @@ fn load_excel_table(
     count_key: Option<&str>,
     projection: Projection,
 ) -> Result<Arc<Value>, String> {
-    let Some(store) = view.excel_store() else {
-        return Err(format!("__missing__{label}"));
-    };
     view.datasets.get_or_load_counted(
         slot,
         move || {
-            let exists = store.exists(file).unwrap_or(false);
-            if !exists {
-                return Err(operator_file_error(label, &store, file));
-            }
-            store
+            view.require_excel_file(file)
+                .map_err(|e| e.message(label))?
                 .read_json_projected(file, projection)
                 .map_err(|e| e.to_string())
         },
@@ -205,12 +182,11 @@ pub fn charword_table(view: &DataView) -> Result<Arc<Value>, String> {
 pub fn character_for(view: &DataView, id: Option<&str>) -> Result<Arc<Value>, String> {
     crate::text::cancellation::check()?;
     if let Some(db) = view.database() {
-        return Ok(Arc::new(Value::Object(db.entity_map(
-            "character_table",
-            "",
-            Some(id.unwrap_or("__absent__")),
-            None,
-        )?)));
+        let entries = match id {
+            Some(id) => db.entity_map("character_table", "", Some(id), None)?,
+            None => Map::new(),
+        };
+        return Ok(Arc::new(Value::Object(entries)));
     }
     character_table(view)
 }
@@ -513,8 +489,8 @@ pub fn build_operator_basic_info(
         json!(info
             .get("tagList")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()),
+            .map(Vec::as_slice)
+            .unwrap_or(&[])),
     );
     payload.insert(
         "attack_attribute".into(),
@@ -539,11 +515,9 @@ pub fn build_operator_basic_info(
 
     // building_skills: omitted (not []) when building_data.json is absent —
     // older user roots keep the pre-2.7.0 payload shape.
-    if let Some(store) = excel_store(view) {
-        if store.exists("building_data.json").unwrap_or(false) {
-            if let Ok(skills) = crate::domain::building::building_skills_for(view, &char_id) {
-                payload.insert("building_skills".into(), json!(skills));
-            }
+    if crate::domain::building::has_building_data(view) {
+        if let Ok(skills) = crate::domain::building::building_skills_for(view, &char_id) {
+            payload.insert("building_skills".into(), Value::Array(skills));
         }
     }
 

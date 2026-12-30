@@ -1,11 +1,8 @@
 //! Story full-text search — port of TS `data/storySearch.ts`.
 //!
-//! The index belongs to the DATASET, not a session: one global cache keyed
-//! by the story zip's stat descriptor. A package swap changes the
-//! descriptor, so the next call rebuilds ONCE and the old index releases
-//! with its last reader (docs/03 索引属于数据集; docs/07 换包重新构建一次并可
-//! 释放旧索引). The build holds the cache mutex, giving single-flight for
-//! free — concurrent callers share one rebuild.
+//! The shared index is keyed by the opened archive identity. A single
+//! builder runs outside the cache mutex and publishes only if still current.
+//! Interrupted builds keep their checkpoints in the owning data view.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -127,27 +124,10 @@ fn cache() -> &'static SharedIndexCache {
     INDEX_CACHE.get_or_init(SharedIndexCache::default)
 }
 
-/// `zip:{path}:{size}:{mtime_ns}` — the TS ZipStore descriptor.
+/// Diagnostic descriptor for the file currently at this path. Cache keys
+/// use the opened handle, which may still refer to an earlier generation.
 pub fn zip_descriptor(zip_path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(zip_path).ok()?;
-    // mtime seconds + nanoseconds concatenated — the TS `${stat.mtimeNs}`
-    // analogue sufficient for change detection.
-    #[cfg(unix)]
-    let mtime_ns = {
-        use std::os::unix::fs::MetadataExt;
-        format!("{}{}", meta.mtime(), meta.mtime_nsec())
-    };
-    #[cfg(windows)]
-    let mtime_ns = {
-        use std::os::windows::fs::MetadataExt;
-        meta.last_write_time().to_string()
-    };
-    Some(format!(
-        "zip:{}:{}:{}",
-        zip_path.display(),
-        meta.len(),
-        mtime_ns
-    ))
+    crate::storage::identity::path_token(zip_path)
 }
 
 /// Total index builds since process start (diagnostics/bench evidence).
@@ -605,7 +585,7 @@ pub(crate) fn build_story_search_for_view(
     build_story_search_inner(
         &store,
         Some(&view.datasets),
-        StorySearchArgs {
+        StorySearchQuery {
             pattern,
             character,
             line_type,
@@ -628,7 +608,7 @@ pub(crate) fn build_story_search_from_store(
     build_story_search_inner(
         store,
         None,
-        StorySearchArgs {
+        StorySearchQuery {
             pattern,
             character,
             line_type,
@@ -639,21 +619,21 @@ pub(crate) fn build_story_search_from_store(
     )
 }
 
-struct StorySearchArgs<'a> {
-    pattern: &'a str,
-    character: Option<&'a str>,
-    line_type: Option<&'a str>,
-    context_lines: i64,
-    max_results: i64,
-    event_id: Option<&'a str>,
+pub(super) struct StorySearchQuery<'a> {
+    pub(super) pattern: &'a str,
+    pub(super) character: Option<&'a str>,
+    pub(super) line_type: Option<&'a str>,
+    pub(super) context_lines: i64,
+    pub(super) max_results: i64,
+    pub(super) event_id: Option<&'a str>,
 }
 
 fn build_story_search_inner(
     store: &ZipStore,
     datasets: Option<&Datasets>,
-    args: StorySearchArgs<'_>,
+    args: StorySearchQuery<'_>,
 ) -> Result<Value, String> {
-    let StorySearchArgs {
+    let StorySearchQuery {
         pattern,
         character,
         line_type,
@@ -693,16 +673,7 @@ fn build_story_search_inner(
 
     if let Some(db) = store.database_handle()? {
         if db.derived_ready() {
-            return super::sqlite_search::search(
-                &db,
-                pattern,
-                &regex,
-                character,
-                line_type,
-                context_lines,
-                max_results,
-                event_id,
-            );
+            return super::sqlite_search::search(&db, &args, &regex);
         }
     }
     let index = story_search_index_with_datasets(zip_path, store, datasets)
@@ -716,53 +687,52 @@ fn build_story_search_inner(
 
     let mut results: Vec<Value> = Vec::new();
     let character_lower = character.map(str::to_lowercase);
-    for (chapter_index, line_index) in index.records() {
-        if line_index == 0 {
-            cancellation::check()?;
-        }
-        if results.len() as i64 >= max_results {
-            break;
-        }
-        let chapter = &index.chapters[chapter_index];
-        let line = chapter.lines.get(line_index).expect("index owns its lines");
-        if let Some(event_id) = event_id {
-            if chapter.event_id != event_id {
-                continue;
-            }
-        }
-        if let Some(character_lower) = &character_lower {
-            let role = line.role.unwrap_or("");
-            if line.line_type != "dialog" || role.to_lowercase() != *character_lower {
-                continue;
-            }
-        }
-        if let Some(line_type) = line_type {
-            if line.line_type != line_type {
-                continue;
-            }
-        }
-        if !regex.is_match(line.text)? {
+    'chapters: for chapter in &index.chapters {
+        cancellation::check()?;
+        if event_id.is_some_and(|event| chapter.event_id != event) {
             continue;
         }
+        for (line_index, line) in chapter.lines.iter().enumerate() {
+            if line_index % 64 == 0 {
+                cancellation::check()?;
+            }
+            if let Some(character_lower) = &character_lower {
+                let role = line.role.unwrap_or("");
+                if line.line_type != "dialog" || role.to_lowercase() != *character_lower {
+                    continue;
+                }
+            }
+            if let Some(line_type) = line_type {
+                if line.line_type != line_type {
+                    continue;
+                }
+            }
+            if !regex.is_match(line.text)? {
+                continue;
+            }
 
-        let start = line_index.saturating_sub(context_lines as usize);
-        let end = (line_index + context_lines as usize + 1).min(chapter.lines.len());
-        let context: Vec<Value> = (start..end)
-            .map(|j| {
-                let context_line = chapter.lines.get(j).expect("bounded context");
-                json!({
-                    "text": format_line_parts(context_line.line_type, context_line.role, context_line.text),
-                    "is_match": j == line_index,
+            let start = line_index.saturating_sub(context_lines as usize);
+            let end = (line_index + context_lines as usize + 1).min(chapter.lines.len());
+            let context: Vec<Value> = (start..end)
+                .map(|j| {
+                    let line = chapter.lines.get(j).expect("bounded context");
+                    json!({
+                        "text": format_line_parts(line.line_type, line.role, line.text),
+                        "is_match": j == line_index,
+                    })
                 })
-            })
-            .collect();
-        results.push(json!({
-            "event_id": chapter.event_id,
-            "story_key": chapter.story_key,
-            "story_code": chapter.story_code,
-            "line_number": line_index + 1,
-            "context": context,
-        }));
+                .collect();
+            results.push(json!({
+                "event_id": chapter.event_id,
+                "story_key": chapter.story_key,
+                "story_code": chapter.story_code,
+                "line_number": line_index + 1,
+                "context": context,
+            }));
+            if results.len() as i64 >= max_results {
+                break 'chapters;
+            }
+        }
     }
 
     Ok(json!({
@@ -780,7 +750,7 @@ fn build_story_search_inner(
 
 pub fn render_story_search(data: &Value) -> String {
     let pattern = data["pattern"].as_str().unwrap_or("");
-    let results = data["results"].as_array().cloned().unwrap_or_default();
+    let results = data["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if results.is_empty() {
         let filters = &data["filters"];
         let mut filter_parts: Vec<String> = Vec::new();
@@ -805,11 +775,11 @@ pub fn render_story_search(data: &Value) -> String {
         pattern,
         data["total"].as_i64().unwrap_or(0)
     )];
-    for r in &results {
+    for r in results {
         let context = r["context"]
             .as_array()
-            .cloned()
-            .unwrap_or_default()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
             .iter()
             .map(|item| {
                 format!(
@@ -1151,7 +1121,8 @@ mod tests {
             "repeated index lookups on unchanged lazy SQLite store must hit cache"
         );
         assert_eq!(index_build_count(), before + 1);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

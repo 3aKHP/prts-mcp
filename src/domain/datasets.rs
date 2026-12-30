@@ -12,7 +12,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 const SINGLE_FLIGHT_POLL: Duration = Duration::from_millis(20);
@@ -38,9 +38,11 @@ struct LoadGuard<'a> {
 impl Drop for LoadGuard<'_> {
     fn drop(&mut self) {
         if !self.done {
-            if let Ok(mut state) = self.slot.state.lock() {
-                state.loading = false;
-            }
+            self.slot
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .loading = false;
             self.slot.ready.notify_all();
         }
     }
@@ -77,7 +79,7 @@ pub struct Datasets {
     owner_state_id: u64,
     _lineage_token: Option<Arc<LineageToken>>,
     generation: u64,
-    slots: Mutex<HashMap<String, Arc<DatasetSlot>>>,
+    slots: RwLock<HashMap<String, Arc<DatasetSlot>>>,
 }
 
 impl Default for Datasets {
@@ -96,7 +98,7 @@ impl Datasets {
             owner_state_id,
             _lineage_token: None,
             generation,
-            slots: Mutex::new(HashMap::new()),
+            slots: RwLock::new(HashMap::new()),
         }
     }
 
@@ -105,12 +107,29 @@ impl Datasets {
             owner_state_id: lineage.id(),
             _lineage_token: Some(lineage),
             generation,
-            slots: Mutex::new(HashMap::new()),
+            slots: RwLock::new(HashMap::new()),
         }
     }
 
     pub(crate) fn lineage(&self) -> (u64, u64) {
         (self.owner_state_id, self.generation)
+    }
+
+    fn lookup(&self, name: &str) -> Option<Arc<DatasetSlot>> {
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    fn slot(&self, name: &str) -> Arc<DatasetSlot> {
+        if let Some(slot) = self.lookup(name) {
+            return slot;
+        }
+        // Another reader may have filled the miss before we acquired the write lock.
+        let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(slots.entry(name.to_owned()).or_default())
     }
 
     /// `get_or_load`: return the cached parse, or run `load` once and cache
@@ -155,11 +174,8 @@ impl Datasets {
     ) -> Result<Arc<T>, String> {
         // Serialize a cold load per slot, not per dataset collection: derived
         // loaders may acquire other slots in this same generation.
-        let slot = {
-            let mut slots = self.slots.lock().expect("datasets lock");
-            Arc::clone(slots.entry(name.to_string()).or_default())
-        };
-        let mut state = slot.state.lock().expect("dataset slot lock");
+        let slot = self.slot(name);
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             crate::text::cancellation::check()?;
             if let Some(hit) = state.value.as_ref() {
@@ -175,7 +191,7 @@ impl Datasets {
             let (next, _) = slot
                 .ready
                 .wait_timeout(state, SINGLE_FLIGHT_POLL)
-                .expect("dataset slot lock");
+                .unwrap_or_else(|e| e.into_inner());
             state = next;
         }
         drop(state);
@@ -203,7 +219,7 @@ impl Datasets {
         let metric = metric_of(&value);
         let value = Arc::new(value);
         {
-            let mut state = slot.state.lock().expect("dataset slot lock");
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
             state.value = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
             state.loading = false;
             slot.loaded.store(true, Ordering::Release);
@@ -232,11 +248,8 @@ impl Datasets {
         &self,
         name: &str,
     ) -> Arc<T> {
-        let slot = {
-            let mut slots = self.slots.lock().expect("datasets lock");
-            Arc::clone(slots.entry(name.to_string()).or_default())
-        };
-        let mut state = slot.state.lock().expect("dataset slot lock");
+        let slot = self.slot(name);
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = state.value.as_ref() {
             if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
                 return typed;
@@ -250,39 +263,31 @@ impl Datasets {
 
     /// Look up existing internal state without allocating a slot on steady-state hits.
     pub(crate) fn get_state<T: Send + Sync + 'static>(&self, name: &str) -> Option<Arc<T>> {
-        let slot = {
-            let slots = self.slots.lock().expect("datasets lock");
-            slots.get(name).cloned()
-        }?;
-        let state = slot.state.lock().expect("dataset slot lock");
+        let slot = self.lookup(name)?;
+        let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .value
             .as_ref()
             .and_then(|hit| Arc::clone(hit).downcast::<T>().ok())
     }
 
-    /// Lock-free readiness check: true iff `name` already has a published
+    /// Atomic per-slot readiness check: true iff `name` already has a published
     /// cache entry in this generation, unaffected by concurrent cache-hit
     /// contention on the slot mutex.
     pub(crate) fn is_loaded(&self, name: &str) -> bool {
-        let slot = {
-            let slots = self.slots.lock().expect("datasets lock");
-            slots.get(name).cloned()
-        };
-        slot.is_some_and(|slot| slot.loaded.load(Ordering::Acquire))
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .is_some_and(|slot| slot.loaded.load(Ordering::Acquire))
     }
 
-    /// Slot count (diagnostics / tests).
+    /// Count published slots without waiting on in-flight loads.
     pub fn len(&self) -> usize {
-        let slots: Vec<_> = self
-            .slots
-            .lock()
-            .expect("datasets lock")
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
-            .collect();
-        slots
-            .iter()
             .filter(|slot| slot.loaded.load(Ordering::Acquire))
             .count()
     }
@@ -295,6 +300,60 @@ impl Datasets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_reads_and_len_proceed_during_a_cold_load() {
+        use std::sync::mpsc;
+        let ds = Datasets::new();
+        let cached = ds.get_or_load("hot", || Ok(42)).unwrap();
+        std::thread::scope(|scope| {
+            let (started, ready) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            scope.spawn(|| {
+                ds.get_or_load("cold", move || {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(1)
+                })
+                .unwrap()
+            });
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            // Existing keys must require only shared access to the map.
+            let read = ds.slots.read().unwrap();
+            let (done, results) = mpsc::channel();
+            for _ in 0..4 {
+                let done = done.clone();
+                let (ds, cached) = (&ds, &cached);
+                scope.spawn(move || {
+                    assert!(ds.is_loaded("hot"));
+                    assert!(!ds.is_loaded("cold"));
+                    assert_eq!(ds.len(), 1);
+                    let hit = ds.get_or_load("hot", || Ok(0)).unwrap();
+                    assert!(Arc::ptr_eq(cached, &hit));
+                    done.send(()).unwrap();
+                });
+            }
+            let complete = (0..4).all(|_| results.recv_timeout(Duration::from_secs(2)).is_ok());
+            drop(read);
+            release.send(()).unwrap();
+            assert!(complete);
+        });
+        assert_eq!(ds.len(), 2);
+    }
+
+    #[test]
+    fn poisoned_map_and_slot_recover() {
+        let ds = Datasets::new();
+        let slot = ds.slot("x");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _write = ds.slots.write().unwrap();
+            let _state = slot.state.lock().unwrap();
+            panic!("poison locks");
+        }));
+        assert_eq!(*ds.get_or_load("x", || Ok(1)).unwrap(), 1);
+        assert_eq!(*ds.get_or_load("y", || Ok(2)).unwrap(), 2);
+        assert_eq!(ds.len(), 2);
+    }
 
     #[test]
     fn caches_success_and_retries_failure() {

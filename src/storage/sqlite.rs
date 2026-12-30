@@ -371,7 +371,14 @@ impl GameDb {
         key: Option<&str>,
         aux: Option<&str>,
     ) -> Result<Map<String, Value>, String> {
-        let connection = self.connection.lock().map_err(err)?;
+        crate::text::cancellation::check()?;
+        // Whole-bucket reads share the scan pool so a cold search does not
+        // monopolize the connection used for ordinary point lookups.
+        let connection = if key.is_none() && aux.is_none() {
+            self.scan_connection()?
+        } else {
+            self.connection.lock().map_err(err)?
+        };
         let key_clause = if key.is_some() {
             "key=?3"
         } else {
@@ -389,10 +396,11 @@ impl GameDb {
             .map_err(err)?;
         let mut map = Map::new();
         while let Some(row) = rows.next().map_err(err)? {
-            let text: String = row.get(1).map_err(err)?;
+            crate::text::cancellation::check()?;
+            let text = row.get_ref(1).map_err(err)?.as_str().map_err(err)?;
             map.insert(
                 row.get(0).map_err(err)?,
-                serde_json::from_str(&text).map_err(err)?,
+                serde_json::from_str(text).map_err(err)?,
             );
         }
         Ok(map)

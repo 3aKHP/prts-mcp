@@ -14,21 +14,30 @@ use crate::domain::datasets::Datasets;
 use crate::domain::view::DataView;
 use crate::storage::ZipStore;
 
-fn classify_chapter(chapter: &super::search::StorySearchChapter, name_lower: &str) -> (bool, bool) {
+fn classify_chapter(
+    chapter: &super::search::StorySearchChapter,
+    name_lower: &str,
+) -> Result<(bool, bool), String> {
     let mut speaks = false;
     let mut mentioned = false;
-    for line in chapter.lines.iter() {
-        if line.line_type == "dialog" && line.role.unwrap_or("").to_lowercase() == name_lower {
+    for (index, line) in chapter.lines.iter().enumerate() {
+        if index % 64 == 0 {
+            crate::text::cancellation::check()?;
+        }
+        if !speaks
+            && line.line_type == "dialog"
+            && line.role.unwrap_or("").to_lowercase() == name_lower
+        {
             speaks = true;
         }
-        if line.text.to_lowercase().contains(name_lower) {
+        if !mentioned && line.text.to_lowercase().contains(name_lower) {
             mentioned = true;
         }
         if speaks && mentioned {
             break;
         }
     }
-    (speaks, mentioned)
+    Ok((speaks, mentioned))
 }
 
 /// `buildCharacterAppearancesFromStore`: Err is the thrown message.
@@ -104,7 +113,7 @@ fn build_character_appearances_inner(
                 continue;
             }
         }
-        let (speaks, mentioned) = classify_chapter(chapter, &name_lower);
+        let (speaks, mentioned) = classify_chapter(chapter, &name_lower)?;
         if !speaks && !mentioned {
             continue;
         }
@@ -133,7 +142,10 @@ fn build_character_appearances_inner(
 }
 
 pub fn render_character_appearances(data: &Value) -> String {
-    let appearances = data["appearances"].as_array().cloned().unwrap_or_default();
+    let appearances = data["appearances"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if appearances.is_empty() {
         let scope = data.pointer("/filters/scope").and_then(Value::as_str);
         let scope_note = scope
@@ -149,7 +161,7 @@ pub fn render_character_appearances(data: &Value) -> String {
         data["name"].as_str().unwrap_or(""),
         data["total"].as_i64().unwrap_or(0)
     )];
-    for ap in &appearances {
+    for ap in appearances {
         let mut tags: Vec<&str> = Vec::new();
         if ap["speaks"].as_bool().unwrap_or(false) {
             tags.push("speaks");
@@ -225,7 +237,10 @@ fn build_speakers_in_event_inner(
         if chapter.event_id != event_id {
             continue;
         }
-        for line in chapter.lines.iter() {
+        for (index, line) in chapter.lines.iter().enumerate() {
+            if index % 64 == 0 {
+                crate::text::cancellation::check()?;
+            }
             if line.line_type == "dialog" {
                 if let Some(role) = line.role {
                     match pos.get(role) {
@@ -256,7 +271,10 @@ fn build_speakers_in_event_inner(
 }
 
 pub fn render_speakers_in_event(data: &Value) -> String {
-    let speakers = data["speakers"].as_array().cloned().unwrap_or_default();
+    let speakers = data["speakers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if speakers.is_empty() {
         return format!(
             "活动 {} 暂无对话发言者数据。",
@@ -268,7 +286,7 @@ pub fn render_speakers_in_event(data: &Value) -> String {
         data["event_id"].as_str().unwrap_or(""),
         data["total"].as_i64().unwrap_or(0)
     )];
-    for sp in &speakers {
+    for sp in speakers {
         parts.push(format!(
             "- {}（{} 句）",
             sp["name"].as_str().unwrap_or(""),

@@ -1,21 +1,21 @@
 //! Operator memoir discovery — port of TS `data/storyMemoir.ts`.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
 
 use super::reader::{CHARDICT, STORY_REVIEW_TABLE};
+use crate::domain::datasets::Datasets;
 use crate::storage::{JsonStore, ZipStore};
 
-/// Chardict cache: like the index, dataset-scoped and keyed by the zip's
-/// stat descriptor (swap → reload once, old map released).
+// At most one pinned archive per view, even if its path is replaced in place.
 struct SharedCharDict {
-    descriptor: String,
+    identity: String,
     data: Arc<Map<String, Value>>,
 }
 
-static CHARDICT_CACHE: OnceLock<Mutex<Option<SharedCharDict>>> = OnceLock::new();
+type CharDictSlot = Mutex<Option<SharedCharDict>>;
 
 fn read_char_dict(store: &ZipStore) -> Result<Map<String, Value>, String> {
     crate::text::cancellation::check()?;
@@ -34,7 +34,8 @@ fn read_char_dict(store: &ZipStore) -> Result<Map<String, Value>, String> {
     }
     crate::text::cancellation::check()?;
     match store.read_json(CHARDICT) {
-        Ok(raw) => Ok(raw.as_object().cloned().unwrap_or_default()),
+        Ok(Value::Object(dict)) => Ok(dict),
+        Ok(_) => Ok(Map::new()),
         Err(error) => {
             crate::text::cancellation::check()?;
             if !error.is_permanent_entry_error() {
@@ -46,46 +47,47 @@ fn read_char_dict(store: &ZipStore) -> Result<Map<String, Value>, String> {
 }
 
 fn load_char_dict_checked(
-    zip_path: &Path,
     store: &ZipStore,
+    datasets: Option<&Datasets>,
 ) -> Result<Arc<Map<String, Value>>, String> {
     crate::text::cancellation::check()?;
     if store.uses_database() {
         return store.cached_object(CHARDICT, || read_char_dict(store));
     }
-    let descriptor = super::search::zip_descriptor(zip_path);
-    if let Some(descriptor) = &descriptor {
-        let guard = CHARDICT_CACHE
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .expect("chardict lock");
-        if let Some(shared) = guard.as_ref() {
-            if &shared.descriptor == descriptor {
-                return Ok(Arc::clone(&shared.data));
-            }
+    let Some(datasets) = datasets else {
+        return read_char_dict(store).map(Arc::new);
+    };
+    let Some(identity) = store.opened_identity()? else {
+        return read_char_dict(store).map(Arc::new);
+    };
+    let slot = datasets.get_or_init_state::<CharDictSlot>("story:chardict");
+    let previous = {
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.as_ref().filter(|v| v.identity == identity) {
+            return Ok(Arc::clone(&hit.data));
         }
-    }
+        guard.as_ref().map(|v| v.identity.clone())
+    };
     let data = Arc::new(read_char_dict(store)?);
-    if let Some(descriptor) = descriptor {
-        let mut guard = CHARDICT_CACHE
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .expect("chardict lock");
-        match guard.as_ref() {
-            Some(shared) if shared.descriptor == descriptor => {}
-            _ => {
-                *guard = Some(SharedCharDict {
-                    descriptor,
-                    data: Arc::clone(&data),
-                });
-            }
+    if !store.is_superseded() {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.as_ref().filter(|v| v.identity == identity) {
+            return Ok(Arc::clone(&hit.data));
+        }
+        // The filesystem probe runs outside the lock. A newer archive may
+        // have published in the meantime, so replace only the observed slot.
+        if guard.as_ref().map(|v| &v.identity) == previous.as_ref() {
+            *guard = Some(SharedCharDict {
+                identity,
+                data: Arc::clone(&data),
+            });
         }
     }
     Ok(data)
 }
 
-pub fn load_char_dict(zip_path: &Path, store: &ZipStore) -> Arc<Map<String, Value>> {
-    load_char_dict_checked(zip_path, store).unwrap_or_default()
+pub fn load_char_dict(_zip_path: &Path, store: &ZipStore) -> Arc<Map<String, Value>> {
+    load_char_dict_checked(store, None).unwrap_or_default()
 }
 
 fn resolve_operator_code(char_dict: &Map<String, Value>, operator_name: &str) -> Option<String> {
@@ -98,15 +100,15 @@ fn resolve_operator_code(char_dict: &Map<String, Value>, operator_name: &str) ->
 /// `buildOperatorMemoirsFromStore`: Err is the thrown message.
 pub fn build_operator_memoirs(zip_path: &Path, operator_name: &str) -> Result<Value, String> {
     let store = ZipStore::new(zip_path);
-    build_operator_memoirs_from_store(&store, operator_name)
+    build_operator_memoirs_from_store(&store, operator_name, None)
 }
 
 pub(crate) fn build_operator_memoirs_from_store(
     store: &ZipStore,
     operator_name: &str,
+    datasets: Option<&Datasets>,
 ) -> Result<Value, String> {
-    let zip_path = store.zip_path();
-    let char_dict = load_char_dict_checked(zip_path, store)?;
+    let char_dict = load_char_dict_checked(store, datasets)?;
     if char_dict.is_empty() {
         return Err("chardict.json 未在 story zip 中找到。".to_string());
     }
@@ -125,12 +127,14 @@ pub(crate) fn build_operator_memoirs_from_store(
     let table = store
         .read_json(STORY_REVIEW_TABLE)
         .map_err(|e| e.to_string())?;
-    let table = table.as_object().cloned().unwrap_or_default();
+    let table = match table {
+        Value::Object(table) => table,
+        _ => Map::new(),
+    };
     let prefix = format!("story_{code}_set_");
-    let mut memoir_events: Vec<String> = table
+    let mut memoir_events: Vec<&String> = table
         .keys()
         .filter(|eid| eid.starts_with(&prefix))
-        .cloned()
         .collect();
     memoir_events.sort_by_key(|eid| {
         eid.rsplit('_')
@@ -147,7 +151,7 @@ pub(crate) fn build_operator_memoirs_from_store(
 
     let mut chapters: Vec<Value> = Vec::new();
     for event_id in memoir_events {
-        let entry = table.get(&event_id).cloned().unwrap_or(json!({}));
+        let entry = &table[event_id];
         let mut datas: Vec<&Value> = entry
             .get("infoUnlockDatas")
             .and_then(Value::as_array)
@@ -193,7 +197,11 @@ pub fn render_operator_memoirs(data: &Value) -> String {
         ),
         format!("共 {} 章密录\n", data["total"].as_i64().unwrap_or(0)),
     ];
-    for ch in data["chapters"].as_array().cloned().unwrap_or_default() {
+    for ch in data["chapters"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
         lines.push(format!(
             "- {} {}（key: {}）",
             ch["story_code"].as_str().unwrap_or(""),
@@ -251,6 +259,55 @@ mod tests {
     }
 
     #[test]
+    fn zip_dictionary_follows_open_file_and_view_generation() {
+        let root = std::env::temp_dir().join(format!("prts-memoir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("story.zip");
+        let replacement = root.join("new.zip");
+        for (file, bytes) in [(&path, br#"{"aa":1}"#), (&replacement, br#"{"bb":1}"#)] {
+            crate::storage::write_zip_entries(file, &[(CHARDICT, bytes)]).unwrap();
+        }
+        let before = std::fs::metadata(&path).unwrap();
+        assert_eq!(before.len(), std::fs::metadata(&replacement).unwrap().len());
+        filetime::set_file_mtime(
+            &replacement,
+            filetime::FileTime::from_last_modification_time(&before),
+        )
+        .unwrap();
+        let ds = Datasets::new();
+        let old = ZipStore::new(&path);
+        let first = std::thread::scope(|scope| {
+            let loads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope
+                        .spawn(|| load_char_dict_checked(&ZipStore::new(&path), Some(&ds)).unwrap())
+                })
+                .collect();
+            let dicts: Vec<_> = loads.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(dicts.iter().all(|dict| Arc::ptr_eq(dict, &dicts[0])));
+            Arc::clone(&dicts[0])
+        });
+        let hit = load_char_dict_checked(&ZipStore::new(&path), Some(&ds)).unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        let next = Datasets::new();
+        let fresh = load_char_dict_checked(&old, Some(&next)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        std::fs::rename(replacement, &path).unwrap();
+        let new = ZipStore::new(&path);
+        let current = load_char_dict_checked(&new, Some(&ds)).unwrap();
+        assert!(current.contains_key("bb"));
+        assert!(load_char_dict_checked(&old, Some(&ds))
+            .unwrap()
+            .contains_key("aa"));
+        assert!(Arc::ptr_eq(
+            &current,
+            &load_char_dict_checked(&new, Some(&ds)).unwrap()
+        ));
+        drop((old, new));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn sqlite_memoirs_follow_the_pinned_generation_after_path_replacement() {
         let root = std::env::temp_dir().join(format!("prts-memoir-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -262,14 +319,14 @@ mod tests {
         std::fs::rename(replacement, &path).unwrap();
 
         // The old reader first loads its dictionary after the path has changed.
-        let memoir = build_operator_memoirs_from_store(&old, "测试干员").unwrap();
+        let memoir = build_operator_memoirs_from_store(&old, "测试干员", None).unwrap();
         assert_eq!(memoir["internal_code"], "old");
         let new = ZipStore::from_database(crate::storage::sqlite::GameDb::open(&path).unwrap());
-        let memoir = build_operator_memoirs_from_store(&new, "测试干员").unwrap();
+        let memoir = build_operator_memoirs_from_store(&new, "测试干员", None).unwrap();
         assert_eq!(memoir["internal_code"], "new");
         assert_eq!(memoir["operator_id"], "char_new");
         assert_eq!(memoir["chapters"][0]["story_key"], "new");
-        let memoir = build_operator_memoirs_from_store(&old, "测试干员").unwrap();
+        let memoir = build_operator_memoirs_from_store(&old, "测试干员", None).unwrap();
         assert_eq!(memoir["internal_code"], "old");
         drop((old, new));
         std::fs::remove_dir_all(root).unwrap();
@@ -289,13 +346,13 @@ mod tests {
             ZipStore::from_database(crate::storage::sqlite::GameDb::open(&db_path).unwrap());
         let token = Arc::new(AtomicBool::new(true));
         let _scope = crate::text::cancellation::Scope::enter(token);
-        assert!(build_operator_memoirs_from_store(&db_store, "测试干员").is_err());
+        assert!(build_operator_memoirs_from_store(&db_store, "测试干员", None).is_err());
         drop(_scope);
-        let memoir = build_operator_memoirs_from_store(&db_store, "测试干员")
+        let memoir = build_operator_memoirs_from_store(&db_store, "测试干员", None)
             .expect("subsequent uncancelled SQLite memoir read must succeed");
         assert_eq!(memoir["internal_code"], "ami");
 
-        // 2) ZIP backend: cancelled cold read must not populate CHARDICT_CACHE with an empty map.
+        // 2) ZIP backend: cancelled cold read must not populate the generation cache with an empty map.
         let zip_path = root.join("story.zip");
         crate::storage::write_zip_entries(
             &zip_path,
@@ -312,11 +369,12 @@ mod tests {
         )
         .unwrap();
         let zip_store = ZipStore::new(&zip_path);
+        let ds = Datasets::new();
         let token = Arc::new(AtomicBool::new(true));
         let _scope = crate::text::cancellation::Scope::enter(token);
-        assert!(build_operator_memoirs_from_store(&zip_store, "测试干员").is_err());
+        assert!(build_operator_memoirs_from_store(&zip_store, "测试干员", Some(&ds)).is_err());
         drop(_scope);
-        let memoir = build_operator_memoirs_from_store(&zip_store, "测试干员")
+        let memoir = build_operator_memoirs_from_store(&zip_store, "测试干员", Some(&ds))
             .expect("subsequent uncancelled ZIP memoir read must succeed");
         assert_eq!(memoir["internal_code"], "ami");
 

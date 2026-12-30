@@ -240,6 +240,7 @@ pub fn list_artworks_local(
         })
         .collect();
 
+    let markdown = render_list(operator_name, &artworks);
     let total = artworks.len();
     let data = json!({
         "operator_name": operator_name,
@@ -247,10 +248,6 @@ pub fn list_artworks_local(
         "total": total,
         "artworks": artworks,
     });
-    let markdown = render_list(
-        operator_name,
-        &data["artworks"].as_array().cloned().unwrap_or_default(),
-    );
     ArtworkOutcome::Structured {
         data,
         markdown,

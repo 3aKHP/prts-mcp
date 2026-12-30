@@ -236,12 +236,8 @@ pub fn list_stages(
     let zones = zone_table(view).ok();
     let zones = zones.as_deref().and_then(Option::as_ref);
 
-    // Object.entries insertion order, then compareIds (UTF-16) ordering.
-    let mut entries: Vec<(&String, &Value)> = stages.iter().collect();
-    entries.sort_by(|a, b| compare_ids(a.0, b.0));
-
-    let filtered: Vec<(&String, &Value)> = entries
-        .into_iter()
+    let mut filtered: Vec<_> = stages
+        .iter()
         .filter(|(_, entry)| {
             if let Some(chapter) = &args.chapter {
                 if get_str(entry, "zoneId") != Some(chapter.as_str()) {
@@ -258,12 +254,10 @@ pub fn list_stages(
         .collect();
 
     let total = filtered.len();
-    // JS Array.slice(offset, offset + limit): indices clamp to [0, len].
-    let start = (args.offset.max(0) as usize).min(total);
-    let end = (args.offset.saturating_add(args.limit).max(0) as usize).min(total);
-    let page = filtered.get(start..end).unwrap_or(&[]);
-
-    let mut stage_rows = Vec::new();
+    let page = super::sorted_page(&mut filtered, args.offset, args.limit, |a, b| {
+        compare_ids(a.0, b.0)
+    });
+    let mut stage_rows = Vec::with_capacity(page.len());
     for (_id, e) in page {
         let type_raw = get_str(e, "stageType").unwrap_or("");
         let zone_id = get_str(e, "zoneId").unwrap_or("");
@@ -314,7 +308,7 @@ pub fn list_stages(
         total,
         args.offset,
         args.limit,
-        &args.chapter.clone().unwrap_or_default(),
+        args.chapter.as_deref().unwrap_or_default(),
         type_filter.as_deref().unwrap_or_default(),
         &payload["stages"],
     );
@@ -434,8 +428,8 @@ pub fn build_stage_info(
     let unlocks = entry
         .get("unlockCondition")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let hard_id = get_str(entry, "hardStagedId").filter(|s| !s.is_empty());
     let level_id = get_str(entry, "levelId").filter(|s| !s.is_empty());
     let six_star_id = get_str(entry, "sixStarStageId").filter(|s| !s.is_empty());
@@ -513,8 +507,8 @@ fn format_drops(view: &DataView, drop_info: &Value) -> String {
     let display = drop_info
         .get("displayRewards")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if display.is_empty() {
         return "（无）".to_string();
     }
@@ -741,7 +735,7 @@ fn stage_search_entry(entry: &Value, stage_id: &str, zones: Option<&Map<String, 
 
 pub fn render_stage_search(data: &Value) -> String {
     let pattern = data["pattern"].as_str().unwrap_or("");
-    let results = data["results"].as_array().cloned().unwrap_or_default();
+    let results = data["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if results.is_empty() {
         return format!("未找到匹配 '{pattern}' 的关卡。");
     }
@@ -749,7 +743,7 @@ pub fn render_stage_search(data: &Value) -> String {
         "# 搜索结果：{pattern}（共 {} 个）",
         data["total"].as_i64().unwrap_or(0)
     )];
-    for entry in &results {
+    for entry in results {
         lines.push(format!(
             "\n## {} [{}] {}（id: {}）",
             entry["name"].as_str().unwrap_or(""),
