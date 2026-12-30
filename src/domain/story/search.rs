@@ -724,8 +724,28 @@ mod tests {
         assert_eq!(chapters[0].event_id, "ev_test");
         assert_eq!(chapters[0].lines.len(), 1);
 
-        // Cancelled build stores partial progress inside `slot`, and dropping the
-        // owning `Datasets` generation releases it cleanly.
+        // Seed a matching nonempty checkpoint for `jobs_full`, then cancel before
+        // completing chapter 2: the checkpoint must be re-persisted into `slot`,
+        // reused on retry, and released when the owning `Datasets` generation drops.
+        {
+            let mut guard = slot.lock().unwrap();
+            let mut completed = std::collections::BTreeMap::new();
+            completed.insert(
+                0,
+                StorySearchChapter {
+                    event_id: "ev_test".into(),
+                    story_key: "ch1".into(),
+                    story_code: "ST-1-CACHED".into(),
+                    story_name: "Chapter 1".into(),
+                    lines: PackedLines::new(Vec::new()),
+                },
+            );
+            *guard = Some(PartialStoryIndex {
+                identity: identity.clone(),
+                manifest: job_manifest(&jobs_full),
+                completed,
+            });
+        }
         let token = Arc::new(AtomicBool::new(true));
         let err = {
             let _scope = cancellation::Scope::enter(Arc::clone(&token));
@@ -733,8 +753,45 @@ mod tests {
         }
         .err()
         .expect("cancelled build should fail");
-        assert!(err.contains("cancelled") || err.contains("timed out") || !err.is_empty());
+        assert!(!err.is_empty());
+        assert!(
+            slot.lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|entry| entry.completed.contains_key(&0)),
+            "interrupted build must retain completed chapter in generation slot"
+        );
+
+        // Retry with cancellation cleared: chapter 0 is reused from the checkpoint
+        // while chapter 1 is loaded from the archive.
         token.store(false, Ordering::Relaxed);
+        let resumed =
+            load_index_chapters(&store, &jobs_full, Some(&identity), Some(&slot)).unwrap();
+        assert_eq!(resumed.len(), 2);
+        assert_eq!(resumed[0].story_code, "ST-1-CACHED");
+        assert_eq!(resumed[1].story_code, "ST-2");
+        assert_eq!(resumed[1].lines.len(), 1);
+
+        // Re-seed an interrupted checkpoint and confirm dropping `Datasets` releases it.
+        {
+            let mut guard = slot.lock().unwrap();
+            let mut completed = std::collections::BTreeMap::new();
+            completed.insert(
+                0,
+                StorySearchChapter {
+                    event_id: "ev_test".into(),
+                    story_key: "ch1".into(),
+                    story_code: "ST-1".into(),
+                    story_name: "Chapter 1".into(),
+                    lines: PackedLines::new(Vec::new()),
+                },
+            );
+            *guard = Some(PartialStoryIndex {
+                identity: identity.clone(),
+                manifest: job_manifest(&jobs_full),
+                completed,
+            });
+        }
         let weak_slot = Arc::downgrade(&slot);
         drop(slot);
         drop(datasets);

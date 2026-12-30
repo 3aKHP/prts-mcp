@@ -239,7 +239,12 @@ pub fn get_enemy_appearances<'a>(
         let levels_path = app.levels_path();
         super::blocking_dispatch_with_snapshot(
             app_clone,
-            |view| super::query_slots_for("get_enemy_appearances", view.database.is_none()),
+            |view| {
+                super::query_slots_for(
+                    "get_enemy_appearances",
+                    !stage_enemy::enemy_appearances_use_sqlite_index(view),
+                )
+            },
             move |view| match stage_enemy::build_enemy_appearances(
                 &view,
                 &levels_path,

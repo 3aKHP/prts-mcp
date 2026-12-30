@@ -163,7 +163,7 @@ pub(crate) async fn blocking_dispatch_with_snapshot(
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let token = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(Arc::clone(&token));
-        let view = {
+        let (view, slots) = {
             let snap_permit = SNAPSHOT_SLOTS
                 .acquire()
                 .await
@@ -174,11 +174,14 @@ pub(crate) async fn blocking_dispatch_with_snapshot(
                 let _snap_permit = snap_permit;
                 let _scope = crate::text::cancellation::Scope::enter(token);
                 crate::text::cancellation::check()?;
-                Ok(app.snapshot())
+                let view = app.snapshot();
+                crate::text::cancellation::check()?;
+                let slots = choose_slots(&view);
+                Ok((view, slots))
             })
             .await
             {
-                Ok(Ok(view)) => view,
+                Ok(Ok(pair)) => pair,
                 Ok(Err(error)) => return DispatchResult::RpcError(-32603, error),
                 Err(error) => {
                     return DispatchResult::RpcError(
@@ -188,7 +191,6 @@ pub(crate) async fn blocking_dispatch_with_snapshot(
                 }
             }
         };
-        let slots = choose_slots(&view);
         let permit = slots.acquire().await.expect("query semaphore remains open");
         tokio::task::spawn_blocking(move || {
             let _permit = permit;

@@ -442,7 +442,13 @@ impl ZipStore {
     }
 
     pub(crate) fn uses_database(&self) -> bool {
-        self.database.is_some() || super::sqlite::is_database(&self.zip_path)
+        self.database.is_some()
+            || self
+                .opened_database
+                .lock()
+                .expect("ZipStore db lock")
+                .is_some()
+            || super::sqlite::is_database(&self.zip_path)
     }
 
     /// SQLite metadata belongs to its admitted generation. ZIP behavior remains
@@ -558,9 +564,6 @@ impl ZipStore {
 
 impl JsonStore for ZipStore {
     fn exists(&self, path: &str) -> Result<bool, StoreError> {
-        if self.database.is_none() && !self.zip_path.is_file() {
-            return Ok(false);
-        }
         let inner = normalize_path(path)?;
         if let Some(db) = self
             .database_handle()
@@ -569,6 +572,9 @@ impl JsonStore for ZipStore {
             return db
                 .exists("story", &inner)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e)));
+        }
+        if !self.zip_path.is_file() {
+            return Ok(false);
         }
         self.with_archive(|archive| Ok(archive.by_name(&inner).is_ok()))
     }
@@ -1013,6 +1019,16 @@ mod tests {
                 conn.execute("INSERT INTO meta VALUES(?1,?2)", [k, v])
                     .unwrap();
             }
+            conn.execute(
+                "INSERT INTO source_blobs VALUES('m',2,?1)",
+                [b"{}".as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sources VALUES('story','zh_CN/gamedata/excel/story_review_table.json','m')",
+                [],
+            )
+            .unwrap();
         };
         write_db(&db_path, "v1");
         let lazy = ZipStore::new(&db_path);
@@ -1021,28 +1037,52 @@ mod tests {
             first_db.metadata("source_version").unwrap().as_deref(),
             Some("v1")
         );
+        let weak_lazy = Arc::downgrade(&first_db);
+        let pinned_db_path = dir.join("pinned.sqlite");
+        write_db(&pinned_db_path, "pinned");
+        let pinned_db = crate::storage::sqlite::GameDb::open(&pinned_db_path).unwrap();
+        let weak_pinned = Arc::downgrade(&pinned_db);
+        let pinned = ZipStore::from_database(pinned_db);
 
-        let pinned = ZipStore::from_database(Arc::clone(&first_db));
-        let replacement = dir.join("story-v2.sqlite");
-        write_db(&replacement, "v2");
-        std::fs::rename(&replacement, &db_path).unwrap();
-
-        // Closing the lazy store drops its cached handle so reopening sees v2.
+        // Closing the lazy store drops its cached handle (portable on Windows too).
         lazy.close();
-        let reopened = lazy.database_handle().unwrap().unwrap();
-        assert_eq!(
-            reopened.metadata("source_version").unwrap().as_deref(),
-            Some("v2")
+        drop(first_db);
+        assert!(
+            weak_lazy.upgrade().is_none(),
+            "lazy opened_database handle must be released by close()"
         );
+
         // Closing a `from_database` store preserves its pinned snapshot.
         pinned.close();
+        assert!(weak_pinned.upgrade().is_some());
         let still_pinned = pinned.database_handle().unwrap().unwrap();
         assert_eq!(
             still_pinned.metadata("source_version").unwrap().as_deref(),
-            Some("v1")
+            Some("pinned")
         );
-        drop(first_db);
-        drop(reopened);
+
+        // On Unix, also verify open-file replacement: before close(), uses_database()
+        // and exists() follow the pinned handle; after close(), reopening sees v2.
+        #[cfg(unix)]
+        {
+            let _kept = lazy.database_handle().unwrap().unwrap();
+            let replacement = dir.join("story-v2.sqlite");
+            write_db(&replacement, "v2");
+            std::fs::rename(&replacement, &db_path).unwrap();
+            assert!(lazy.uses_database());
+            assert!(lazy
+                .exists("zh_CN/gamedata/excel/story_review_table.json")
+                .unwrap());
+            lazy.close();
+            drop(_kept);
+            let reopened = lazy.database_handle().unwrap().unwrap();
+            assert_eq!(
+                reopened.metadata("source_version").unwrap().as_deref(),
+                Some("v2")
+            );
+            drop(reopened);
+        }
+
         drop(still_pinned);
         drop(lazy);
         drop(pinned);

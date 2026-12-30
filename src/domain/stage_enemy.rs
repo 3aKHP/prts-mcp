@@ -316,6 +316,18 @@ fn resolve_enemy_id(view: &DataView, name: &str) -> Result<Option<String>, Strin
 }
 
 /// `buildEnemyAppearances`: Err carries the exact message text.
+/// Single source of truth for whether `get_enemy_appearances` can serve from
+/// the precomputed SQLite index instead of scanning level files.
+pub(crate) fn enemy_appearances_use_sqlite_index(view: &DataView) -> bool {
+    view.database().is_some_and(|db| {
+        db.metadata("appearances_unavailable")
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some("1")
+    })
+}
+
 pub fn build_enemy_appearances(
     view: &DataView,
     levels_path: &Path,
@@ -341,14 +353,10 @@ pub fn build_enemy_appearances(
         }
         Err(message) => return Err(format!("读取敌人出场关卡失败：{message}")),
     };
-    let appearances = if let Some(db) = view.database().filter(|db| {
-        db.metadata("appearances_unavailable")
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some("1")
-    }) {
-        db.enemy_appearances(&enemy_id)
+    let appearances = if enemy_appearances_use_sqlite_index(view) {
+        view.database()
+            .expect("indexed appearances require database")
+            .enemy_appearances(&enemy_id)
             .map_err(|message| format!("读取敌人出场关卡失败：{message}"))?
     } else {
         match enemy_appearance_index(view) {

@@ -557,33 +557,36 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
             .expect("diagnostics semaphore remains open");
         let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _cancel = crate::tools::CancelOnDrop(Arc::clone(&token));
-        let observations = shared.sessions.observations().await;
-        let idle_timeout = shared.sessions.idle_timeout_ms();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+        let app = shared.app.clone();
+        let (view, _permit) = match tokio::task::spawn_blocking(move || {
             let _scope = crate::text::cancellation::Scope::enter(token);
-            if crate::text::cancellation::check().is_err() {
-                return diagnostics_timeout();
-            }
-            let view = shared.app.snapshot();
-            if crate::text::cancellation::check().is_err() {
-                return diagnostics_timeout();
-            }
-            let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
-            let config = shared.app.config();
-            snapshot["data_backend"] = json!({
-                "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
-                "effective": view.effective_backend(),
-                "fallback": config.allow_json_fallback && view.effective_backend() == "json",
-                "fallback_reason": (config.allow_json_fallback && view.database.is_none()).then_some("no_validated_database"),
-            });
-            json_response(StatusCode::OK, snapshot)
+            crate::text::cancellation::check()?;
+            let view = app.snapshot();
+            crate::text::cancellation::check()?;
+            Ok::<_, String>((view, permit))
         })
         .await
-        .unwrap_or_else(|error| {
-            crate::log_err(&format!("Diagnostics worker failed: {error}"));
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        })
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(_)) => return diagnostics_timeout(),
+            Err(error) => {
+                crate::log_err(&format!("Diagnostics worker failed: {error}"));
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+        // Sample session observations right after cold backend resolution so
+        // active-session state, idle ages, and cumulative counters stay aligned.
+        let observations = shared.sessions.observations().await;
+        let idle_timeout = shared.sessions.idle_timeout_ms();
+        let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
+        let config = shared.app.config();
+        snapshot["data_backend"] = json!({
+            "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
+            "effective": view.effective_backend(),
+            "fallback": config.allow_json_fallback && view.effective_backend() == "json",
+            "fallback_reason": (config.allow_json_fallback && view.database.is_none()).then_some("no_validated_database"),
+        });
+        json_response(StatusCode::OK, snapshot)
     })
     .await
     .unwrap_or_else(|_| diagnostics_timeout())
