@@ -153,7 +153,11 @@ impl Datasets {
                 // Only clear global loaded/count diagnostics on genuine load
                 // failures belonging to the current generation.
                 if crate::text::cancellation::check().is_ok() {
-                    crate::diagnostics::record_load_failed_for_generation(name, self.generation);
+                    crate::diagnostics::record_load_failed_for_generation(
+                        name,
+                        self.owner_state_id,
+                        self.generation,
+                    );
                 }
                 return Err(err);
             }
@@ -167,12 +171,17 @@ impl Datasets {
             slot.loaded.store(true, Ordering::Release);
             guard.done = true;
             match metric {
-                Some(count) => {
-                    crate::diagnostics::record_loaded_for_generation(name, count, self.generation)
-                }
-                None => {
-                    crate::diagnostics::record_loaded_absent_for_generation(name, self.generation)
-                }
+                Some(count) => crate::diagnostics::record_loaded_for_generation(
+                    name,
+                    count,
+                    self.owner_state_id,
+                    self.generation,
+                ),
+                None => crate::diagnostics::record_loaded_absent_for_generation(
+                    name,
+                    self.owner_state_id,
+                    self.generation,
+                ),
             }
         }
         slot.ready.notify_all();

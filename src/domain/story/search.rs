@@ -52,11 +52,34 @@ const STORY_INDEX_WAIT_POLL: Duration = Duration::from_millis(20);
 #[derive(Default)]
 struct SharedIndex {
     current: Option<(String, Arc<StorySearchIndex>)>,
-    owner_state_id: u64,
-    owner_generation: u64,
+    /// Per-`DataState` high-water generation marks so independent `DataState`
+    /// instances hitting the shared index cannot erase another lineage's
+    /// generation monotonicity guard.
+    lineage_watermarks: std::collections::HashMap<u64, u64>,
     builds: u64,
     building: bool,
     building_identity: Option<String>,
+}
+
+impl SharedIndex {
+    fn is_stale_lineage(&self, lineage: Option<(u64, u64)>) -> bool {
+        lineage.is_some_and(|(state_id, gen)| {
+            state_id != 0
+                && self
+                    .lineage_watermarks
+                    .get(&state_id)
+                    .is_some_and(|&watermark| gen < watermark)
+        })
+    }
+
+    fn record_lineage(&mut self, lineage: Option<(u64, u64)>) {
+        if let Some((state_id, gen)) = lineage {
+            if state_id != 0 {
+                let entry = self.lineage_watermarks.entry(state_id).or_insert(0);
+                *entry = (*entry).max(gen);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -167,16 +190,7 @@ pub(crate) fn story_search_index_with_datasets(
                     .then(|| Arc::clone(index))
             });
             if let Some(index) = hit {
-                if let Some((state_id, gen)) = snapshot_lineage {
-                    if state_id != 0 {
-                        if guard.owner_state_id == state_id {
-                            guard.owner_generation = guard.owner_generation.max(gen);
-                        } else {
-                            guard.owner_state_id = state_id;
-                            guard.owner_generation = gen;
-                        }
-                    }
-                }
+                guard.record_lineage(snapshot_lineage);
                 crate::diagnostics::record_hit(SLOT);
                 crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
                 return Ok(index);
@@ -199,9 +213,7 @@ pub(crate) fn story_search_index_with_datasets(
             // overwrite a newer generation's index. Independent DataState
             // instances keep separate lineages so they do not suppress each
             // other's index caching or resumable checkpoints.
-            if snapshot_lineage.is_some_and(|(state_id, gen)| {
-                state_id != 0 && guard.owner_state_id == state_id && gen < guard.owner_generation
-            }) {
+            if guard.is_stale_lineage(snapshot_lineage) {
                 build_superseded = true;
             }
             if build_superseded {
@@ -248,26 +260,15 @@ pub(crate) fn story_search_index_with_datasets(
         let mut guard = cache.state.lock().expect("story index lock");
         cancellation::check()?;
         // Recheck lineage under the eviction lock in case a newer generation
-        // hit the cache and advanced `owner_generation` during the unlocked
+        // hit the cache and advanced its watermark during the unlocked
         // filesystem supersession probe above.
-        if snapshot_lineage.is_some_and(|(state_id, gen)| {
-            state_id != 0 && guard.owner_state_id == state_id && gen < guard.owner_generation
-        }) {
+        if guard.is_stale_lineage(snapshot_lineage) {
             superseded_before_evict = true;
         } else {
             // Reserve the newer lineage watermark BEFORE starting interruptible
             // work so a delayed older-generation reader cannot publish an
             // obsolete index if this rebuild is interrupted and resumes later.
-            if let Some((state_id, gen)) = snapshot_lineage {
-                if state_id != 0 {
-                    if guard.owner_state_id == state_id {
-                        guard.owner_generation = guard.owner_generation.max(gen);
-                    } else {
-                        guard.owner_state_id = state_id;
-                        guard.owner_generation = gen;
-                    }
-                }
-            }
+            guard.record_lineage(snapshot_lineage);
             // Evict any obsolete generation's index before starting a
             // potentially interrupted rebuild so we never retain both an old
             // complete index and a new partial checkpoint simultaneously, and
@@ -296,23 +297,9 @@ pub(crate) fn story_search_index_with_datasets(
     {
         let mut guard = cache.state.lock().expect("story index lock");
         guard.builds += 1;
-        let stale_generation = snapshot_lineage.is_some_and(|(state_id, gen)| {
-            state_id != 0 && guard.owner_state_id == state_id && gen < guard.owner_generation
-        });
+        let stale_generation = guard.is_stale_lineage(snapshot_lineage);
         if !superseded_after && !stale_generation {
-            if let Some((state_id, gen)) = snapshot_lineage {
-                if state_id != 0 {
-                    if guard.owner_state_id == state_id {
-                        guard.owner_generation = guard.owner_generation.max(gen);
-                    } else {
-                        guard.owner_state_id = state_id;
-                        guard.owner_generation = gen;
-                    }
-                }
-            } else {
-                guard.owner_state_id = 0;
-                guard.owner_generation = 0;
-            }
+            guard.record_lineage(snapshot_lineage);
             crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
             guard.current = Some((identity_key, Arc::clone(&index)));
         }
@@ -1315,8 +1302,20 @@ mod tests {
             guard.current.is_none(),
             "delayed generation-1 reader must not publish an obsolete index after generation-2 reserved ownership"
         );
-        assert_eq!(guard.owner_state_id, 888);
-        assert_eq!(guard.owner_generation, 2);
+        assert_eq!(guard.lineage_watermarks.get(&888), Some(&2));
+        drop(guard);
+
+        // An independent DataState hitting archive A must NOT clear state 888's
+        // watermark (so a delayed gen 1 of state 888 still cannot evict A).
+        let other = Datasets::with_lineage(999, 1);
+        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&other)).unwrap();
+        assert!(story_search_index_with_datasets(&zip_b, &store_b, Some(&gen1)).is_err());
+        let guard = cache().state.lock().unwrap();
+        assert!(
+            guard.current.is_some(),
+            "delayed reader from state 888 must not evict shared index after unrelated state 999 hit"
+        );
+        assert_eq!(guard.lineage_watermarks.get(&888), Some(&2));
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }

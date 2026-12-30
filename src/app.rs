@@ -292,7 +292,7 @@ impl DataState {
             });
             cache.epoch = cache.epoch.wrapping_add(1);
             if replaced.is_some() {
-                crate::diagnostics::advance_activation_generation(generation);
+                crate::diagnostics::advance_activation_generation(self.state_id, generation);
             }
             let entry = cache.entry.as_ref().expect("snapshot slot installed");
             break (Arc::clone(&entry.view), entry.generation, replaced);
@@ -320,7 +320,7 @@ impl DataState {
         cache.epoch = cache.epoch.wrapping_add(1);
         if previous.is_some() {
             let generation = crate::diagnostics::next_cache_generation();
-            crate::diagnostics::advance_activation_generation(generation);
+            crate::diagnostics::advance_activation_generation(self.state_id, generation);
         }
     }
 

@@ -289,6 +289,7 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     }
                     Ok(true) => {}
                 }
+                crate::text::cancellation::check()?;
                 // Reverse lookup only counts wave actions. Map tiles, routes,
                 // and enemy attribute overrides are used by other tools, not
                 // by this index, and need not become temporary Value trees.
