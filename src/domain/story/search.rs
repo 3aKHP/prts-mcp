@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use super::packed_lines::PackedLines;
 use super::reader::{
     format_line_parts, is_memoir_event, load_event_table_for_index, py_repr, read_story_for_index,
+    StoryReadError,
 };
 use crate::domain::datasets::Datasets;
 use crate::domain::view::DataView;
@@ -473,21 +474,31 @@ fn load_index_chapters(
     });
     results.sort_unstable_by_key(|(ordinal, _)| *ordinal);
     let mut first_error: Option<String> = None;
+    let mut has_permanent_error = false;
     for (ordinal, result) in results {
         match result {
             Ok(maybe_chapter) => {
                 completed_map.insert(ordinal, maybe_chapter);
             }
-            Err(message) => {
+            Err(StoryReadError::Permanent(message)) => {
+                has_permanent_error = true;
+                if first_error.is_none() {
+                    first_error = Some(message);
+                }
+            }
+            Err(StoryReadError::Retryable(message)) => {
                 if first_error.is_none() {
                     first_error = Some(message);
                 }
             }
         }
     }
-    // Preserve parsed chapters and deterministic skips across either timeout
+    // Preserve parsed chapters and deterministic skips across timeout
     // cancellation or retryable I/O errors, keyed to the opened archive
     // identity and job manifest inside the owning generation's `Datasets`.
+    // Never retain partial checkpoints after permanent archive integrity
+    // failures (bad CRC, damaged header, oversized entry) since retrying the
+    // same immutable archive cannot succeed.
     let save_partial =
         |completed_map: std::collections::BTreeMap<usize, Option<StorySearchChapter>>| {
             if store.is_superseded() {
@@ -503,6 +514,12 @@ fn load_index_chapters(
                 }
             }
         };
+    if has_permanent_error {
+        if let Some(slot) = partial_slot {
+            *slot.lock().expect("partial story index lock") = None;
+        }
+        return Err(first_error.expect("permanent error message present"));
+    }
     if let Err(error) = cancellation::check() {
         save_partial(completed_map);
         return Err(error);
@@ -1281,6 +1298,76 @@ mod tests {
         assert_eq!(guard.owner_state_id, 888);
         assert_eq!(guard.owner_generation, 2);
         drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_chapter_zip_header_propagates_and_does_not_retain_partial_checkpoint() {
+        let _test_guard = STORY_INDEX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("prts-damaged-chapter-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("story.zip");
+
+        let mut buf = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut cursor = std::io::Cursor::new(&mut buf);
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer
+                .start_file("zh_CN/gamedata/excel/story_review_table.json", stored)
+                .unwrap();
+            writer
+                .write_all(
+                    br#"{"ev1":{"entryType":"ACTIVITY","infoUnlockDatas":[{"storyTxt":"ev/ok","storyCode":"S-1","storyName":"OK"},{"storyTxt":"ev/bad","storyCode":"S-2","storyName":"Bad"}]}}"#,
+                )
+                .unwrap();
+            writer
+                .start_file("zh_CN/gamedata/story/ev/ok.json", stored)
+                .unwrap();
+            writer
+                .write_all(br#"{"storyCode":"S-1","storyName":"OK","storyList":[]}"#)
+                .unwrap();
+            writer
+                .start_file("zh_CN/gamedata/story/ev/bad.json", stored)
+                .unwrap();
+            writer
+                .write_all(br#"{"storyCode":"S-2","storyName":"Bad","storyList":[]}"#)
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        // Corrupt the local file header signature ("PK\x03\x04") of `ev/bad.json`
+        // so `archive.by_name()` fails with `ZipError::InvalidArchive`.
+        let needle = b"zh_CN/gamedata/story/ev/bad.json";
+        let name_pos = buf
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("local header filename");
+        let lfh_pos = name_pos - 30;
+        assert_eq!(&buf[lfh_pos..lfh_pos + 4], b"PK\x03\x04");
+        buf[lfh_pos] = b'X';
+        std::fs::write(&zip_path, &buf).unwrap();
+
+        let store = ZipStore::new(&zip_path);
+        let datasets = Datasets::new();
+        assert!(
+            story_search_index_with_datasets(&zip_path, &store, Some(&datasets)).is_err(),
+            "damaged chapter local header must propagate instead of silently omitting the chapter"
+        );
+        let slot =
+            datasets.get_or_init_state::<PartialStoryIndexSlot>("story_search:partial_index");
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "permanent archive integrity error must not retain a partial story checkpoint"
+        );
+        assert!(
+            super::super::reader::read_activity_from_store(&store, "ev1", true, None, 10).is_err(),
+            "read_activity must propagate damaged chapter header errors"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

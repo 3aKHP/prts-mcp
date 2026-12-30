@@ -661,25 +661,44 @@ fn is_skippable_story_chapter_error(err: &crate::storage::StoreError) -> bool {
     )
 }
 
+/// Typed failure classification for `read_story_for_index`: permanent archive
+/// integrity errors (bad CRC, damaged ZIP header, corrupt deflate, oversized
+/// entry) propagate without retaining partial checkpoints in `Datasets`, while
+/// transient storage errors remain retryable with checkpoint preservation.
+pub(crate) enum StoryReadError {
+    Permanent(String),
+    Retryable(String),
+}
+
+impl StoryReadError {
+    fn from_store(err: crate::storage::StoreError) -> Self {
+        if err.is_permanent_entry_error() {
+            Self::Permanent(err.to_string())
+        } else {
+            Self::Retryable(err.to_string())
+        }
+    }
+}
+
 /// Typed chapter reader for story-index building: confirmed missing entries,
 /// invalid chapter references, and malformed JSON return `Ok(None)`
 /// (deterministic skip), while archive integrity failures and transient I/O
-/// errors propagate as `Err(message)`.
+/// errors propagate with typed retryability.
 pub(crate) fn read_story_for_index(
     store: &ZipStore,
     story_key: &str,
-) -> Result<Option<StoryChapter>, String> {
+) -> Result<Option<StoryChapter>, StoryReadError> {
     let inner_path = story_zip_path(story_key);
     match store.exists(&inner_path) {
         Ok(false) => return Ok(None),
         Err(err) if is_skippable_story_chapter_error(&err) => return Ok(None),
-        Err(err) => return Err(err.to_string()),
+        Err(err) => return Err(StoryReadError::from_store(err)),
         Ok(true) => {}
     }
     let raw = match store.read_json(&inner_path) {
         Ok(raw) => raw,
         Err(err) if is_skippable_story_chapter_error(&err) => return Ok(None),
-        Err(err) => return Err(err.to_string()),
+        Err(err) => return Err(StoryReadError::from_store(err)),
     };
     let lines = parse_story_list(raw.get("storyList").unwrap_or(&Value::Null), true);
     Ok(Some(StoryChapter {

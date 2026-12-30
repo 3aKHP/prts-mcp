@@ -208,10 +208,16 @@ struct CachedView {
 
 static DATA_STATE_ID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[derive(Default)]
+struct DataStateCache {
+    entry: Option<CachedView>,
+    epoch: u64,
+}
+
 pub struct DataState {
     state_id: u64,
     config: Arc<RuntimeConfig>,
-    cache: Mutex<Option<CachedView>>,
+    cache: Mutex<DataStateCache>,
 }
 
 impl DataState {
@@ -219,7 +225,7 @@ impl DataState {
         Self {
             state_id: DATA_STATE_ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             config,
-            cache: Mutex::new(None),
+            cache: Mutex::new(DataStateCache::default()),
         }
     }
 
@@ -259,39 +265,38 @@ impl DataState {
     }
 
     fn snapshot_resolved(&self, cancellable: bool) -> Result<Arc<DataView>, String> {
-        let signature = activation_signature(&self.config);
-        // Recheck cancellation after filesystem signature probes BEFORE
-        // mutating `self.cache` so an expired request never evicts an existing
-        // snapshot or installs an uninitialized replacement slot.
-        if cancellable {
-            crate::text::cancellation::check()?;
-        }
         // Share a single cold open per signature. Hashing and dropping an old
-        // generation happen outside the cache lock. Reserve the diagnostic
-        // generation ID in activation order when installing the slot so slower
-        // cold opens finishing out of order never outrank newer snapshots.
-        let mut cache = self.cache.lock().expect("DataState lock");
-        let previous = if cache
-            .as_ref()
-            .is_none_or(|entry| entry.signature != signature)
-        {
+        // generation happen outside the cache lock. Validate the cache epoch
+        // before installing a replacement slot so a paused stale signature
+        // probe never evicts a newer activation slot installed while it probed.
+        let (slot, generation, previous) = loop {
+            let observed_epoch = self.cache.lock().expect("DataState lock").epoch;
+            let signature = activation_signature(&self.config);
+            if cancellable {
+                crate::text::cancellation::check()?;
+            }
+            let mut cache = self.cache.lock().expect("DataState lock");
+            if let Some(entry) = cache.entry.as_ref() {
+                if entry.signature == signature {
+                    break (Arc::clone(&entry.view), entry.generation, None);
+                }
+            }
+            if cache.epoch != observed_epoch {
+                continue;
+            }
             let generation = crate::diagnostics::next_cache_generation();
-            let replaced = cache.replace(CachedView {
+            let replaced = cache.entry.replace(CachedView {
                 signature,
                 generation,
                 view: Arc::default(),
             });
+            cache.epoch = cache.epoch.wrapping_add(1);
             if replaced.is_some() {
                 crate::diagnostics::advance_activation_generation(generation);
             }
-            replaced
-        } else {
-            None
+            let entry = cache.entry.as_ref().expect("snapshot slot installed");
+            break (Arc::clone(&entry.view), entry.generation, replaced);
         };
-        let entry = cache.as_ref().expect("snapshot slot installed");
-        let slot = Arc::clone(&entry.view);
-        let generation = entry.generation;
-        drop(cache);
         let resolved = slot.get_or_init(cancellable, || {
             let view = Arc::new(resolve_view(&self.config).with_lineage(self.state_id, generation));
             crate::log_info(&format!(
@@ -310,7 +315,9 @@ impl DataState {
 
     /// Test/refresh hook: force the next snapshot to re-resolve.
     pub fn invalidate(&self) {
-        let _previous = self.cache.lock().expect("DataState lock").take();
+        let mut cache = self.cache.lock().expect("DataState lock");
+        let _previous = cache.entry.take();
+        cache.epoch = cache.epoch.wrapping_add(1);
     }
 
     pub fn config(&self) -> &Arc<RuntimeConfig> {

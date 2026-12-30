@@ -240,10 +240,10 @@ impl ZipDirectoryBackend {
                         StoreError::ZipEntryNotFound(display_path.to_string())
                     }
                     zip::result::ZipError::Io(err) => StoreError::Io(err),
-                    other => StoreError::BadJson {
-                        path: display_path.to_string(),
-                        message: other.to_string(),
-                    },
+                    other => StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        other.to_string(),
+                    )),
                 })?;
             bytes.reserve(entry.size().min(max_bytes).min(16 * 1024 * 1024) as usize);
             let mut limited = entry.take(max_bytes.saturating_add(1));
@@ -683,10 +683,10 @@ impl JsonStore for ZipStore {
             Ok(_) => Ok(true),
             Err(zip::result::ZipError::FileNotFound) => Ok(false),
             Err(zip::result::ZipError::Io(err)) => Err(StoreError::Io(err)),
-            Err(other) => Err(StoreError::BadJson {
-                path: path.to_string(),
-                message: other.to_string(),
-            }),
+            Err(other) => Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                other.to_string(),
+            ))),
         })
     }
 
@@ -717,10 +717,10 @@ impl JsonStore for ZipStore {
                     StoreError::ZipEntryNotFound(path.to_string())
                 }
                 zip::result::ZipError::Io(err) => StoreError::Io(err),
-                other => StoreError::BadJson {
-                    path: path.to_string(),
-                    message: other.to_string(),
-                },
+                other => StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    other.to_string(),
+                )),
             })?;
             let mut bytes = Vec::new();
             Self::copy_entry(entry, &mut bytes)?;
