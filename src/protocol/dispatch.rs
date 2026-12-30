@@ -22,6 +22,7 @@ use crate::tools::{AppHandle, DispatchResult, ToolEntry};
 #[derive(Default, Clone)]
 pub struct ConnectionState {
     pub legacy_initialized: bool,
+    pub legacy_pinned: bool,
     pub modern_established: bool,
     /// True once a non-discovery modern request pins the stdio connection to
     /// the modern codec; `server/discover` probes stay in the probe phase so
@@ -250,7 +251,19 @@ async fn handle_legacy_message(
                     status_hint: StatusHint::BadRequest,
                 };
             }
+            if !is_valid_legacy_initialize(message) {
+                return Dispatched {
+                    outcome: WireOutcome::Response(jsonrpc::error(
+                        id,
+                        -32602,
+                        "Invalid params",
+                        None,
+                    )),
+                    status_hint: StatusHint::BadRequest,
+                };
+            }
             state.legacy_initialized = true;
+            state.legacy_pinned = true;
             let requested = params
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(|v| v.as_str())
@@ -522,17 +535,16 @@ pub async fn handle_stdio_message(
         if jsonrpc::is_notification(message) {
             return None;
         }
-        // SDK 2.0.0 intercepts `subscriptions/listen` before ordinary method
-        // resolution and validates its modern envelope & revision.
-        if jsonrpc::method_of(message) == Some("subscriptions/listen") {
-            if let Err(error) = validate_modern_request(message, None) {
-                return Some(error);
-            }
-        } else if jsonrpc::has_modern_envelope(message) {
-            if !matches!(
-                jsonrpc::method_of(message),
-                Some("server/discover" | "tools/list" | "tools/call")
-            ) {
+        // SDK 2.0.0: on a pinned modern stdio connection, `subscriptions/listen`
+        // and supported modern methods (`server/discover`, `tools/list`,
+        // `tools/call`) always validate the required modern envelope (even when
+        // `_meta` is absent), while unsupported methods (`ping`, etc.) resolve
+        // to `-32601` before optional envelope checks.
+        match jsonrpc::method_of(message) {
+            Some("subscriptions/listen") => {
+                if let Err(error) = validate_modern_request(message, None) {
+                    return Some(error);
+                }
                 return Some(jsonrpc::error(
                     jsonrpc::request_id(message),
                     -32601,
@@ -540,8 +552,18 @@ pub async fn handle_stdio_message(
                     None,
                 ));
             }
-            if let Err(error) = validate_modern_request(message, None) {
-                return Some(error);
+            Some("server/discover" | "tools/list" | "tools/call") => {
+                if let Err(error) = validate_modern_request(message, None) {
+                    return Some(error);
+                }
+            }
+            _ => {
+                return Some(jsonrpc::error(
+                    jsonrpc::request_id(message),
+                    -32601,
+                    "Method not found",
+                    None,
+                ));
             }
         }
         let dispatched = handle_modern_message(message, channel, app, tools).await;
@@ -551,7 +573,7 @@ pub async fn handle_stdio_message(
         };
     }
     // Pinned legacy connection (`state.phase === "pinned"` && `era === "legacy"`).
-    if state.legacy_initialized {
+    if state.legacy_pinned || state.legacy_initialized {
         if jsonrpc::is_notification(message) {
             return None;
         }
@@ -592,8 +614,10 @@ pub async fn handle_stdio_message(
             WireOutcome::Accepted => None,
         };
     }
-    // Legacy message during opening or probe discards any probe and falls back to legacy.
+    // Legacy message during opening or probe discards any probe and pins legacy
+    // (including for notifications or non-initialize requests like bare `ping`).
     state.modern_established = false;
+    state.legacy_pinned = true;
     if jsonrpc::is_notification(message) {
         return None;
     }
@@ -999,6 +1023,7 @@ mod tests {
         let app = AppHandle::from_config(&crate::config::RuntimeConfig::from_lookup(|_| None));
         let mut state = ConnectionState {
             legacy_initialized: true,
+            legacy_pinned: true,
             modern_established: false,
             modern_pinned: false,
         };
@@ -1219,6 +1244,89 @@ mod tests {
         .unwrap();
         assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
         assert!(probe_state.legacy_initialized);
+        assert!(probe_state.legacy_pinned);
         assert!(!probe_state.modern_established);
+
+        // Pinned modern stdio requires an envelope on `tools/call` even when `_meta` is absent.
+        let tools = vec![ToolEntry {
+            name: "test",
+            declaration: json!({}),
+            dispatch: |_, _| panic!("bare tools/call on pinned modern stdio must not execute"),
+        }];
+        let bare_call = json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": { "name": "test", "arguments": {} }
+        });
+        let reply =
+            handle_stdio_message(&mut state, &bare_call, OutputChannel::Content, &app, &tools)
+                .await
+                .unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+
+        // After `server/discover` -> bare `ping`, stdio pins legacy so a
+        // subsequent modern `tools/list` returns legacy shape and a later
+        // legacy `initialize` succeeds (after rejecting an incomplete one).
+        let mut fallback_state = ConnectionState::default();
+        let _ = handle_stdio_message(
+            &mut fallback_state,
+            &discover,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        let bare_ping = json!({"jsonrpc": "2.0", "id": 30, "method": "ping"});
+        let pong = handle_stdio_message(
+            &mut fallback_state,
+            &bare_ping,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(pong["result"], json!({}));
+        assert!(fallback_state.legacy_pinned);
+        let listed = handle_stdio_message(
+            &mut fallback_state,
+            &modern_list,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(listed["result"].get("_meta").is_none());
+        let bad_init = json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "initialize",
+            "params": { "_meta": { ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION } }
+        });
+        let err = handle_stdio_message(
+            &mut fallback_state,
+            &bad_init,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(err["error"]["code"], -32602);
+        assert!(!fallback_state.legacy_initialized);
+        let ok_init = handle_stdio_message(
+            &mut fallback_state,
+            &legacy_fallback,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_init["result"]["protocolVersion"], "2025-03-26");
+        assert!(fallback_state.legacy_initialized);
     }
 }

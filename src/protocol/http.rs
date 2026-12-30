@@ -1013,10 +1013,12 @@ async fn handle_legacy_post(
             return json_response(StatusCode::BAD_REQUEST, error);
         }
     }
-    // Only a schema-valid legacy `initialize` request (with valid `id` and
-    // `params.{protocolVersion,capabilities,clientInfo}`) may open a fresh
-    // session; partial/malformed initialize frames must never allocate sessions.
-    let is_init = dispatch::is_valid_legacy_initialize(&body);
+    // Separate method-based stale-session recovery from schema-based session
+    // allocation so malformed `initialize` frames receive 400/-32000 (never
+    // 404/-32002) with or without a stale session ID and never allocate sessions.
+    let is_init_method =
+        jsonrpc::method_of(&body) == Some("initialize") && !jsonrpc::is_notification(&body);
+    let is_valid_init = dispatch::is_valid_legacy_initialize(&body);
     if let Some(session_id) = session_header {
         if let Some((state, channel)) = shared.sessions.touch(&session_id).await {
             // SDK 2.0.0 legacy session `validateProtocolVersion`: reject a
@@ -1031,15 +1033,18 @@ async fn handle_legacy_post(
             }
             return dispatch_session(&shared, &session_id, state, channel, &body).await;
         }
-        // Unknown session: initialize may recover with a fresh session.
-        if !is_init {
+        // Unknown session: initialize may recover with a fresh session if schema-valid.
+        if !is_init_method {
             crate::log_info(&format!("Session {session_id} not found; returning 404."));
             return session_lost(jsonrpc::request_id(&body));
+        }
+        if !is_valid_init {
+            return not_initialized();
         }
         crate::log_info(&format!(
             "Session {session_id} not found; allowing re-initialization."
         ));
-    } else if !is_init {
+    } else if !is_valid_init {
         return not_initialized();
     }
     let channel = resolve_channel(&query, &headers, shared.env_channel);
@@ -2258,6 +2263,13 @@ mod tests {
             }
         });
         let response = post(&shared, post_headers(), &partial_meta_init).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32000);
+        // Same incomplete initialize with a stale session ID must also return
+        // 400/-32000 (not 404/-32002) and allocate no session.
+        let mut stale_headers = post_headers();
+        stale_headers.insert("mcp-session-id", "stale-session-id".parse().unwrap());
+        let response = post(&shared, stale_headers, &partial_meta_init).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(read_json(response).await["error"]["code"], -32000);
 
