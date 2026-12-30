@@ -4,6 +4,7 @@
 mod envelope;
 
 use envelope::validate_modern_envelope;
+pub(super) use envelope::validate_request_id;
 use serde_json::{json, Value};
 
 use super::jsonrpc;
@@ -625,6 +626,48 @@ mod tests {
                 format!("{field}{suffix}")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_modern_ids_cannot_dispatch_or_establish_stdio() {
+        let app = AppHandle::from_config(&crate::config::RuntimeConfig::from_lookup(|_| None));
+        let mut state = ConnectionState::default();
+        let tools = [ToolEntry {
+            name: "test",
+            declaration: json!({}),
+            dispatch: |_, _| panic!("invalid id invoked a tool"),
+        }];
+        let mut call = request(json!({
+            ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+            ENVELOPE_CLIENT_CAPABILITIES: {}
+        }));
+        call["method"] = json!("tools/call");
+        call["params"]["name"] = json!("test");
+        for id in [
+            Value::Null,
+            json!(true),
+            json!([]),
+            json!({}),
+            json!(1.5),
+            json!(9_007_199_254_740_992_i64),
+            json!(-9_007_199_254_740_992_i64),
+        ] {
+            call["id"] = id;
+            let reply =
+                handle_stdio_message(&mut state, &call, OutputChannel::Content, &app, &tools)
+                    .await
+                    .unwrap();
+            assert_eq!(reply["error"]["code"], -32600);
+            if !call["id"].is_number() {
+                assert_eq!(reply["id"], Value::Null);
+            }
+            assert!(!state.modern_established);
+        }
+        let init = json!({"jsonrpc":"2.0","id":8,"method":"initialize","params":{"protocolVersion":"2025-03-26"}});
+        let reply = handle_stdio_message(&mut state, &init, OutputChannel::Content, &app, &tools)
+            .await
+            .unwrap();
+        assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
     }
 
     #[tokio::test]

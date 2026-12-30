@@ -710,7 +710,10 @@ async fn mcp_endpoint_inner(
 
 /// Routing fields are single values. Also reject duplicates already joined
 /// by an intermediary instead of silently using the first interpretation.
-fn routing_headers(headers: &HeaderMap) -> Result<dispatch::ModernHeaders<'_>, &'static str> {
+fn modern_routing_headers(
+    headers: &HeaderMap,
+    has_envelope: bool,
+) -> Result<Option<dispatch::ModernHeaders<'_>>, &'static str> {
     let single = |name: &'static str| {
         let mut values = headers.get_all(name).iter();
         let Some(first) = values.next() else {
@@ -722,11 +725,16 @@ fn routing_headers(headers: &HeaderMap) -> Result<dispatch::ModernHeaders<'_>, &
         }
         Ok(Some(value))
     };
-    Ok(dispatch::ModernHeaders {
-        version: single("mcp-protocol-version")?,
+    let version = single("mcp-protocol-version")?;
+    // Mcp-Method and Mcp-Name have no routing meaning in the legacy era.
+    if !has_envelope && version.is_none_or(|v| v < super::MODERN_PROTOCOL_VERSION) {
+        return Ok(None);
+    }
+    Ok(Some(dispatch::ModernHeaders {
+        version,
         method: single("mcp-method")?,
         name: single("mcp-name")?,
-    })
+    }))
 }
 
 async fn handle_post(
@@ -742,8 +750,11 @@ async fn handle_post(
     {
         return batch_error("Invalid Request: batch length exceeds limit");
     }
-    let routing = match routing_headers(&headers) {
-        Ok(routing) => routing,
+    let messages = messages_of(&body);
+    let any_envelope = messages.iter().any(jsonrpc::has_modern_envelope);
+    let routing = match modern_routing_headers(&headers, any_envelope) {
+        Ok(Some(routing)) => routing,
+        Ok(None) => return handle_legacy_post(shared, body, session_header, query, headers).await,
         Err(name) => {
             return transport_error(
                 StatusCode::BAD_REQUEST,
@@ -754,32 +765,15 @@ async fn handle_post(
         }
     };
 
-    // Era classification (wire: era-boundary + supplemental probes).
-    let messages = messages_of(&body);
-    let any_envelope = messages
-        .iter()
-        .any(|m| m.is_object() && jsonrpc::has_modern_envelope(m));
-    // The frozen SDK classifies revisions before 2026-07-28 as legacy,
-    // including clients that send MCP-Protocol-Version on every request.
-    // Mcp-Method alone does not claim a modern protocol revision.
-    let modern_version = routing
+    let notifications_only =
+        !messages.is_empty() && messages.iter().all(dispatch::is_http_notification);
+    if let Some(version) = routing
         .version
-        .filter(|&v| v >= super::MODERN_PROTOCOL_VERSION);
-    if any_envelope
-        || (modern_version.is_some()
-            && !messages.is_empty()
-            && messages.iter().all(dispatch::is_http_notification))
+        .filter(|_| !any_envelope && !notifications_only)
     {
-        // Only batches with no routing headers retain headerless dispatch.
-        let headerless_batch = body.is_array()
-            && routing.version.is_none()
-            && routing.method.is_none()
-            && routing.name.is_none();
-        let modern_headers = (!headerless_batch).then_some(&routing);
-        let channel = resolve_channel(&query, &headers, shared.env_channel);
-        return handle_modern(shared, &body, channel, modern_headers).await;
-    }
-    if let Some(version) = modern_version {
+        if let Err(error) = dispatch::validate_request_id(&body) {
+            return json_response(StatusCode::BAD_REQUEST, error);
+        }
         // A modern revision cannot fall back to legacy. Distinguish a missing
         // metadata object from an object missing specific reserved fields.
         let missing = match body.pointer("/params/_meta").and_then(Value::as_object) {
@@ -802,7 +796,19 @@ async fn handle_post(
             ),
         );
     }
-    handle_legacy_post(shared, body, session_header, query, headers).await
+    // Only batches with no routing headers retain headerless dispatch.
+    let headerless_batch = body.is_array()
+        && routing.version.is_none()
+        && routing.method.is_none()
+        && routing.name.is_none();
+    let channel = resolve_channel(&query, &headers, shared.env_channel);
+    handle_modern(
+        shared,
+        &body,
+        channel,
+        (!headerless_batch).then_some(&routing),
+    )
+    .await
 }
 
 async fn handle_get(
@@ -1479,6 +1485,89 @@ mod tests {
         let response = post(&shared, headers, &call).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(read_json(response).await["error"]["code"], -32020);
+    }
+
+    #[tokio::test]
+    async fn legacy_requests_ignore_modern_method_and_name_headers() {
+        let shared = shared();
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}});
+        for version in [None, Some("2025-03-26")] {
+            let mut headers = post_headers();
+            if let Some(version) = version {
+                headers.insert("mcp-protocol-version", version.parse().unwrap());
+            }
+            headers.insert("mcp-name", header::HeaderValue::from_static(""));
+            let response = post(&shared, headers.clone(), &init).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            headers.insert(
+                "mcp-session-id",
+                response.headers()["mcp-session-id"].clone(),
+            );
+            headers.append("mcp-name", "unrelated".parse().unwrap());
+            headers.insert("mcp-method", "other,method".parse().unwrap());
+            let ping = json!({"jsonrpc":"2.0","id":2,"method":"ping"});
+            let response = post(&shared, headers, &ping).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/event-stream"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn modern_request_ids_require_strings_or_safe_integers() {
+        let shared = shared();
+        let mut headers = post_headers();
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        headers.insert("mcp-method", "tools/list".parse().unwrap());
+        let mut body = modern_list();
+        for id in [
+            json!(""),
+            json!("1"),
+            json!(1.0),
+            json!(9_007_199_254_740_991_i64),
+            json!(-9_007_199_254_740_991_i64),
+        ] {
+            body["id"] = id;
+            let response = post(&shared, headers.clone(), &body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(read_json(response).await["id"], body["id"]);
+        }
+        body["id"] = Value::Null;
+        for params in [body["params"].clone(), json!({})] {
+            body["params"] = params;
+            let response = post(&shared, headers.clone(), &body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(read_json(response).await["error"]["code"], -32600);
+        }
+    }
+
+    #[tokio::test]
+    async fn notification_header_fallback_rejects_non_object_meta() {
+        let shared = shared();
+        let mut headers = post_headers();
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let mut body =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}});
+        assert_eq!(
+            post(&shared, headers.clone(), &body).await.status(),
+            StatusCode::ACCEPTED
+        );
+        for meta in [
+            json!([]),
+            Value::Null,
+            json!("bad"),
+            json!(false),
+            json!(42),
+        ] {
+            body["params"]["_meta"] = meta;
+            let response = post(&shared, headers.clone(), &body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = read_json(response).await;
+            assert_eq!(error["error"]["code"], -32600);
+            assert_eq!(error["id"], Value::Null);
+        }
     }
 
     #[tokio::test]

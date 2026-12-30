@@ -44,18 +44,26 @@ pub fn ensure(root: &Path, source: &DataSource) -> Result<(), String> {
         if check_marker(root, source)? {
             return Ok(());
         }
+        let mut stale_markers = Vec::new();
         for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name();
-            if name == LOCK
-                || (name.to_str().is_some_and(marker_temp)
-                    && entry.file_type().map_err(|e| e.to_string())?.is_file())
+            if name == LOCK {
+                continue;
+            }
+            if name.to_str().is_some_and(marker_temp)
+                && entry.file_type().map_err(|e| e.to_string())?.is_file()
             {
+                stale_markers.push(entry.path());
                 continue;
             }
             return Err(
                 "custom source requires an empty directory or a matching source marker".into(),
             );
+        }
+        // Never delete files in a directory we refused to adopt.
+        for path in stale_markers {
+            let _ = fs::remove_file(path);
         }
         atomic_write_json(
             &root.join(MARKER),
@@ -162,10 +170,12 @@ mod tests {
         let dir = Temp::new();
         let root = dir.path();
         let source = DataSource::parse(Some("a/data")).unwrap();
-        for prefix in ["", "."] {
+        let temps = ["", "."].map(|prefix| {
             let id = uuid::Uuid::new_v4().simple();
-            fs::write(root.join(format!("{prefix}{MARKER}.{id}.tmp")), b"{").unwrap();
-        }
+            let path = root.join(format!("{prefix}{MARKER}.{id}.tmp"));
+            fs::write(&path, b"{").unwrap();
+            path
+        });
         let other = root.join("other.tmp");
         fs::write(&other, b"data").unwrap();
         assert!(ensure(root, &source).is_err());
@@ -177,8 +187,12 @@ mod tests {
         fs::write(root.join(MARKER), b"{").unwrap();
         assert!(ensure(root, &source).is_err());
         fs::remove_file(root.join(MARKER)).unwrap();
+        assert!(temps.iter().all(|path| path.is_file()));
         ensure(root, &source).unwrap();
         verify(root, &source).unwrap();
+        assert!(temps.iter().all(|path| !path.exists()));
+        assert!(root.join(LOCK).is_file());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
     }
 
     #[test]

@@ -180,25 +180,40 @@ fn check_bool(parent: &Value, key: &str, path: &str) -> Result<(), Issue> {
     Ok(())
 }
 
-fn check_progress_token(token: &Value) -> Result<(), Issue> {
-    if token.is_string() {
+/// The pinned SDK uses the same string-or-safe-integer union for request
+/// IDs and progress tokens. JSON numbers such as 1.0 are integral in JS.
+fn check_string_or_integer(value: &Value) -> Result<(), &'static str> {
+    if value.is_string() {
         return Ok(());
     }
-    // z.number().int() accepts only JavaScript safe integers.
-    let Some(n) = token.as_f64().filter(|n| n.fract() == 0.0) else {
-        return Err(Issue::new("progressToken", "Invalid input"));
+    let Some(n) = value.as_f64().filter(|n| n.fract() == 0.0) else {
+        return Err("Invalid input");
     };
     if n > 9_007_199_254_740_991.0 {
-        return Err(Issue::new(
-            "progressToken",
-            "Too big: expected int to be <=9007199254740991",
-        ));
+        return Err("Too big: expected int to be <=9007199254740991");
     }
     if n < -9_007_199_254_740_991.0 {
-        return Err(Issue::new(
-            "progressToken",
-            "Too small: expected int to be >=-9007199254740991",
-        ));
+        return Err("Too small: expected int to be >=-9007199254740991");
+    }
+    Ok(())
+}
+
+fn invalid_message(message: &Value) -> Value {
+    // Only strings and numbers can be echoed on SDK entry errors.
+    let id = message
+        .get("id")
+        .filter(|id| id.is_string() || id.is_number());
+    jsonrpc::error(
+        id.cloned().unwrap_or(Value::Null),
+        -32600,
+        "Bad Request: the request body is not a valid JSON-RPC message",
+        None,
+    )
+}
+
+pub(crate) fn validate_request_id(message: &Value) -> Result<(), Value> {
+    if let Some(id) = message.get("id") {
+        check_string_or_integer(id).map_err(|_| invalid_message(message))?;
     }
     Ok(())
 }
@@ -213,7 +228,7 @@ fn request_version(meta: Option<&Value>) -> Result<&str, Issue> {
         }
     }
     if let Some(token) = fields.get("progressToken") {
-        check_progress_token(token)?;
+        check_string_or_integer(token).map_err(|problem| Issue::new("progressToken", problem))?;
     }
     let version = version_string(&fields[VERSION])?;
     if let Some(info) = fields.get(INFO) {
@@ -246,6 +261,7 @@ fn version_string(value: &Value) -> Result<&str, Issue> {
 }
 
 pub(super) fn validate_modern_envelope(message: &Value) -> Result<&str, Value> {
+    validate_request_id(message)?;
     request_version(message.pointer("/params/_meta")).map_err(|issue| issue.response(message))
 }
 
@@ -255,10 +271,11 @@ pub(super) fn notification_version<'a>(
     message: &'a Value,
     header: Option<&'a str>,
 ) -> Result<&'a str, Value> {
-    match message
-        .pointer("/params/_meta")
-        .and_then(|meta| meta.get(VERSION))
-    {
+    let meta = message.pointer("/params/_meta");
+    if meta.is_some_and(|value| !value.is_object()) {
+        return Err(invalid_message(message));
+    }
+    match meta.and_then(|meta| meta.get(VERSION)) {
         Some(value) => version_string(value),
         None => header.ok_or_else(|| Issue::new(VERSION, "missing")),
     }

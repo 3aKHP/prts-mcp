@@ -8,6 +8,11 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **Modern HTTP 路由与协议边界校验**：在现代 `2026-07-28` HTTP 的 `tools/call`、`prompts/get` 与 `resources/read` 请求上强制校验与请求体一致的 `Mcp-Name` 请求头（支持 RFC 2047 Base64 哨兵编码）且不影响 Legacy 请求；在单条与批量请求中统一校验保留 `_meta` 信封字段、JSON-RPC 请求 ID（字符串或 JS 安全整数）、通知元数据合法性及单值现代路由头（#425）。
+- **同步诊断脱敏、镜像校验统一与本地磁盘 I/O 隔离**：在同步发现失败日志中隐藏不可信发布标签，统一环境变量与 TOML 配置的 `GITHUB_MIRRORS` 校验（含 `prtsctl config set` 全量候选校验），将本地磁盘写入错误与可跨镜像重试的传输错误明确隔离，并收紧 `source_guard` 临时标记文件识别与清理（#425）。
+
 ## [3.3.3] - 2026-12-29
 
 **原生正则、传输、同步与输入边界安全加固**：加固原生 C FFI 正则寄存器分配与内置 Unicode 分配失败清理；全量强制工具整型参数 JavaScript 安全整数边界与安全分页切片；修复 MediaWiki 立绘 LRU 缓存淘汰索引错位并收紧 Wiki 重定向、响应体上限、XML 嵌套深度与返回文件名核验；加固同步激活锁租约、镜像格式校验与读体回退、先验清单再解 ZIP、游戏数据解压上限、不可信/缺失修订资产默认拒绝与规范化立绘目录隔离；为 HTTP `/mcp` 增设 JSON-RPC 批量与会话上限、RFC 6454 `Origin` 校验及控制面瞬态 accept 退避恢复；并强化发布流水线供应链 SHA 锁定与原生 Cargo 缓存失效键。保留 `HOST=0.0.0.0` 默认值、SQLite Schema 兼容性与冻结的 v2.8.1 工具契约。**升级注意**：`GITHUB_MIRRORS` 现仅接受不含凭据、反斜杠、查询参数或片段的 `https://<域名>[:端口][/<前缀>]` 及本机回环 `http://` 镜像（不支持条目将被忽略并在 `stderr` 输出仅含序号的脱敏告警）；在 `/mcp` 前置 HTTPS 终止反向代理服务浏览器客户端时，须在代理层转发对外 `Host`/`X-Forwarded-Host` 与 `X-Forwarded-Proto: https`（并覆盖客户端伪造的 `X-Forwarded-*` 请求头）；Legacy 有状态会话的 1,024 并发 LRU 容量上限即使在 `SESSION_IDLE_TIMEOUT_MS <= 0` 时依然生效。

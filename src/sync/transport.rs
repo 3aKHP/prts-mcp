@@ -243,6 +243,25 @@ impl Transfer {
         Ok((bytes, hasher.map(Sha256::finish)))
     }
 
+    async fn write_buffered(
+        self,
+        file: &mut (impl AsyncWrite + Unpin),
+        limit: u64,
+        compute_hash: bool,
+    ) -> Result<(u64, Option<String>), TransportError> {
+        let deadline = self.deadline;
+        let writer = tokio::io::BufWriter::new(&mut *file);
+        let result = self
+            .write_to(writer, limit, compute_hash.then(Sha256::new))
+            .await;
+        if matches!(result, Err(TransportError::Network(_))) {
+            // Dropping BufWriter discards unsent bytes, but Tokio may already
+            // have queued a file write. Surface its error before retrying.
+            local_io_until(deadline, file.flush()).await?;
+        }
+        result
+    }
+
     async fn write_file(
         self,
         dest: &Path,
@@ -268,15 +287,13 @@ impl Transfer {
         ));
         let file = std::fs::File::create_new(&part)?;
         let mut guard = PartGuard(Some(part.clone()));
-        let mut writer = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
+        let mut file = tokio::fs::File::from_std(file);
         let deadline = self.deadline;
-        let result = self
-            .write_to(&mut writer, limit, compute_hash.then(Sha256::new))
-            .await;
+        let result = self.write_buffered(&mut file, limit, compute_hash).await;
         if result.is_ok() {
-            local_io_until(deadline, writer.get_ref().sync_all()).await?;
+            local_io_until(deadline, file.sync_all()).await?;
         }
-        drop(writer);
+        drop(file);
         // Before retrying a body failure, surface any local cleanup failure.
         // Drop still covers cancellation and failed sync/rename.
         if result.is_err() {
@@ -718,6 +735,54 @@ mod tests {
         let err = transfer.write_to(&mut output, 4, None).await.unwrap_err();
         assert!(err.to_string().contains("exceeds"));
         assert_eq!(output, b"abc");
+    }
+
+    fn truncated_transfer(deadline: Instant) -> Transfer {
+        // Bypass the outer 8 KiB buffer so the first write reaches the file.
+        let stream = tokio_stream::iter([
+            Ok(vec![0_u8; 16 * 1024]),
+            Err(std::io::Error::other("truncated body")),
+        ]);
+        Transfer {
+            response: axum::http::Response::new(reqwest::Body::wrap_stream(stream)).into(),
+            deadline,
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_file_error_takes_precedence_over_truncated_body() {
+        let path = std::env::temp_dir().join(format!("prts-drain-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"").unwrap();
+        // Tokio accepts the bytes before the read-only handle fails in its worker.
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let result = truncated_transfer(Instant::now() + Duration::from_secs(5))
+            .write_buffered(&mut file, MAX_DATA_BYTES, true)
+            .await;
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            matches!(result, Err(TransportError::LocalIo(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_flush_after_truncated_body_uses_remaining_deadline() {
+        let (writer, _reader) = tokio::io::duplex(1);
+        let mut pending = tokio::io::BufWriter::with_capacity(32 * 1024, writer);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let transfer = truncated_transfer(deadline);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            transfer.write_buffered(&mut pending, MAX_DATA_BYTES, false),
+        )
+        .await
+        .expect("unbounded drain");
+        assert!(
+            matches!(result, Err(TransportError::LocalIo(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+        );
+        assert_eq!(Instant::now(), deadline);
     }
 
     #[tokio::test]
