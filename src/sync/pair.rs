@@ -257,49 +257,54 @@ async fn extract_and_activate(
     let _ = transport; // validation is local; downloads happened in sync_release
     let activation_sha =
         super::activation::archive_activation_sha(spec, release_result.commit_sha.as_deref())?;
-    let staged: StagedTree = stage_release_tree(spec, &activation_sha)?;
-    let staging = staged.staging.clone();
-    let result = async {
-        let current_meta = load_extract_meta(spec);
-        let current_root = current_meta
-            .as_ref()
-            .map(|m| m.data_root.clone())
-            .unwrap_or_else(|| spec.local_root.clone());
-        if current_meta
-            .as_ref()
-            .is_some_and(|m| m.commit_sha == activation_sha)
-            && archive_files_present(spec, &current_root)
-        {
-            // #152 idempotency guard: already at this activation sha.
-            let _ = std::fs::remove_dir_all(&staging);
-            return Ok(SyncResult::new(
-                SyncStatus::UpToDate,
-                Some(activation_sha),
-                None,
-            ));
-        }
-        std::fs::rename(&staging, &staged.activated)?;
-        if let Ok(releases) = releases_path(spec) {
-            if current_root.parent() == Some(releases.as_path()) {
-                touch(&current_root);
+    struct UnpublishedDirGuard(Option<PathBuf>);
+    impl Drop for UnpublishedDirGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(dir);
             }
         }
-        save_extract_meta_async(spec, &activation_sha, &staged.activated).await?;
-        prune_release_trees(
-            spec,
-            &HashSet::from([current_root, staged.activated.clone()]),
-        );
-        Ok(SyncResult::new(
-            SyncStatus::Updated,
+    }
+
+    let staged: StagedTree = stage_release_tree(spec, &activation_sha)?;
+    let staging = staged.staging.clone();
+    let mut unpublished_guard = UnpublishedDirGuard(Some(staging.clone()));
+    let current_meta = load_extract_meta(spec);
+    let current_root = current_meta
+        .as_ref()
+        .map(|m| m.data_root.clone())
+        .unwrap_or_else(|| spec.local_root.clone());
+    if current_meta
+        .as_ref()
+        .is_some_and(|m| m.commit_sha == activation_sha)
+        && archive_files_present(spec, &current_root)
+    {
+        // #152 idempotency guard: already at this activation sha.
+        // Dropping `unpublished_guard` cleans up `staging`.
+        return Ok(SyncResult::new(
+            SyncStatus::UpToDate,
             Some(activation_sha),
             None,
-        ))
+        ));
     }
-    .await;
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
+    std::fs::rename(&staging, &staged.activated)?;
+    unpublished_guard.0 = Some(staged.activated.clone());
+    if let Ok(releases) = releases_path(spec) {
+        if current_root.parent() == Some(releases.as_path()) {
+            touch(&current_root);
+        }
     }
-    result
+    save_extract_meta_async(spec, &activation_sha, &staged.activated).await?;
+    unpublished_guard.0 = None;
+    prune_release_trees(
+        spec,
+        &HashSet::from([current_root, staged.activated.clone()]),
+    );
+    Ok(SyncResult::new(
+        SyncStatus::Updated,
+        Some(activation_sha),
+        None,
+    ))
 }
 
 /// `syncReleaseArchive`: publish and activate one release archive under the

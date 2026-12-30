@@ -182,22 +182,33 @@ impl Drop for TempFileGuard {
 
 const ROLLBACK_FAILED_PREFIX: &str = "release publication rollback failed";
 
-/// Commit the newly downloaded ZIP and its already-staged metadata as a pair
-/// with no intervening `.await` cancellation points while preserving atomic
-/// visibility of `local_zip` for concurrent readers (no window where the live
-/// path disappears). Rejects non-file destinations (such as directories)
-/// before touching the target path. If metadata publication fails after
-/// replacing the ZIP, atomically restores the previous ZIP inode.
-fn commit_release_pair(
-    tmp_zip: &mut TempFileGuard,
-    local_zip: &Path,
-    staged_meta: StagedJsonFile,
-) -> Result<(), SyncError> {
+/// Recognize hard-link errors that warrant a copy-based backup fallback:
+/// cross-platform `Unsupported` / `PermissionDenied` (`EPERM`), plus Windows
+/// `ERROR_INVALID_FUNCTION` (1) and `ERROR_NOT_SUPPORTED` (50) which Rust maps
+/// to `Uncategorized` on some filesystems and network shares.
+fn is_hard_link_fallback_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(1 | 50)) {
+        return true;
+    }
+    false
+}
+
+/// Prepare a rollback backup of `local_zip` without removing its live path or
+/// blocking Tokio worker threads on full-archive copies. Rejects directory
+/// destinations before touching the filesystem.
+async fn prepare_zip_backup_async(local_zip: &Path) -> Result<Option<TempFileGuard>, SyncError> {
     let dir = local_zip
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let backup = match std::fs::symlink_metadata(local_zip) {
+    match std::fs::symlink_metadata(local_zip) {
         Ok(meta) if meta.is_dir() => {
             return Err(SyncError::Io(std::io::Error::new(
                 std::io::ErrorKind::IsADirectory,
@@ -207,34 +218,93 @@ fn commit_release_pair(
                 ),
             )));
         }
-        Ok(_) => {
-            // Preserve the old archive without removing its live name:
-            // hard_link in the same directory is O(1) and keeps `local_zip`
-            // continuously visible until the atomic rename below. Establish
-            // TempFileGuard ownership BEFORE creating/copying so a partial
-            // copy failure (e.g. ENOSPC) never leaks a stale backup file.
-            let backup_path = dir.join(format!(
-                ".{}.{}.bak",
-                zip_basename(local_zip),
-                random_suffix()
-            ));
-            let backup_guard = TempFileGuard::new(backup_path);
-            if let Err(err) = std::fs::hard_link(local_zip, backup_guard.path()) {
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
-                ) {
-                    std::fs::copy(local_zip, backup_guard.path())?;
-                } else {
-                    return Err(SyncError::Io(err));
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(SyncError::Io(err)),
+    }
+
+    let backup_path = dir.join(format!(
+        ".{}.{}.bak",
+        zip_basename(local_zip),
+        random_suffix()
+    ));
+    let backup_guard = TempFileGuard::new(backup_path.clone());
+    match std::fs::hard_link(local_zip, backup_guard.path()) {
+        Ok(()) => Ok(Some(backup_guard)),
+        Err(err) if is_hard_link_fallback_error(&err) => {
+            // Offload full-archive backup copy onto Tokio's blocking pool with
+            // cancellation-safe ownership so slow volumes never stall async
+            // request handling or lease heartbeats, and dropping the future
+            // cleans up any partial `.bak` file cleanly.
+            drop(backup_guard);
+            enum CopyState {
+                Pending,
+                Ready(PathBuf),
+                Cancelled,
+            }
+            struct CopyDropGuard {
+                state: std::sync::Arc<std::sync::Mutex<CopyState>>,
+                disarmed: bool,
+            }
+            impl Drop for CopyDropGuard {
+                fn drop(&mut self) {
+                    if self.disarmed {
+                        return;
+                    }
+                    if let Ok(mut guard) = self.state.lock() {
+                        let prev = std::mem::replace(&mut *guard, CopyState::Cancelled);
+                        if let CopyState::Ready(path) = prev {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
                 }
             }
-            Some(backup_guard)
+            let state = std::sync::Arc::new(std::sync::Mutex::new(CopyState::Pending));
+            let mut cancel_guard = CopyDropGuard {
+                state: std::sync::Arc::clone(&state),
+                disarmed: false,
+            };
+            let src = local_zip.to_path_buf();
+            let dst = backup_path;
+            let worker_state = std::sync::Arc::clone(&state);
+            let copied = tokio::task::spawn_blocking(move || {
+                if let Err(err) = std::fs::copy(&src, &dst) {
+                    let _ = std::fs::remove_file(&dst);
+                    return Err(SyncError::Io(err));
+                }
+                let mut s = worker_state.lock().expect("backup copy state lock");
+                match *s {
+                    CopyState::Cancelled => {
+                        drop(s);
+                        let _ = std::fs::remove_file(&dst);
+                        Err(SyncError::message("zip backup copy cancelled"))
+                    }
+                    CopyState::Pending | CopyState::Ready(_) => {
+                        *s = CopyState::Ready(dst.clone());
+                        Ok(dst)
+                    }
+                }
+            })
+            .await
+            .map_err(|e| SyncError::message(format!("zip backup worker failed: {e}")))??;
+            cancel_guard.disarmed = true;
+            Ok(Some(TempFileGuard::new(copied)))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(SyncError::Io(err)),
-    };
+        Err(err) => Err(SyncError::Io(err)),
+    }
+}
 
+/// Commit the newly downloaded ZIP and its already-staged metadata as a pair
+/// with no intervening `.await` cancellation points while preserving atomic
+/// visibility of `local_zip` for concurrent readers (no window where the live
+/// path disappears). If metadata publication fails after replacing the ZIP,
+/// atomically restores the previous ZIP from `backup`.
+fn commit_release_pair(
+    tmp_zip: &mut TempFileGuard,
+    local_zip: &Path,
+    backup: Option<TempFileGuard>,
+    staged_meta: StagedJsonFile,
+) -> Result<(), SyncError> {
     let tmp_path = tmp_zip.path().to_path_buf();
     std::fs::rename(&tmp_path, local_zip)?;
     let _ = tmp_zip.disarm();
@@ -337,7 +407,8 @@ where
         after_meta_stage,
     )
     .await?;
-    commit_release_pair(&mut tmp, &spec.local_zip, staged_meta)
+    let backup = prepare_zip_backup_async(&spec.local_zip).await?;
+    commit_release_pair(&mut tmp, &spec.local_zip, backup, staged_meta)
 }
 
 async fn verify_release_manifest(
@@ -1849,5 +1920,30 @@ mod tests {
             "no temp or backup files should remain"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hard_link_fallback_recognizes_unsupported_and_permission_denied() {
+        assert!(is_hard_link_fallback_error(&std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported"
+        )));
+        assert!(is_hard_link_fallback_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "eperm"
+        )));
+        assert!(!is_hard_link_fallback_error(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing"
+        )));
+        #[cfg(windows)]
+        {
+            assert!(is_hard_link_fallback_error(
+                &std::io::Error::from_raw_os_error(1)
+            ));
+            assert!(is_hard_link_fallback_error(
+                &std::io::Error::from_raw_os_error(50)
+            ));
+        }
     }
 }
