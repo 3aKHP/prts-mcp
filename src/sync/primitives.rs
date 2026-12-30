@@ -301,15 +301,15 @@ pub(crate) async fn atomic_write_json_async(path: PathBuf, data: Value) -> Resul
 }
 
 /// Variant for already-created staging directories: never calls `create_dir_all`,
-/// so a cancelled detached worker cannot recreate a staging directory after the
-/// caller's cleanup guard removed it.
-pub(crate) async fn atomic_write_json_existing_dir_async(
-    path: PathBuf,
-    data: Value,
-) -> Result<(), SyncError> {
-    stage_atomic_write_json_async_inner(path, data, false, || {})
-        .await?
-        .commit()
+/// so a write executed inside [`UnpublishedDirGuard::with_dir_blocking`] cannot
+/// recreate a removed staging directory.
+pub(crate) fn atomic_write_json_existing_dir(path: &Path, data: &Value) -> Result<(), SyncError> {
+    let tmp = stage_atomic_write_json(path, data, false)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(SyncError::Io(err));
+    }
+    Ok(())
 }
 
 /// Delete non-kept entries older than the retention window (best-effort).

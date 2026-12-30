@@ -56,12 +56,11 @@ async fn drain_teardown<W: AsyncWrite + Unpin>(
     state: &mut ConnectionState,
     timeout: Duration,
 ) {
-    let frames = state.teardown_stdio_subscriptions();
-    if frames.is_empty() {
+    if !state.has_stdio_subscriptions() {
         return;
     }
     let _ = tokio::time::timeout(timeout, async {
-        for frame in frames {
+        for frame in state.drain_stdio_subscription_teardowns() {
             if write_frame(writer, &frame).await.is_err() {
                 break;
             }

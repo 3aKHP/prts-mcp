@@ -129,15 +129,41 @@ fn capability_object<'a>(
     Ok(value)
 }
 
+/// ECMA-262 `OrdinaryOwnPropertyKeys` ordering for JSON object keys:
+/// canonical array-index keys (`0 <= n < 2^32 - 1`, no leading zeros) first in
+/// ascending numeric order, followed by remaining string keys in map order.
+fn js_ordered_entries(map: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)> {
+    let mut array_indices: Vec<(u32, &String, &Value)> = Vec::new();
+    let mut others: Vec<(&String, &Value)> = Vec::new();
+    for (k, v) in map {
+        let is_canonical_index = k == "0"
+            || (!k.starts_with('0')
+                && k.bytes().all(|b| b.is_ascii_digit())
+                && k.parse::<u32>().ok().is_some_and(|n| n < u32::MAX));
+        if is_canonical_index {
+            let idx = k.parse::<u32>().expect("checked u32 array index");
+            array_indices.push((idx, k, v));
+        } else {
+            others.push((k, v));
+        }
+    }
+    array_indices.sort_unstable_by_key(|(idx, _, _)| *idx);
+    let mut ordered = Vec::with_capacity(map.len());
+    ordered.extend(array_indices.into_iter().map(|(_, k, v)| (k, v)));
+    ordered.extend(others);
+    ordered
+}
+
 fn check_record_map(caps: &Value, key: &str) -> Result<(), Issue> {
     if let Some(value) = caps.get(key) {
         let entries = value
             .as_object()
             .ok_or_else(|| Issue::wrong_type(&format!("{CAPS}.{key}"), "record", Some(value)))?;
-        for (name, entry) in entries {
+        for (name, entry) in js_ordered_entries(entries) {
             if !entry.is_object() {
+                let bounded = bounded_path_segment(name);
                 return Err(Issue::wrong_type(
-                    &format!("{CAPS}.{key}.{name}"),
+                    &format!("{CAPS}.{key}.{bounded}"),
                     "record",
                     Some(entry),
                 ));
@@ -478,7 +504,7 @@ fn collect_record_map(issues: &mut IssueCollector, parent: &Value, base: &[Value
         push_type_issue(issues, field_path, "record", Some(value));
         return;
     };
-    for (entry_key, entry_val) in map {
+    for (entry_key, entry_val) in js_ordered_entries(map) {
         if issues.is_full() {
             break;
         }
@@ -1156,5 +1182,79 @@ mod tests {
             "single large record key must stay within byte budget, got {} bytes",
             raw_err.len()
         );
+    }
+
+    #[test]
+    fn modern_envelope_bounds_large_record_keys_and_uses_js_property_order() {
+        let huge_key = "k".repeat(1024 * 1024);
+        let mut huge_ext = serde_json::Map::new();
+        huge_ext.insert(huge_key, json!(1));
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    VERSION: MODERN_PROTOCOL_VERSION,
+                    CAPS: { "extensions": huge_ext }
+                }
+            }
+        });
+        let err = validate_modern_envelope(&msg).unwrap_err();
+        let serialized = serde_json::to_string(&err).unwrap();
+        assert!(
+            serialized.len() < 2048,
+            "modern envelope diagnostic must bound large keys, got {} bytes",
+            serialized.len()
+        );
+
+        let ordered_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    VERSION: MODERN_PROTOCOL_VERSION,
+                    CAPS: {
+                        "extensions": {
+                            "org.example/a": 1,
+                            "10": 2,
+                            "2": 3,
+                            "0": false
+                        }
+                    }
+                }
+            }
+        });
+        let err = validate_modern_envelope(&ordered_msg).unwrap_err();
+        assert_eq!(
+            err["error"]["data"]["envelope"]["key"],
+            format!("{CAPS}.extensions.0")
+        );
+
+        let legacy_init = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {
+                    "extensions": {
+                        "org.example/a": 1,
+                        "10": 2,
+                        "2": 3,
+                        "0": false
+                    }
+                },
+                "clientInfo": { "name": "c", "version": "1" }
+            }
+        });
+        let raw_err = validate_legacy_initialize_payload(&legacy_init).unwrap_err();
+        let issues: Vec<Value> = serde_json::from_str(&raw_err).unwrap();
+        let keys: Vec<&str> = issues
+            .iter()
+            .map(|i| i["path"][3].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, vec!["0", "2", "10", "org.example/a"]);
     }
 }

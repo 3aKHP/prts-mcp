@@ -506,11 +506,23 @@ async fn sync_images_locked(
             .await
             .map_err(SyncError::Message)?;
 
-        // Authoritative index.json bytes + generation meta (never recreate
-        // staging if a cancelled cleanup already removed it).
-        tokio::fs::write(staging.join(INDEX_FILE), &index_bytes).await?;
+        // Authoritative index.json bytes + generation meta, serialized under
+        // `unpublished_guard`'s slot lock so aborted cleanup cannot race with
+        // final staging writes and fail with DirectoryNotEmpty.
         let gen_meta = generation_meta(&baseline_version, &current_version, shard_keys);
-        super::images_meta::save_meta_existing_dir_async(&staging, gen_meta.clone()).await?;
+        let gen_meta_for_stage = gen_meta.clone();
+        unpublished_guard
+            .with_dir_blocking(move |dir, cancel| {
+                if cancel.is_cancelled() {
+                    return Err(SyncError::message("staging cancelled"));
+                }
+                std::fs::write(dir.join(INDEX_FILE), &index_bytes)?;
+                if cancel.is_cancelled() {
+                    return Err(SyncError::message("staging cancelled"));
+                }
+                super::images_meta::save_meta_existing_dir(dir, &gen_meta_for_stage)
+            })
+            .await?;
 
         // Atomic activation: synchronous rename on the same directory leaves
         // no cancellable gap while transferring cleanup ownership to `activated`.

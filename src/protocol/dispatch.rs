@@ -21,15 +21,15 @@ use super::{
 use crate::tools::output::OutputChannel;
 use crate::tools::{AppHandle, DispatchResult, ToolEntry};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum SubscriptionKey {
-    Str(String),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubscriptionKey<'a> {
+    Str(&'a str),
     Int(i64),
 }
 
-fn subscription_key(value: &Value) -> Option<SubscriptionKey> {
+fn subscription_key(value: &Value) -> Option<SubscriptionKey<'_>> {
     if let Some(s) = value.as_str() {
-        return Some(SubscriptionKey::Str(s.to_owned()));
+        return Some(SubscriptionKey::Str(s));
     }
     if let Some(i) = value.as_i64() {
         return (-9_007_199_254_740_991..=9_007_199_254_740_991)
@@ -45,6 +45,13 @@ fn subscription_key(value: &Value) -> Option<SubscriptionKey> {
         .map(|n| SubscriptionKey::Int(n as i64))
 }
 
+fn subscription_id_bytes(id: &Value) -> usize {
+    match id {
+        Value::String(s) => s.len(),
+        _ => std::mem::size_of::<i64>(),
+    }
+}
+
 /// Per-connection (stdio) / per-session (HTTP legacy) protocol state.
 #[derive(Default, Clone)]
 pub struct ConnectionState {
@@ -55,38 +62,42 @@ pub struct ConnectionState {
     /// the modern codec; `server/discover` probes stay in the probe phase so
     /// subsequent invalid/unsupported envelopes still surface `-32602`/`-32022`.
     pub modern_pinned: bool,
-    /// Active stdio `subscriptions/listen` entries preserving insertion order
-    /// and verbatim wire request IDs, keyed with JS `Map` semantics (string vs
-    /// safe-integer; capped at 1,024 per SDK 2.0.0).
-    stdio_subscriptions: Vec<(SubscriptionKey, Value)>,
+    /// Active stdio `subscriptions/listen` request IDs preserving insertion
+    /// order and verbatim wire representation, matched with JS `Map` semantics
+    /// (string vs safe-integer; capped at 1,024 entries and 256 KiB total ID bytes).
+    stdio_subscriptions: Vec<Value>,
+    stdio_subscription_id_bytes: usize,
 }
 
 impl ConnectionState {
-    /// SDK 2.0.0 `StdioListenRouter.teardownAll`: drain all active uncancelled
-    /// subscriptions and return one graceful-close JSON-RPC result per entry
-    /// carrying `resultType: "complete"`, the subscription ID, and server info.
-    pub fn teardown_stdio_subscriptions(&mut self) -> Vec<Value> {
+    pub fn has_stdio_subscriptions(&self) -> bool {
+        !self.stdio_subscriptions.is_empty()
+    }
+
+    /// SDK 2.0.0 `StdioListenRouter.teardownAll`: incrementally drain active
+    /// uncancelled subscriptions so graceful shutdown builds each completion
+    /// frame lazily inside the bounded shutdown timer.
+    pub fn drain_stdio_subscription_teardowns(&mut self) -> impl Iterator<Item = Value> + '_ {
+        self.stdio_subscription_id_bytes = 0;
         let info = server_info();
-        self.stdio_subscriptions
-            .drain(..)
-            .map(|(_, id)| {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "resultType": "complete",
-                        "_meta": {
-                            SUBSCRIPTION_ID_META_KEY: id,
-                            "io.modelcontextprotocol/serverInfo": info
-                        }
+        self.stdio_subscriptions.drain(..).map(move |id| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resultType": "complete",
+                    "_meta": {
+                        SUBSCRIPTION_ID_META_KEY: id,
+                        "io.modelcontextprotocol/serverInfo": info.clone()
                     }
-                })
+                }
             })
-            .collect()
+        })
     }
 }
 
 const DEFAULT_MAX_SUBSCRIPTIONS: usize = 1024;
+const MAX_SUBSCRIPTION_ID_BYTES: usize = 256 * 1024;
 const SUBSCRIPTION_ID_META_KEY: &str = "io.modelcontextprotocol/subscriptionId";
 
 /// What a processed message yields for the transport layer.
@@ -725,14 +736,29 @@ fn serve_stdio_listen(state: &mut ConnectionState, message: &Value) -> Value {
         honored.insert("toolsListChanged".into(), json!(true));
     }
     if let Some(key) = subscription_key(&id) {
+        let new_bytes = subscription_id_bytes(&id);
         if let Some(entry) = state
             .stdio_subscriptions
             .iter_mut()
-            .find(|(existing, _)| existing == &key)
+            .find(|existing| subscription_key(existing) == Some(key))
         {
-            entry.1 = id.clone();
+            let old_bytes = subscription_id_bytes(entry);
+            let next_bytes = state
+                .stdio_subscription_id_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            if next_bytes > MAX_SUBSCRIPTION_ID_BYTES {
+                return jsonrpc::error(id, -32603, "Subscription limit reached", None);
+            }
+            state.stdio_subscription_id_bytes = next_bytes;
+            *entry = id.clone();
         } else {
-            state.stdio_subscriptions.push((key, id.clone()));
+            let next_bytes = state.stdio_subscription_id_bytes.saturating_add(new_bytes);
+            if next_bytes > MAX_SUBSCRIPTION_ID_BYTES {
+                return jsonrpc::error(id, -32603, "Subscription limit reached", None);
+            }
+            state.stdio_subscription_id_bytes = next_bytes;
+            state.stdio_subscriptions.push(id.clone());
         }
     }
     json!({
@@ -779,9 +805,19 @@ pub async fn handle_stdio_message(
                     .pointer("/params/requestId")
                     .and_then(subscription_key)
                 {
-                    state
-                        .stdio_subscriptions
-                        .retain(|(existing, _)| existing != &key);
+                    let mut removed_bytes = 0usize;
+                    state.stdio_subscriptions.retain(|existing| {
+                        if subscription_key(existing) == Some(key) {
+                            removed_bytes =
+                                removed_bytes.saturating_add(subscription_id_bytes(existing));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    state.stdio_subscription_id_bytes = state
+                        .stdio_subscription_id_bytes
+                        .saturating_sub(removed_bytes);
                 }
             }
             return None;
@@ -1716,12 +1752,14 @@ mod tests {
         assert!(opening_listen_state
             .stdio_subscriptions
             .iter()
-            .any(|(k, _)| k == &SubscriptionKey::Str("1".into())));
+            .any(|id| subscription_key(id) == Some(SubscriptionKey::Str("1"))));
 
         // Graceful shutdown drains remaining uncancelled subscriptions with
         // `resultType: "complete"`, subscriptionId, and serverInfo.
         let mut teardown_state = opening_listen_state.clone();
-        let drained = teardown_state.teardown_stdio_subscriptions();
+        let drained: Vec<Value> = teardown_state
+            .drain_stdio_subscription_teardowns()
+            .collect();
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0]["id"], json!("1"));
         assert_eq!(drained[0]["result"]["resultType"], "complete");
@@ -1734,11 +1772,42 @@ mod tests {
             crate::SERVER_NAME
         );
         assert!(teardown_state.stdio_subscriptions.is_empty());
+        assert_eq!(teardown_state.stdio_subscription_id_bytes, 0);
+
+        // Oversized string subscription IDs are bounded by aggregate ID bytes
+        // even well below the 1,024-entry count limit.
+        let mut byte_budget_state = opening_listen_state.clone();
+        let oversized_id = "s".repeat(MAX_SUBSCRIPTION_ID_BYTES + 1);
+        let oversized_listen = json!({
+            "jsonrpc": "2.0",
+            "id": oversized_id,
+            "method": "subscriptions/listen",
+            "params": {
+                "_meta": {
+                    ENVELOPE_PROTOCOL_VERSION: "2026-07-28",
+                    ENVELOPE_CLIENT_CAPABILITIES: {}
+                },
+                "notifications": { "toolsListChanged": true }
+            }
+        });
+        let byte_cap_err = handle_stdio_message(
+            &mut byte_budget_state,
+            &oversized_listen,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(byte_cap_err["error"]["code"], -32603);
+        assert_eq!(
+            byte_cap_err["error"]["message"],
+            "Subscription limit reached"
+        );
+        assert_eq!(byte_budget_state.stdio_subscriptions.len(), 1);
 
         for idx in 0..(DEFAULT_MAX_SUBSCRIPTIONS as i64) {
-            opening_listen_state
-                .stdio_subscriptions
-                .push((SubscriptionKey::Int(idx), json!(idx)));
+            opening_listen_state.stdio_subscriptions.push(json!(idx));
         }
         let at_cap = handle_stdio_message(
             &mut opening_listen_state,
