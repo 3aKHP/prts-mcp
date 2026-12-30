@@ -500,6 +500,23 @@ pub async fn handle_stdio_message(
         // era selection, and `StdioServerTransport` stays silent on failure.
         return None;
     }
+    // Once a modern connection is established on stdio, any legacy `initialize`
+    // handshake (i.e. an `initialize` request without a valid modern envelope
+    // claim) is rejected with `-32022` (Unsupported protocol version), matching
+    // SDK 2.0.0's pinned-connection handling even when `_meta` carries a
+    // non-modern or incomplete claim.
+    if state.modern_established
+        && !jsonrpc::is_notification(message)
+        && jsonrpc::method_of(message) == Some("initialize")
+        && !matches!(validate_modern_envelope(message), Ok(v) if v >= MODERN_PROTOCOL_VERSION)
+    {
+        let requested = message
+            .get("params")
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return Some(unsupported_version(message, requested));
+    }
     // Once a legacy `initialize` handshake has succeeded, the stdio connection
     // stays pinned to the legacy codec and must not apply modern-only envelope
     // validation to subsequent messages carrying `_meta` protocol claims.
@@ -517,14 +534,6 @@ pub async fn handle_stdio_message(
     if jsonrpc::is_notification(message) {
         // Stdio notifications (valid or malformed) never emit stdout replies.
         return None;
-    }
-    if jsonrpc::method_of(message) == Some("initialize") && state.modern_established {
-        let requested = message
-            .get("params")
-            .and_then(|p| p.get("protocolVersion"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        return Some(unsupported_version(message, requested));
     }
     let dispatched = handle_legacy_message(state, message, channel, app, tools).await;
     match dispatched.outcome {
@@ -963,5 +972,47 @@ mod tests {
             panic!("malformed result._meta must return BadRequest");
         };
         assert_eq!(err["error"]["code"], -32600);
+    }
+
+    #[tokio::test]
+    async fn legacy_initialize_after_modern_stdio_returns_32022_even_with_non_modern_meta() {
+        let app = AppHandle::from_config(&crate::config::RuntimeConfig::from_lookup(|_| None));
+        let mut state = ConnectionState::default();
+        let modern_list = request(json!({
+            ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+            ENVELOPE_CLIENT_CAPABILITIES: {}
+        }));
+        let listed =
+            handle_stdio_message(&mut state, &modern_list, OutputChannel::Content, &app, &[])
+                .await
+                .unwrap();
+        assert!(listed.get("result").is_some());
+        assert!(state.modern_established);
+
+        // Legacy initialize with non-modern `_meta` and `clientCapabilities: null`
+        // must still be classified as a legacy handshake attempt (-32022), not -32602.
+        let legacy_init = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0.0" },
+                "_meta": {
+                    ENVELOPE_PROTOCOL_VERSION: "2025-03-26",
+                    ENVELOPE_CLIENT_CAPABILITIES: null
+                }
+            }
+        });
+        let reply =
+            handle_stdio_message(&mut state, &legacy_init, OutputChannel::Content, &app, &[])
+                .await
+                .unwrap();
+        assert_eq!(reply["error"]["code"], -32022);
+        assert_eq!(
+            reply["error"]["data"],
+            json!({ "supported": [MODERN_PROTOCOL_VERSION], "requested": "2025-03-26" })
+        );
     }
 }

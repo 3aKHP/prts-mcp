@@ -320,12 +320,49 @@ fn excel_path_of(root: &Path) -> PathBuf {
     root.join("zh_CN").join("gamedata").join("excel")
 }
 
+/// Replace only undecodable OS-string sequences with NUL so valid Unicode
+/// characters (including literal U+FFFD) remain distinguishable from invalid
+/// environment byte sequences.
+fn lossy_with_nul(value: &std::ffi::OsStr) -> String {
+    #[cfg(unix)]
+    {
+        let mut out = String::with_capacity(value.len());
+        for chunk in value.as_encoded_bytes().utf8_chunks() {
+            out.push_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                out.push('\0');
+            }
+        }
+        out
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        char::decode_utf16(value.encode_wide())
+            .map(|r| r.unwrap_or('\0'))
+            .collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        value.to_string_lossy().replace('\u{FFFD}', "\0")
+    }
+}
+
 /// Undecodable token, mirror, and instance-name values must still override file
-/// settings. The U+FFFD replacement character cannot pass ASCII token, mirror,
-/// or instance-name validation, so strict validation rejects them while startup
-/// and `config show` emit redacted warnings for unsupported mirrors.
+/// settings. Undecodable sequences are replaced with NUL (for mirrors) or
+/// U+FFFD (for ASCII token/instance-name checks), so strict validation rejects
+/// them while valid UTF-8 characters (including literal U+FFFD in mirror paths)
+/// stay accepted.
 pub(crate) fn environment_string(key: &str, value: std::ffi::OsString) -> Option<String> {
-    let preserve_lossy = ["GITHUB_TOKEN", "GITHUB_MIRRORS", "PRTS_INSTANCE_NAME"]
+    let is_mirrors =
+        key == "GITHUB_MIRRORS" || (cfg!(windows) && key.eq_ignore_ascii_case("GITHUB_MIRRORS"));
+    if is_mirrors {
+        return Some(match value.into_string() {
+            Ok(valid) => valid,
+            Err(invalid) => lossy_with_nul(&invalid),
+        });
+    }
+    let preserve_lossy = ["GITHUB_TOKEN", "PRTS_INSTANCE_NAME"]
         .into_iter()
         .any(|target| key == target || (cfg!(windows) && key.eq_ignore_ascii_case(target)));
     if preserve_lossy {
@@ -996,5 +1033,30 @@ mod injected_path_tests {
         assert_eq!(config.gamedata_path, PathBuf::from("/data/gamedata"));
         assert_eq!(config.levels_path, PathBuf::from("/data/gamedata-levels"));
         assert!(!config.is_custom_gamedata);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn github_mirrors_distinguishes_invalid_utf8_from_literal_replacement_char() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let literal_fffd = environment_string(
+            "GITHUB_MIRRORS",
+            OsString::from("https://mirror.example/a\u{FFFD}b"),
+        )
+        .expect("valid UTF-8 mirror preserved");
+        assert!(sync::supported_mirror(&literal_fffd));
+
+        let invalid_utf8 = environment_string(
+            "GITHUB_MIRRORS",
+            OsString::from_vec(b"https://good.example,https://bad\xff.example".to_vec()),
+        )
+        .expect("invalid UTF-8 env overrides file config");
+        let (mirrors, dropped) = sync::parse_mirrors_with_dropped(&invalid_utf8);
+        let (accepted, warnings) = sync::filter_supported_mirrors_with_dropped(mirrors, &dropped);
+        assert_eq!(accepted, vec!["https://good.example"]);
+        assert_eq!(warnings.len(), 1);
+        assert!(sync::validate_mirrors_raw(&invalid_utf8).is_err());
     }
 }
