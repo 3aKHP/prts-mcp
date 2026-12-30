@@ -820,6 +820,13 @@ async fn handle_post(
         return handle_legacy_post(shared, body, session_header, query, headers).await;
     }
 
+    // SDK 2.0.0 `classifyInboundRequest`: valid client-sent JSON-RPC responses
+    // (result or error, including ID-less error responses) always classify as
+    // legacy before inspecting modern routing headers, consistent with batches.
+    if dispatch::is_valid_jsonrpc_response(&body) {
+        return handle_legacy_post(shared, body, session_header, query, headers).await;
+    }
+
     let any_envelope = jsonrpc::has_modern_envelope(&body);
     let routing = match modern_routing_headers(&headers, any_envelope) {
         Ok(Some(routing)) => routing,
@@ -2129,6 +2136,19 @@ mod tests {
             "jsonrpc": "2.0",
             "error": {"code": -32700, "message": "Parse error", "reason": "extra"}
         });
+        // Valid posted responses carrying a modern protocol version header
+        // classify as legacy before modern routing headers (consistent with batches).
+        let mut modern_version = post_headers();
+        modern_version.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let no_session_resp = post(&shared, modern_version.clone(), &idless_error).await;
+        assert_eq!(no_session_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(no_session_resp).await["error"]["code"], -32000);
+        let mut modern_on_legacy_resp = modern_version;
+        modern_on_legacy_resp.insert("mcp-session-id", session_id.parse().unwrap());
+        let wrong_ver_resp = post(&shared, modern_on_legacy_resp, &idless_error).await;
+        assert_eq!(wrong_ver_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(wrong_ver_resp).await["error"]["code"], -32000);
+
         assert_eq!(
             post(&shared, legacy_headers.clone(), &idless_error)
                 .await

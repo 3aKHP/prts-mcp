@@ -258,6 +258,16 @@ async fn extract_and_activate(
     let activation_sha =
         super::activation::archive_activation_sha(spec, release_result.commit_sha.as_deref())?;
     struct UnpublishedDirGuard(Option<PathBuf>);
+    impl UnpublishedDirGuard {
+        async fn cleanup_now(mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(dir);
+                })
+                .await;
+            }
+        }
+    }
     impl Drop for UnpublishedDirGuard {
         fn drop(&mut self) {
             let Some(dir) = self.0.take() else { return };
@@ -285,21 +295,28 @@ async fn extract_and_activate(
         && archive_files_present(spec, &current_root)
     {
         // #152 idempotency guard: already at this activation sha.
-        // Dropping `unpublished_guard` cleans up `staging`.
+        // Complete off-thread cleanup of `staging` before returning.
+        unpublished_guard.cleanup_now().await;
         return Ok(SyncResult::new(
             SyncStatus::UpToDate,
             Some(activation_sha),
             None,
         ));
     }
-    std::fs::rename(&staging, &staged.activated)?;
+    if let Err(err) = std::fs::rename(&staging, &staged.activated) {
+        unpublished_guard.cleanup_now().await;
+        return Err(err.into());
+    }
     unpublished_guard.0 = Some(staged.activated.clone());
     if let Ok(releases) = releases_path(spec) {
         if current_root.parent() == Some(releases.as_path()) {
             touch(&current_root);
         }
     }
-    save_extract_meta_async(spec, &activation_sha, &staged.activated).await?;
+    if let Err(err) = save_extract_meta_async(spec, &activation_sha, &staged.activated).await {
+        unpublished_guard.cleanup_now().await;
+        return Err(err);
+    }
     unpublished_guard.0 = None;
     prune_release_trees(
         spec,
