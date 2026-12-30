@@ -1,7 +1,7 @@
 //! Shared message router: one code path serves HTTP (both eras) and stdio,
 //! parameterized by per-connection/session state and the resolved channel.
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use super::jsonrpc;
 use super::{
@@ -9,7 +9,7 @@ use super::{
     LEGACY_FALLBACK_VERSION, LEGACY_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSION,
 };
 use crate::tools::output::OutputChannel;
-use crate::tools::{AppHandle, ToolEntry};
+use crate::tools::{AppHandle, DispatchResult, ToolEntry};
 
 /// Per-connection (stdio) / per-session (HTTP legacy) protocol state.
 #[derive(Default, Clone)]
@@ -128,6 +128,65 @@ fn modernize_result(mut result: Value, include_cache_fields: bool) -> Value {
     result
 }
 
+/// Both eras use HTTP success for tool-call errors. Only tool outcomes
+/// receive modern metadata, including outcomes with `isError` set.
+async fn handle_tools_call(
+    id: Value,
+    params: Option<&Value>,
+    channel: OutputChannel,
+    app: &AppHandle,
+    tools: &[ToolEntry],
+    modern: bool,
+) -> Dispatched {
+    let respond = |body| Dispatched {
+        outcome: WireOutcome::Response(body),
+        status_hint: StatusHint::Ok,
+    };
+    let invalid = |id, message: String| respond(jsonrpc::error(id, -32602, &message, None));
+
+    let Some(params) = params.filter(|p| p.is_object()) else {
+        return invalid(
+            id,
+            invalid_tools_call_issue("object", &["params"], js_received(params)),
+        );
+    };
+    let name = params.get("name");
+    let Some(name) = name.and_then(Value::as_str) else {
+        return invalid(
+            id,
+            invalid_tools_call_issue("string", &["params", "name"], js_received(name)),
+        );
+    };
+    // Absent arguments use defaults. An explicit non-record is invalid.
+    let arguments = match params.get("arguments") {
+        None => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        Some(v) => {
+            return invalid(
+                id,
+                invalid_tools_call_issue("record", &["params", "arguments"], js_received(Some(v))),
+            );
+        }
+    };
+    let Some(tool) = tools.iter().find(|t| t.name == name) else {
+        return invalid(id, format!("Tool {name} not found"));
+    };
+    match (tool.dispatch)(app, &arguments).await {
+        DispatchResult::Outcome(outcome) => {
+            let rendered = outcome.into_result(channel);
+            let result = if modern {
+                modernize_result(rendered, false)
+            } else {
+                rendered
+            };
+            respond(jsonrpc::response(id, result))
+        }
+        DispatchResult::RpcError(code, message) => {
+            respond(jsonrpc::error(id, code, &message, None))
+        }
+    }
+}
+
 /// Handle one already-classified legacy message on an established connection.
 async fn handle_legacy_message(
     state: &mut ConnectionState,
@@ -181,76 +240,7 @@ async fn handle_legacy_message(
             outcome: WireOutcome::Response(jsonrpc::response(id, tools_list_result(tools))),
             status_hint: StatusHint::Ok,
         },
-        "tools/call" => {
-            let Some(params) = params.filter(|p| p.is_object()) else {
-                return Dispatched {
-                    outcome: WireOutcome::Response(jsonrpc::error(
-                        id,
-                        -32602,
-                        &invalid_tools_call_issue("object", &["params"], js_received(params)),
-                        None,
-                    )),
-                    status_hint: StatusHint::Ok,
-                };
-            };
-            let name = params.get("name");
-            let Some(name) = name.and_then(|v| v.as_str()) else {
-                return Dispatched {
-                    outcome: WireOutcome::Response(jsonrpc::error(
-                        id,
-                        -32602,
-                        &invalid_tools_call_issue("string", &["params", "name"], js_received(name)),
-                        None,
-                    )),
-                    status_hint: StatusHint::Ok,
-                };
-            };
-            // arguments absent → {} (defaults apply); present-but-not-record → error.
-            let arguments = match params.get("arguments") {
-                None => json!({}),
-                Some(v) if v.is_object() => v.clone(),
-                Some(v) => {
-                    return Dispatched {
-                        outcome: WireOutcome::Response(jsonrpc::error(
-                            id,
-                            -32602,
-                            &invalid_tools_call_issue(
-                                "record",
-                                &["params", "arguments"],
-                                js_received(Some(v)),
-                            ),
-                            None,
-                        )),
-                        status_hint: StatusHint::Ok,
-                    };
-                }
-            };
-            let Some(tool) = tools.iter().find(|t| t.name == name) else {
-                return Dispatched {
-                    outcome: WireOutcome::Response(jsonrpc::error(
-                        id,
-                        -32602,
-                        &format!("Tool {name} not found"),
-                        None,
-                    )),
-                    status_hint: StatusHint::Ok,
-                };
-            };
-            let result = (tool.dispatch)(app, &arguments).await;
-            let rendered = match result {
-                crate::tools::DispatchResult::Outcome(outcome) => outcome.into_result(channel),
-                crate::tools::DispatchResult::RpcError(code, message) => {
-                    return Dispatched {
-                        outcome: WireOutcome::Response(jsonrpc::error(id, code, &message, None)),
-                        status_hint: StatusHint::Ok,
-                    };
-                }
-            };
-            Dispatched {
-                outcome: WireOutcome::Response(jsonrpc::response(id, rendered)),
-                status_hint: StatusHint::Ok,
-            }
-        }
+        "tools/call" => handle_tools_call(id, params, channel, app, tools, false).await,
         _ if jsonrpc::is_notification(message) => {
             // Unknown notifications on an established session: 202, no body.
             Dispatched {
@@ -341,78 +331,7 @@ async fn handle_modern_message(
             )),
             status_hint: StatusHint::Ok,
         },
-        "tools/call" => {
-            let Some(params) = params.filter(|p| p.is_object()) else {
-                return Dispatched {
-                    outcome: WireOutcome::Response(jsonrpc::error(
-                        id,
-                        -32602,
-                        &invalid_tools_call_issue("object", &["params"], js_received(params)),
-                        None,
-                    )),
-                    status_hint: StatusHint::Ok,
-                };
-            };
-            let name = params.get("name");
-            let Some(name) = name.and_then(|v| v.as_str()) else {
-                return Dispatched {
-                    outcome: WireOutcome::Response(jsonrpc::error(
-                        id,
-                        -32602,
-                        &invalid_tools_call_issue("string", &["params", "name"], js_received(name)),
-                        None,
-                    )),
-                    status_hint: StatusHint::Ok,
-                };
-            };
-            let arguments = match params.get("arguments") {
-                None => json!({}),
-                Some(v) if v.is_object() => v.clone(),
-                Some(v) => {
-                    return Dispatched {
-                        outcome: WireOutcome::Response(jsonrpc::error(
-                            id,
-                            -32602,
-                            &invalid_tools_call_issue(
-                                "record",
-                                &["params", "arguments"],
-                                js_received(Some(v)),
-                            ),
-                            None,
-                        )),
-                        status_hint: StatusHint::Ok,
-                    };
-                }
-            };
-            let Some(tool) = tools.iter().find(|t| t.name == name) else {
-                return Dispatched {
-                    outcome: WireOutcome::Response(jsonrpc::error(
-                        id,
-                        -32602,
-                        &format!("Tool {name} not found"),
-                        None,
-                    )),
-                    status_hint: StatusHint::Ok,
-                };
-            };
-            let result = (tool.dispatch)(app, &arguments).await;
-            let rendered = match result {
-                crate::tools::DispatchResult::Outcome(outcome) => outcome.into_result(channel),
-                crate::tools::DispatchResult::RpcError(code, message) => {
-                    return Dispatched {
-                        outcome: WireOutcome::Response(jsonrpc::error(id, code, &message, None)),
-                        status_hint: StatusHint::Ok,
-                    };
-                }
-            };
-            Dispatched {
-                outcome: WireOutcome::Response(jsonrpc::response(
-                    id,
-                    modernize_result(rendered, false),
-                )),
-                status_hint: StatusHint::Ok,
-            }
-        }
+        "tools/call" => handle_tools_call(id, params, channel, app, tools, true).await,
         _ if jsonrpc::is_notification(message) => Dispatched {
             outcome: WireOutcome::Accepted,
             status_hint: StatusHint::Ok,
@@ -482,10 +401,4 @@ pub async fn handle_http_modern(
     tools: &[ToolEntry],
 ) -> Dispatched {
     handle_modern_message(message, channel, app, tools).await
-}
-
-/// JSON of a Map helper used by tests to keep imports tidy.
-#[allow(dead_code)]
-fn _map() -> Map<String, Value> {
-    Map::new()
 }

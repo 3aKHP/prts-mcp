@@ -9,8 +9,7 @@
 
 use serde_json::Value;
 
-/// JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), matching Zod 4 `z.number().int()` safe-integer bounds.
-pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+pub use crate::text::js_compat::MAX_SAFE_INTEGER;
 
 /// Zod's `received <type>` wording for the JSON type at hand.
 pub fn js_type_name(v: &Value) -> &'static str {

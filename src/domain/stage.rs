@@ -14,7 +14,6 @@ use crate::domain::messages;
 use crate::storage::projection::Projection;
 use crate::storage::JsonStore;
 use crate::text::js_compat::compare_ids;
-use crate::tools::output::ToolOutcome;
 
 const STAGE_FILE: &str = "stage_table.json";
 const ZONE_FILE: &str = "zone_table.json";
@@ -190,25 +189,28 @@ pub struct ListingArgs {
     pub offset: i64,
 }
 
-/// `buildStagesListing` + `renderStagesListing` in one: either the wrapped
-/// outcome (payload + Markdown) or a plain error/narrative text result.
-pub fn list_stages(view: &DataView, excel_path: &Path, args: &ListingArgs) -> ToolOutcome {
+/// Return both rendered Markdown and the listing payload, or a plain text message.
+pub fn list_stages(
+    view: &DataView,
+    excel_path: &Path,
+    args: &ListingArgs,
+) -> Result<(String, Value), String> {
     let missing_message = messages::excel_missing_message("关卡", excel_path);
     // Bounds first (validateBounds), then the type whitelist — same order as
     // the TS function so error precedence matches.
     if args.limit < 1 {
-        return ToolOutcome::text("limit 必须 >= 1。");
+        return Err("limit 必须 >= 1。".into());
     }
     if args.limit > 200 {
-        return ToolOutcome::text("limit 必须 <= 200。");
+        return Err("limit 必须 <= 200。".into());
     }
     if args.offset < 0 {
-        return ToolOutcome::text("offset 必须 >= 0。");
+        return Err("offset 必须 >= 0。".into());
     }
     let type_filter = args.stage_type.as_deref().map(js_to_upper_ascii);
     if let Some(t) = &type_filter {
         if !STAGE_TYPE_KEYS.contains(&t.as_str()) {
-            return ToolOutcome::text(format!(
+            return Err(format!(
                 "无效的 type：{}。可选值：{}。",
                 serde_json::to_string(t).unwrap_or_default(),
                 STAGE_TYPE_KEYS.join("、")
@@ -216,12 +218,7 @@ pub fn list_stages(view: &DataView, excel_path: &Path, args: &ListingArgs) -> To
         }
     }
 
-    let stages = match stages_map(view) {
-        Ok(m) => m,
-        Err(message) => {
-            return ToolOutcome::text(format!("{missing_message}（{message}）"));
-        }
-    };
+    let stages = stages_map(view).map_err(|message| format!("{missing_message}（{message}）"))?;
     let zones = zone_table(view).ok();
     let zones = zones.as_deref().and_then(Option::as_ref);
 
@@ -307,7 +304,7 @@ pub fn list_stages(view: &DataView, excel_path: &Path, args: &ListingArgs) -> To
         type_filter.as_deref().unwrap_or_default(),
         &payload["stages"],
     );
-    ToolOutcome::structured(markdown, Value::Object(payload))
+    Ok((markdown, Value::Object(payload)))
 }
 
 fn render_listing(

@@ -10,8 +10,11 @@ mod github;
 #[cfg(all(test, repo_tests))]
 #[path = "../../tests/support/sync_wire.rs"]
 mod wire_tests;
+use crate::config::sync::{
+    anonymous, filter_supported_mirrors, is_valid_https_domain, loopback_http,
+};
+pub use crate::config::sync::{parse_mirrors, GitHubToken};
 use crate::config::DataSource;
-pub use github::GitHubToken;
 use github::{ReleaseApi, ReleaseList};
 use std::path::Path;
 use std::time::Duration;
@@ -52,16 +55,6 @@ pub enum TransportError {
 pub struct DownloadStats {
     pub bytes: u64,
     pub sha256: String,
-}
-
-/// `parseMirrors`: split on commas, trim, strip ALL trailing slashes, drop
-/// empty entries.
-pub fn parse_mirrors(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(|s| s.trim().trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 /// The transport surface the sync state machine depends on. Production uses
@@ -152,115 +145,6 @@ impl<'a> Target<'a> {
             Self::Public(url) => url.as_str(),
         }
     }
-}
-
-fn loopback_http(url: &Url) -> bool {
-    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-}
-
-fn anonymous(url: &Url) -> bool {
-    url.username().is_empty() && url.password().is_none()
-}
-
-fn has_explicit_http_authority(raw: &str) -> bool {
-    if raw.contains('\\') {
-        return false;
-    }
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        return false;
-    };
-    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
-        return false;
-    }
-    if rest.starts_with('/') {
-        return false;
-    }
-    let Some(authority) = rest.split(['/', '?', '#']).next() else {
-        return false;
-    };
-    !authority.is_empty()
-        && !authority.contains('@')
-        && !authority
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-}
-
-fn is_valid_https_domain(host: &str) -> bool {
-    // Allow at most a single trailing FQDN root dot, rejecting empty hosts and empty labels.
-    let host = host.strip_suffix('.').unwrap_or(host);
-    !host.is_empty()
-        && !host.split('.').any(str::is_empty)
-        && host != "localhost"
-        && !host.ends_with(".localhost")
-}
-
-fn is_supported_mirror_url(url: &Url) -> bool {
-    if !anonymous(url) || url.query().is_some() || url.fragment().is_some() {
-        return false;
-    }
-    if loopback_http(url) {
-        return true;
-    }
-    #[cfg(test)]
-    if matches!(
-        (url.scheme(), url.host_str()),
-        ("http", Some("fixture.invalid" | "one.invalid")) | ("https", Some("two.invalid"))
-    ) {
-        return true;
-    }
-    if url.scheme() != "https" {
-        return false;
-    }
-    url.domain().is_some_and(is_valid_https_domain)
-}
-
-fn describe_rejected_mirror(index: usize, raw: &str) -> String {
-    let authority_has_at = raw
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(raw)
-        .split(['/', '\\', '?', '#'])
-        .next()
-        .is_some_and(|authority| authority.contains('@'));
-    if authority_has_at {
-        return format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: credentials in mirror URL are not allowed."
-        );
-    }
-    if !has_explicit_http_authority(raw) {
-        return format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: malformed URL (use https://<domain>[:port][/<prefix>] or loopback http://)."
-        );
-    }
-    match Url::parse(raw) {
-        Ok(url) if !anonymous(&url) => format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: credentials in mirror URL are not allowed."
-        ),
-        Ok(url) if url.query().is_some() || url.fragment().is_some() => format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: query strings and fragments are not allowed."
-        ),
-        Ok(_) => format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: unsupported origin (use https://<domain>[:port][/<prefix>] or loopback http://)."
-        ),
-        Err(_) => format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: malformed URL (use https://<domain>[:port][/<prefix>] or loopback http://)."
-        ),
-    }
-}
-
-fn filter_supported_mirrors(mirrors: Vec<String>) -> (Vec<String>, Vec<String>) {
-    let mut accepted = Vec::with_capacity(mirrors.len());
-    let mut warnings = Vec::new();
-    for (idx, mirror) in mirrors.into_iter().enumerate() {
-        if has_explicit_http_authority(&mirror)
-            && Url::parse(&mirror).is_ok_and(|url| is_supported_mirror_url(&url))
-        {
-            accepted.push(mirror);
-        } else {
-            warnings.push(describe_rejected_mirror(idx + 1, &mirror));
-        }
-    }
-    (accepted, warnings)
 }
 
 /// Release metadata and redirects may select only HTTPS download origins.
@@ -860,6 +744,48 @@ mod tests {
         direct_task.abort();
         let _ = mirror_task.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_client_uses_explicit_authenticated_proxy() {
+        authenticated_proxy("user:password", "user:password").await;
+        authenticated_proxy("user:literal%2541", "user:literal%41").await;
+        authenticated_proxy("user%25:pa%25ss%3Aword", "user%:pa%ss:word").await;
+    }
+    async fn authenticated_proxy(encoded: &str, expected: &str) {
+        use base64::Engine;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{encoded}@{}", listener.local_addr().unwrap());
+        let expected = format!(
+            "proxy-authorization: Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(expected)
+        )
+        .to_ascii_lowercase();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![0; 4096];
+            let n = socket.read(&mut bytes).await.unwrap();
+            let request = String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase();
+            assert!(request.starts_with("get http://fixture.invalid/data "));
+            assert!(request.contains(&expected));
+            assert!(!request.contains("fixture-token"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let cfg = crate::config::network::NetworkConfig::from_lookup(|key| {
+            (key == "HTTP_PROXY").then(|| proxy.clone())
+        });
+        let client =
+            ReqwestTransport::with_network(vec![], Some("fixture-token".parse().unwrap()), &cfg)
+                .unwrap();
+        client
+            .fetch_json("http://fixture.invalid/data", 3000)
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 
     #[test]
