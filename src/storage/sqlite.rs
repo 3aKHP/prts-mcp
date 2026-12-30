@@ -291,28 +291,34 @@ impl GameDb {
     }
 
     /// Read and decompress one source blob, returning `Ok(None)` strictly when
-    /// the row is absent, `Err(RawBlobError::CorruptBlob(_))` for permanent
-    /// decompression / size-limit errors, and `Err(RawBlobError::Storage(_))`
-    /// for SQLite query or lock errors.
+    /// the source row is absent, `Err(RawBlobError::Storage(_))` when a source
+    /// row's referenced blob is missing or a SQLite query/lock error occurs,
+    /// and `Err(RawBlobError::CorruptBlob(_))` for permanent decompression or
+    /// size-limit errors.
     pub(crate) fn raw_optional(
         &self,
         namespace: &str,
         path: &str,
     ) -> Result<Option<Vec<u8>>, RawBlobError> {
         use rusqlite::OptionalExtension as _;
-        let body: Option<Vec<u8>> = self
+        let row: Option<Option<Vec<u8>>> = self
             .connection
             .lock()
             .map_err(|e| RawBlobError::Storage(err(e)))?
             .query_row(
-                "SELECT b.body FROM sources s JOIN source_blobs b ON b.sha256=s.sha256 WHERE s.namespace=?1 AND s.path=?2",
+                "SELECT b.body FROM sources s LEFT JOIN source_blobs b ON b.sha256=s.sha256 WHERE s.namespace=?1 AND s.path=?2",
                 params![namespace, path],
                 |r| r.get(0),
             )
             .optional()
             .map_err(|e| RawBlobError::Storage(err(e)))?;
-        let Some(body) = body else {
+        let Some(body_opt) = row else {
             return Ok(None);
+        };
+        let Some(body) = body_opt else {
+            return Err(RawBlobError::Storage(format!(
+                "source blob missing: {namespace}/{path}"
+            )));
         };
         let mut decoded = Vec::new();
         super::store::copy_bounded(

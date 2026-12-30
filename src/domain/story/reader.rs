@@ -646,9 +646,25 @@ pub struct StoryChapter {
 
 /// `readStoryFromStore`; Err is the thrown message (callers classify
 /// "not found"/corrupt vs other).
-/// Typed chapter reader for story-index building: confirmed missing entries and
-/// malformed JSON return `Ok(None)` (deterministic skip), while transient I/O
-/// errors propagate as `Err(message)` so interrupted builds retry them.
+/// Chapter-skip policy matching the frozen TS reader contract: confirmed
+/// missing chapters, invalid chapter keys, and malformed JSON are skipped,
+/// while archive integrity / checksum failures (`StoreError::Io`) and
+/// transient storage errors propagate so damaged archives are never silently
+/// omitted from activities or cached as an incomplete search corpus.
+fn is_skippable_story_chapter_error(err: &crate::storage::StoreError) -> bool {
+    matches!(
+        err,
+        crate::storage::StoreError::NotFound(_)
+            | crate::storage::StoreError::ZipEntryNotFound(_)
+            | crate::storage::StoreError::UnsafePath(_)
+            | crate::storage::StoreError::BadJson { .. }
+    )
+}
+
+/// Typed chapter reader for story-index building: confirmed missing entries,
+/// invalid chapter references, and malformed JSON return `Ok(None)`
+/// (deterministic skip), while archive integrity failures and transient I/O
+/// errors propagate as `Err(message)`.
 pub(crate) fn read_story_for_index(
     store: &ZipStore,
     story_key: &str,
@@ -656,13 +672,13 @@ pub(crate) fn read_story_for_index(
     let inner_path = story_zip_path(story_key);
     match store.exists(&inner_path) {
         Ok(false) => return Ok(None),
-        Err(err) if err.is_permanent_entry_error() => return Ok(None),
+        Err(err) if is_skippable_story_chapter_error(&err) => return Ok(None),
         Err(err) => return Err(err.to_string()),
         Ok(true) => {}
     }
     let raw = match store.read_json(&inner_path) {
         Ok(raw) => raw,
-        Err(err) if err.is_permanent_entry_error() => return Ok(None),
+        Err(err) if is_skippable_story_chapter_error(&err) => return Ok(None),
         Err(err) => return Err(err.to_string()),
     };
     let lines = parse_story_list(raw.get("storyList").unwrap_or(&Value::Null), true);
@@ -818,7 +834,7 @@ pub fn read_activity_from_store(
                 chapters.push(chapter);
             }
             Ok(None) => continue,
-            Err(err) if err.is_permanent_entry_error() => continue,
+            Err(err) if is_skippable_story_chapter_error(&err) => continue,
             Err(err) => return Err(err.to_string()),
         }
     }
