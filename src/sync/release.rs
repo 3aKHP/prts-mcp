@@ -181,9 +181,11 @@ impl Drop for TempFileGuard {
 }
 
 /// Commit the newly downloaded ZIP and its already-staged metadata as a pair
-/// with no intervening `.await` cancellation points. If metadata publication
-/// fails after replacing the ZIP, restore the previous ZIP so the installed
-/// `(zip, release_meta.json)` pair stays consistent.
+/// with no intervening `.await` cancellation points while preserving atomic
+/// visibility of `local_zip` for concurrent readers (no window where the live
+/// path disappears). Rejects non-file destinations (such as directories)
+/// before touching the target path. If metadata publication fails after
+/// replacing the ZIP, atomically restores the previous ZIP inode.
 fn commit_release_pair(
     tmp_zip: &mut TempFileGuard,
     local_zip: &Path,
@@ -193,39 +195,55 @@ fn commit_release_pair(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let backup = if local_zip.exists() {
-        let backup_path = dir.join(format!(
-            ".{}.{}.bak",
-            zip_basename(local_zip),
-            random_suffix()
-        ));
-        std::fs::rename(local_zip, &backup_path)?;
-        Some(backup_path)
-    } else {
-        None
+    let backup = match std::fs::symlink_metadata(local_zip) {
+        Ok(meta) if meta.is_dir() => {
+            return Err(SyncError::Io(std::io::Error::new(
+                std::io::ErrorKind::IsADirectory,
+                format!(
+                    "release destination is a directory: {}",
+                    local_zip.display()
+                ),
+            )));
+        }
+        Ok(_) => {
+            // Preserve the old archive without removing its live name:
+            // hard_link in the same directory is O(1) and keeps `local_zip`
+            // continuously visible until the atomic rename below.
+            let backup_path = dir.join(format!(
+                ".{}.{}.bak",
+                zip_basename(local_zip),
+                random_suffix()
+            ));
+            if let Err(err) = std::fs::hard_link(local_zip, &backup_path) {
+                if err.kind() == std::io::ErrorKind::Unsupported {
+                    std::fs::copy(local_zip, &backup_path)?;
+                } else {
+                    return Err(SyncError::Io(err));
+                }
+            }
+            Some(TempFileGuard::new(backup_path))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(SyncError::Io(err)),
     };
 
     let tmp_path = tmp_zip.path().to_path_buf();
-    if let Err(err) = std::fs::rename(&tmp_path, local_zip) {
-        if let Some(backup_path) = backup {
-            let _ = std::fs::rename(&backup_path, local_zip);
-        }
-        return Err(SyncError::Io(err));
-    }
+    std::fs::rename(&tmp_path, local_zip)?;
     let _ = tmp_zip.disarm();
 
     if let Err(err) = staged_meta.commit() {
-        if let Some(backup_path) = backup {
-            let _ = std::fs::rename(&backup_path, local_zip);
+        if let Some(mut backup_guard) = backup {
+            let backup_path = backup_guard.path().to_path_buf();
+            if std::fs::rename(&backup_path, local_zip).is_ok() {
+                let _ = backup_guard.disarm();
+            }
         } else {
             let _ = std::fs::remove_file(local_zip);
         }
         return Err(err);
     }
 
-    if let Some(backup_path) = backup {
-        let _ = std::fs::remove_file(backup_path);
-    }
+    // `backup` Drop removes the temporary hard link now that both files committed.
     Ok(())
 }
 
@@ -1767,6 +1785,44 @@ mod tests {
             entries,
             vec!["zh_CN.zip"],
             "downloaded tmp ZIP and staged meta must be cleaned up"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_destination_is_rejected_without_relocating_contents() {
+        let (dir, spec) = temp_spec("dir-destination");
+        std::fs::create_dir_all(&spec.local_zip).unwrap();
+        let sentinel = spec.local_zip.join("keep.txt");
+        std::fs::write(&sentinel, b"do-not-move").unwrap();
+
+        let transport = FakeTransport::new(vec![]);
+        transport.push_download("github.com/asset", Ok(story_zip_bytes()));
+        let err = download_release_asset(
+            &transport,
+            &spec,
+            &format!("data-{VID}"),
+            "https://github.com/asset",
+            1000,
+        )
+        .await
+        .expect_err("directory destination must be rejected");
+        assert!(matches!(err, SyncError::Io(_)), "{err}");
+        assert!(spec.local_zip.is_dir(), "directory must remain intact");
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"do-not-move",
+            "directory contents must not be moved or deleted"
+        );
+        let entries: Vec<_> = std::fs::read_dir(spec.local_zip.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["zh_CN.zip"],
+            "no temp or backup files should remain"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
