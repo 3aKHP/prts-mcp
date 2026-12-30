@@ -609,6 +609,59 @@ pub struct StoryChapter {
 
 /// `readStoryFromStore`; Err is the thrown message (callers classify
 /// "not found"/corrupt vs other).
+/// Typed chapter reader for story-index building: confirmed missing entries and
+/// malformed JSON return `Ok(None)` (deterministic skip), while transient I/O
+/// errors propagate as `Err(message)` so interrupted builds retry them.
+pub(crate) fn read_story_for_index(
+    store: &ZipStore,
+    story_key: &str,
+) -> Result<Option<StoryChapter>, String> {
+    let inner_path = story_zip_path(story_key);
+    match store.exists(&inner_path) {
+        Ok(false) => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+        Ok(true) => {}
+    }
+    let raw = match store.read_json(&inner_path) {
+        Ok(raw) => raw,
+        Err(
+            crate::storage::StoreError::NotFound(_)
+            | crate::storage::StoreError::ZipEntryNotFound(_)
+            | crate::storage::StoreError::BadJson { .. },
+        ) => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let lines = parse_story_list(raw.get("storyList").unwrap_or(&Value::Null), true);
+    Ok(Some(StoryChapter {
+        story_key: story_key.to_string(),
+        story_code: raw
+            .get("storyCode")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        story_name: raw
+            .get("storyName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        avg_tag: raw
+            .get("avgTag")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        event_name: raw
+            .get("eventName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        story_info: raw
+            .get("storyInfo")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        lines,
+    }))
+}
+
 pub fn read_story_from_store(
     store: &ZipStore,
     story_key: &str,

@@ -608,7 +608,11 @@ impl JsonStore for ZipStore {
         if !pinned_zip && !self.zip_path.is_file() {
             return Ok(false);
         }
-        self.with_archive(|archive| Ok(archive.by_name(&inner).is_ok()))
+        self.with_archive(|archive| match archive.by_name(&inner) {
+            Ok(_) => Ok(true),
+            Err(zip::result::ZipError::FileNotFound) => Ok(false),
+            Err(e) => Err(StoreError::Io(std::io::Error::other(e.to_string()))),
+        })
     }
 
     fn read_json(&self, path: &str) -> Result<Value, StoreError> {

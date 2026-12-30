@@ -115,22 +115,30 @@ impl AppHandle {
 
 pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) fn query_slots_for(tool: &str, json_fallback: bool) -> &'static Semaphore {
+pub(crate) fn query_slots_for(tool: &str, scan_heavy: bool) -> &'static Semaphore {
     static POINTS: Semaphore = Semaphore::const_new(4);
     static SEARCHES: Semaphore = Semaphore::const_new(1);
     static STORIES: Semaphore = Semaphore::const_new(2);
     match tool {
         "search" => &SEARCHES,
         "search_stories" | "find_character_appearances" | "find_speakers_in" => &STORIES,
-        // Indexed SQLite enemy lookups use the point connection; only the
-        // cold JSON/fallback level-file scan needs scan-queue isolation.
-        "get_enemy_appearances" if json_fallback => &STORIES,
+        // Indexed SQLite/warm lookups and small paginated reads use point slots;
+        // cold level scans and whole-event story reads use scan-queue isolation.
+        "get_enemy_appearances" | "read_activity" | "list_stories" if scan_heavy => &STORIES,
         _ => &POINTS,
     }
 }
 
-fn query_slots(tool: &str) -> &'static Semaphore {
-    query_slots_for(tool, false)
+fn query_slots(tool: &str, args: &Value) -> &'static Semaphore {
+    let whole_event_scan = match tool {
+        "read_activity" => args.get("page").is_none(),
+        "list_stories" => args
+            .get("include_summaries")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    };
+    query_slots_for(tool, whole_event_scan)
 }
 
 pub(crate) struct CancelOnDrop(pub(crate) Arc<AtomicBool>);
@@ -277,7 +285,7 @@ macro_rules! tool {
             dispatch: |app, args| {
                 Box::pin(async move {
                     tokio::time::timeout(QUERY_TIMEOUT, async {
-                        let permit = query_slots($name)
+                        let permit = query_slots($name, args)
                             .acquire()
                             .await
                             .expect("query semaphore remains open");
@@ -445,7 +453,7 @@ mod query_tests {
             tokio::time::timeout(Duration::from_secs(5), STARTED.notified())
                 .await
                 .unwrap();
-            let slots = query_slots("search");
+            let slots = query_slots("search", &Value::Null);
             assert_eq!(slots.available_permits(), 0);
             if drop_client {
                 task.abort();

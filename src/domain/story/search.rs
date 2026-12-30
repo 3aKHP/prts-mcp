@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use super::packed_lines::PackedLines;
 use super::reader::{
-    format_line_parts, is_memoir_event, load_event_table, py_repr, read_story_from_store,
+    format_line_parts, is_memoir_event, load_event_table, py_repr, read_story_for_index,
 };
 use crate::domain::datasets::Datasets;
 use crate::domain::view::DataView;
@@ -271,8 +271,8 @@ fn load_index_chapters(
                             break;
                         };
                         let (event_id, story_key, data) = jobs[ordinal];
-                        let result = read_story_from_store(store, story_key, true).map(|chapter| {
-                            StorySearchChapter {
+                        let result = read_story_for_index(store, story_key).map(|maybe| {
+                            maybe.map(|chapter| StorySearchChapter {
                                 event_id: event_id.to_owned(),
                                 story_key: story_key.to_owned(),
                                 story_code: data
@@ -286,7 +286,7 @@ fn load_index_chapters(
                                     .unwrap_or("")
                                     .to_owned(),
                                 lines: PackedLines::new(chapter.lines),
-                            }
+                            })
                         });
                         completed.push((ordinal, result));
                     }
@@ -303,13 +303,8 @@ fn load_index_chapters(
     let mut first_error: Option<String> = None;
     for (ordinal, result) in results {
         match result {
-            Ok(chapter) => {
-                completed_map.insert(ordinal, Some(chapter));
-            }
-            Err(message)
-                if message.contains("not found") || message.contains("JSON parse failure") =>
-            {
-                completed_map.insert(ordinal, None);
+            Ok(maybe_chapter) => {
+                completed_map.insert(ordinal, maybe_chapter);
             }
             Err(message) => {
                 if first_error.is_none() {

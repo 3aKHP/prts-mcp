@@ -282,10 +282,19 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                 // Reverse lookup only counts wave actions. Map tiles, routes,
                 // and enemy attribute overrides are used by other tools, not
                 // by this index, and need not become temporary Value trees.
-                let Ok(level) = store
+                let level = match store
                     .read_json_projected(&path, Projection::Fields(&[("waves", Projection::All)]))
-                else {
-                    continue;
+                {
+                    Ok(level) => level,
+                    Err(
+                        crate::storage::StoreError::BadJson { .. }
+                        | crate::storage::StoreError::NotFound(_)
+                        | crate::storage::StoreError::ZipEntryNotFound(_),
+                    ) => {
+                        state.completed.insert(ordinal, Vec::new());
+                        continue;
+                    }
+                    Err(_) => continue,
                 };
                 if !level.is_object() {
                     state.completed.insert(ordinal, Vec::new());
