@@ -11,11 +11,11 @@ use super::skill_data::{BlackboardValue, SkillLevel, SkillTable};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-use crate::app::DataView;
 use crate::domain::messages;
 use crate::domain::operator::{
     character_table, name_to_char_id, operator_not_found, resolve_char_id,
 };
+use crate::domain::view::DataView;
 use crate::storage::JsonStore;
 use crate::text::numbers::{is_js_integer, js_number_to_string, js_to_fixed, round_half_away};
 use crate::text::sanitizer::strip_wikitext;

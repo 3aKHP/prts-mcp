@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::app::DataView;
 use crate::domain::messages;
 use crate::domain::operator::phase_zh;
+use crate::domain::view::DataView;
 use crate::storage::projection::Projection;
 use crate::storage::JsonStore;
 

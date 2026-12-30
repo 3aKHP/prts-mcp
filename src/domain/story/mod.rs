@@ -12,7 +12,7 @@ pub mod summary;
 
 use std::path::Path;
 
-use crate::app::DataView;
+use crate::domain::view::DataView;
 
 /// `requireStoryZip`: Err is the oracle's exact missing-data message (the
 /// static configured path, not the effective one).

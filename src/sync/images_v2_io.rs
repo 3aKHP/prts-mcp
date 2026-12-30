@@ -1,6 +1,7 @@
 //! Blocking file work and candidate recovery for v2 image synchronization.
 use super::{images_meta, images_v2::Part};
-use sha2::{Digest, Sha256};
+use crate::storage::digest::Sha256;
+use crate::storage::generation::RELEASES_DIR;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::{
@@ -79,7 +80,7 @@ pub(super) fn checked(path: &Path, bytes: u64, sha: &str, copy: Option<&Path>) -
                 out.write_all(&buf[..n])?;
             }
         }
-        std::io::Result::Ok(total == bytes && format!("{:x}", h.finalize()) == sha)
+        std::io::Result::Ok(total == bytes && h.finish() == sha)
     })()
     .unwrap_or(false);
     if let Some(copy) = copy.filter(|_| !matched) {
@@ -129,7 +130,7 @@ pub(super) fn extract(
                 f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             }
         }
-        if count != member.bytes || format!("{:x}", hash.finalize()) != member.sha256 {
+        if count != member.bytes || hash.finish() != member.sha256 {
             return Err("member digest mismatch".into());
         }
         if out.is_some() {
@@ -148,7 +149,7 @@ pub(super) fn cleanup_old(root: &Path) {
     let Ok(active) = active.canonicalize() else {
         return;
     };
-    let Ok(releases) = root.join(".releases").canonicalize() else {
+    let Ok(releases) = root.join(RELEASES_DIR).canonicalize() else {
         return;
     };
     if active.parent() != Some(releases.as_path()) {

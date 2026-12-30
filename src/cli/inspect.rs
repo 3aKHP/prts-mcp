@@ -1,7 +1,7 @@
 //! Offline observations never initialize a server or adopt a data directory.
 use crate::{
     config::{DataBackend, RuntimeConfig},
-    storage::{database, identity::path_token},
+    storage::{database, generation::extract_meta_path, identity::path_token},
     sync::source_guard,
 };
 use serde_json::{json, Value};
@@ -15,25 +15,25 @@ pub fn successful(checks: &[Value]) -> bool {
 }
 fn pointers(cfg: &RuntimeConfig) -> Vec<PathBuf> {
     let mut paths = vec![
-        cfg.database_dir.join("active"),
-        cfg.database_dir.join("previous"),
+        cfg.database_dir.join(database::ACTIVE),
+        cfg.database_dir.join(database::PREVIOUS),
         crate::storage::gamedata_pair_path_for_read(&cfg.gamedata_path, &cfg.levels_path),
-        cfg.gamedata_path.join("archives/extract_meta.json"),
-        cfg.levels_path.join("archives/extract_meta.json"),
-        cfg.images_path.join(".images_meta.json"),
+        extract_meta_path(&cfg.gamedata_path),
+        extract_meta_path(&cfg.levels_path),
+        crate::storage::images::meta_path(&cfg.images_path),
         cfg.storyjson_zip.clone(),
     ];
     paths.extend(
         source_guard::sync_roots(cfg)
             .iter()
-            .map(|p| p.join(".prts-data-source.json")),
+            .map(|p| p.join(crate::storage::source_guard::MARKER)),
     );
     if let Some(bundle) = &cfg.bundle_root {
         let b = crate::config::BundleRoots::of(bundle);
         paths.extend([
             crate::storage::gamedata_pair_path_for_read(&b.gamedata, &b.levels),
-            b.gamedata.join("archives/extract_meta.json"),
-            b.levels.join("archives/extract_meta.json"),
+            extract_meta_path(&b.gamedata),
+            extract_meta_path(&b.levels),
             b.excel_zip,
             b.levels_zip,
             b.storyjson_zip,
@@ -42,7 +42,7 @@ fn pointers(cfg: &RuntimeConfig) -> Vec<PathBuf> {
     paths
 }
 fn generations(cfg: &RuntimeConfig) -> Vec<Value> {
-    ["active","previous"].iter().map(|name|{
+    [database::ACTIVE, database::PREVIOUS].iter().map(|name| {
         let path=cfg.database_dir.join(name);
         match std::fs::read_to_string(&path){
             Ok(text)=>match database::ActiveDatabase::parse(&text){

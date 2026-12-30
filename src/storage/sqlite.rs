@@ -1,4 +1,6 @@
 //! Immutable SQLite dataset; all source fields remain recoverable.
+mod uri;
+
 use flate2::read::ZlibDecoder;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Value};
@@ -34,11 +36,7 @@ fn err(error: impl std::fmt::Display) -> String {
 
 fn reader_with_mode(path: &Path, immutable: bool) -> Result<Connection, String> {
     let immutable_url = if immutable {
-        let absolute = std::path::absolute(path).map_err(err)?;
-        let mut url =
-            reqwest::Url::from_file_path(absolute).map_err(|_| "invalid database file path")?;
-        url.set_query(Some("immutable=1"));
-        Some(url.to_string())
+        Some(uri::immutable(path)?)
     } else {
         None
     };
@@ -450,4 +448,22 @@ pub fn is_database(path: &Path) -> bool {
 #[cfg(test)]
 thread_local! {
     pub(crate) static FULL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn immutable_reader_opens_the_literal_filename() {
+    let path = std::env::temp_dir().join(format!("图 # %23 {}.sqlite", uuid::Uuid::new_v4()));
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=42;")
+        .unwrap();
+    let db = reader_with_mode(&path, true).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
+            .unwrap(),
+        42
+    );
+    drop(db);
+    std::fs::remove_file(path).unwrap();
 }

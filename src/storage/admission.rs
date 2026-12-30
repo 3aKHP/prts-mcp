@@ -14,7 +14,7 @@ use std::{
 
 #[path = "validation_stamp.rs"]
 mod stamp;
-pub(crate) use stamp::stamp_path;
+pub(crate) use stamp::{stamp_path, STAMP_SUFFIX, STAMP_TEMP_PREFIX};
 
 /// Expected identity from a release descriptor or an activation pointer.
 #[derive(Clone, Serialize)]

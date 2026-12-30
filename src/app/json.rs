@@ -1,8 +1,8 @@
 //! Legacy JSON/ZIP resolution, isolated from SQLite initialization.
-use super::DataView;
+use super::{path_token, DataView};
 use crate::config::{BundleRoots, RuntimeConfig, REQUIRED_OPERATOR_FILES};
 use crate::storage::generation::{
-    activated_pair, activated_root, excel_path_of, gamedata_pair_path_for_read,
+    activated_pair, activated_root, excel_path_of, extract_meta_path, gamedata_pair_path_for_read,
 };
 use crate::storage::ZipDirectoryBackend;
 use std::path::{Path, PathBuf};
@@ -136,21 +136,14 @@ fn resolve_view_with_legacy_story(config: &RuntimeConfig, legacy_story: &Path) -
     }
 }
 
-/// TS `activationPathToken`: [path, ino, size, mtime, ctime] of one pointer
-/// file; a missing file is [path, null]. The signature covers the pair file,
-/// both extract_meta files, and any bundled archive paths.
-fn path_token(path: &std::path::Path) -> String {
-    let token = crate::storage::identity::path_token(path).unwrap_or_else(|| "null".into());
-    format!("{path:?}|{token}")
-}
-
+/// The signature covers the pair file, both extract_meta files, and bundled archives.
 pub(super) fn activation_signature(config: &RuntimeConfig) -> String {
     let pair = gamedata_pair_path_for_read(&config.gamedata_path, &config.levels_path);
     let mut signature = format!(
         "{};{};{}",
         path_token(&pair),
-        path_token(&config.gamedata_path.join("archives/extract_meta.json")),
-        path_token(&config.levels_path.join("archives/extract_meta.json")),
+        path_token(&extract_meta_path(&config.gamedata_path)),
+        path_token(&extract_meta_path(&config.levels_path)),
     );
     if let Some(bundle_root) = &config.bundle_root {
         let roots = BundleRoots::of(bundle_root);

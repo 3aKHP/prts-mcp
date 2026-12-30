@@ -3,6 +3,7 @@ use super::{
     database::DatabaseCandidate, identity::path_token, store::MAX_ZIP_ENTRY_BYTES, DirectoryStore,
     JsonStore, ZipStore,
 };
+use crate::contracts::images::INDEX_FILE;
 use std::{
     fs,
     io::{BufReader, Read},
@@ -129,7 +130,7 @@ fn json_archive_with_limit(
     if super::sqlite::is_database(path) {
         return Err("数据文件是 SQLite 数据库而非 ZIP 归档".into());
     }
-    let missing = crate::sync::validation::validate_archive_zip(path, required)?;
+    let missing = super::zip_validation::validate_archive_zip(path, required)?;
     if !missing.is_empty() {
         return Err(format!("必需 JSON 缺失或无效: {}", missing.join(", ")));
     }
@@ -156,7 +157,7 @@ fn json_archive_with_limit(
 
 pub(crate) fn story(path: &Path) -> Result<usize, String> {
     let before = path_token(path).ok_or("剧情 ZIP 不可读")?;
-    let missing = crate::sync::validation::validate_storyjson_zip(path)?;
+    let missing = super::zip_validation::validate_storyjson_zip(path)?;
     if !missing.is_empty() {
         return Err(format!("剧情缺失或无效条目: {}", missing.len()));
     }
@@ -181,18 +182,17 @@ pub(crate) fn story(path: &Path) -> Result<usize, String> {
 }
 
 pub(crate) fn artwork(root: &Path, original: bool) -> Result<usize, String> {
-    let generation =
-        crate::sync::images_meta::active_generation(root).ok_or("本地立绘无有效激活代")?;
+    let generation = super::images::active_generation(root).ok_or("本地立绘无有效激活代")?;
     let base = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let generation = fs::canonicalize(generation).map_err(|e| e.to_string())?;
     if !generation.starts_with(base) {
         return Err("立绘代次超出数据目录".into());
     }
     let store = DirectoryStore::new(&generation);
-    let index_path = generation.join("index.json");
+    let index_path = generation.join(INDEX_FILE);
     let before = path_token(&index_path).ok_or("立绘索引不可读")?;
-    let value = store.read_json("index.json").map_err(|e| e.to_string())?;
-    let index = crate::sync::images_meta::parse_index(&value).ok_or("立绘索引无效")?;
+    let value = store.read_json(INDEX_FILE).map_err(|e| e.to_string())?;
+    let index = crate::contracts::images::parse_index(&value).ok_or("立绘索引无效")?;
     let mut count = 0;
     for artwork in index.artworks.values() {
         for (name, variant) in &artwork.variants {

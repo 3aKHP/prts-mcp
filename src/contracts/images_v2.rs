@@ -1,5 +1,5 @@
 //! Typed v2 physical parts and the shared artwork read projection.
-use super::images_meta::{parse_contents, ImagesIndex};
+use super::images::{parse_contents, ImagesIndex};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,7 +31,7 @@ pub struct Manifest {
     pub delta_parts: Vec<Part>,
 }
 
-pub(super) fn flat(name: &str) -> Result<(), String> {
+pub(crate) fn flat(name: &str) -> Result<(), String> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0', ':']) {
         return Err("unsafe v2 filename".into());
     }
@@ -105,7 +105,7 @@ pub fn parse(value: &Value) -> Result<(Manifest, ImagesIndex), String> {
     }
     let mut names = BTreeSet::new();
     for entry in view.artworks.values_mut() {
-        for tier in super::images_meta::VARIANT_ORDER {
+        for tier in super::images::VARIANT_ORDER {
             if raw[&entry.skin_id].get(tier).is_some() && !entry.variants.contains_key(tier) {
                 return Err("invalid declared artwork variant".into());
             }
@@ -123,8 +123,7 @@ pub fn parse(value: &Value) -> Result<(Manifest, ImagesIndex), String> {
             {
                 return Err("invalid artwork variant".into());
             }
-            if !super::images_sync::needed_shard_keys(true)
-                .contains(&format!("{}-{tier}", entry.shard))
+            if !super::images::needed_shard_keys(true).contains(&format!("{}-{tier}", entry.shard))
             {
                 return Err("unsupported artwork group".into());
             }

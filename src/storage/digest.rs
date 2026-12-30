@@ -24,6 +24,12 @@ impl Sha256 {
     }
 }
 
+pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    hash.finish()
+}
+
 /// Hash a complete file using the same bounded buffer as sync readback.
 pub(crate) fn hash_file(path: &std::path::Path) -> Result<String, String> {
     use std::io::Read;
@@ -60,9 +66,7 @@ mod tests {
                 "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
             ),
         ] {
-            let mut hash = Sha256::new();
-            hash.update(message.as_bytes());
-            assert_eq!(hash.finish(), wanted);
+            assert_eq!(super::hash_bytes(message.as_bytes()), wanted);
         }
     }
 

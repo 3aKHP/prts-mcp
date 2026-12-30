@@ -19,22 +19,16 @@ use super::primitives::{atomic_write_json, now_ms};
 use super::release::sync_release;
 use super::transport::Transport;
 use super::types::{ReleaseArchiveSpec, SyncError, SyncResult, SyncStatus};
+use crate::storage::generation::{parent_of, GAMEDATA_PAIR_META};
 use crate::sync::validation::validate_archive_zip;
-
-const GAMEDATA_PAIR_META: &str = ".gamedata_pair.json";
-
-fn parents(path: &Path) -> PathBuf {
-    let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    resolved.parent().map(Path::to_path_buf).unwrap_or(resolved)
-}
 
 /// Sync-side pair path: the roots MUST share one parent.
 fn gamedata_pair_path(
     excel_spec: &ReleaseArchiveSpec,
     levels_spec: &ReleaseArchiveSpec,
 ) -> Result<PathBuf, SyncError> {
-    let excel_parent = parents(&excel_spec.local_root);
-    let levels_parent = parents(&levels_spec.local_root);
+    let excel_parent = parent_of(&excel_spec.local_root);
+    let levels_parent = parent_of(&levels_spec.local_root);
     if excel_parent != levels_parent {
         return Err(SyncError::Message(
             "GameData excel and levels roots must share one parent".to_string(),
@@ -106,14 +100,7 @@ fn relative_or_dot(from: &Path, to: &Path) -> String {
     let to_abs = std::fs::canonicalize(to)
         .or_else(|_| std::path::absolute(to))
         .unwrap_or_else(|_| to.to_path_buf());
-    if let Ok(rel) = to_abs.strip_prefix(&from_abs) {
-        let text = rel.to_string_lossy().replace('\\', "/");
-        if text.is_empty() {
-            return ".".to_string();
-        }
-        return text;
-    }
-    to_abs.to_string_lossy().replace('\\', "/")
+    super::primitives::relative_path(&from_abs, &to_abs)
 }
 
 /// `saveGamedataPair` with the no-op-write short-circuit: an unchanged pair

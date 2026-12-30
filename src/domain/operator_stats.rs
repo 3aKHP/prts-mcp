@@ -9,9 +9,9 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use crate::app::DataView;
 use crate::domain::messages;
 use crate::domain::operator::{operator_not_found, resolve_char_id};
+use crate::domain::view::DataView;
 use crate::text::numbers::{is_js_integer, js_number_to_string, round_half_away};
 
 /// Curated panel field set (raw key, Chinese label), in payload order.

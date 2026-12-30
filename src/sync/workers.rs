@@ -4,6 +4,8 @@ use crate::config::{DataBackend, RuntimeConfig};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
+const RETRY_DELAYS_SECS: [u64; 3] = [30, 120, 600];
+
 #[derive(Clone, Copy)]
 enum Dataset {
     Game,
@@ -146,7 +148,7 @@ async fn worker(owner: Arc<Coordinator>, dataset: Dataset) {
                     break;
                 }
                 Outcome::Retry if matches!(dataset, Dataset::Database) => {
-                    let Some(delay) = [30, 120, 600].get(attempt).copied() else {
+                    let Some(delay) = RETRY_DELAYS_SECS.get(attempt).copied() else {
                         break;
                     };
                     crate::log_info(&format!("{} sync will retry in {delay}s.", dataset.name()));
@@ -190,7 +192,7 @@ async fn worker(owner: Arc<Coordinator>, dataset: Dataset) {
 async fn retry(owner: Arc<Coordinator>, dataset: Dataset, mut base: tokio::time::Instant) {
     let mut changed = owner.subscribe();
     let mut attempt = 0;
-    while let Some(delay) = [30, 120, 600].get(attempt).copied() {
+    while let Some(delay) = RETRY_DELAYS_SECS.get(attempt).copied() {
         crate::log_info(&format!("{} sync will retry in {delay}s.", dataset.name()));
         let until = base + Duration::from_secs(delay);
         loop {

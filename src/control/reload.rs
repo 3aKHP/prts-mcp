@@ -1,7 +1,6 @@
 //! Validate a complete file candidate, then atomically publish allowed fields.
 use crate::{
-    cli::settings::Context,
-    config::RuntimeConfig,
+    config::{settings::Context, RuntimeConfig},
     sync::{jobs::Coordinator, transport::ReqwestTransport},
 };
 use serde_json::{json, Value};

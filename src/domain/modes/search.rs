@@ -4,8 +4,8 @@ use std::fmt::Write;
 
 use serde_json::{json, Value};
 
-use crate::app::DataView;
 use crate::domain::messages;
+use crate::domain::view::DataView;
 use crate::text::{cancellation, regex_compat::JsRegex};
 
 use super::{append_mount_warning, find_mount, normalize_path, visit_mounts, ModeNodeType};

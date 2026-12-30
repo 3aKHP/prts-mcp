@@ -40,7 +40,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 
 # Archive + hashing (sync layer, P2+).
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-sha2 = "0.10"
 ring = "0.17"
 
 # Sync layer (P2): async trait objects for the injectable transport, and
@@ -82,6 +81,7 @@ signal-hook = "0.3"
 default = []
 
 [dev-dependencies]
+sha2 = "0.10"
 tokio = { version = "1", features = ["test-util"] }
 # MCP SDK evaluated by the P1 probe (examples/rmcp_probe.rs): rmcp 3.5.1 could
 # not reproduce the oracle's wire behavior (SSE framing, priming events,

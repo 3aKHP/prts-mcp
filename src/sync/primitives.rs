@@ -9,6 +9,18 @@ use serde_json::Value;
 
 use super::types::SyncError;
 
+/// Serialize pre-resolved activation paths with forward slashes, using "." for the root.
+pub(super) fn relative_path(from: &Path, to: &Path) -> String {
+    if let Ok(rel) = to.strip_prefix(from) {
+        let text = rel.to_string_lossy().replace('\\', "/");
+        if text.is_empty() {
+            return ".".to_string();
+        }
+        return text;
+    }
+    to.to_string_lossy().replace('\\', "/")
+}
+
 fn uuid_nodash() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
