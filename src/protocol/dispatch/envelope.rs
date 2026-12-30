@@ -254,7 +254,9 @@ pub(crate) fn is_valid_jsonrpc_response(message: &Value) -> bool {
     match (obj.get("result"), obj.get("error")) {
         (Some(result), None) => {
             obj.contains_key("id")
-                && result.is_object()
+                && result
+                    .as_object()
+                    .is_some_and(|r| r.get("_meta").is_none_or(Value::is_object))
                 && obj
                     .keys()
                     .all(|k| matches!(k.as_str(), "jsonrpc" | "id" | "result"))
@@ -267,8 +269,6 @@ pub(crate) fn is_valid_jsonrpc_response(message: &Value) -> bool {
                             && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&n)
                     })
                 }) && e.get("message").is_some_and(Value::is_string)
-                    && e.keys()
-                        .all(|k| matches!(k.as_str(), "code" | "message" | "data"))
             });
             valid_err
                 && obj
@@ -277,6 +277,15 @@ pub(crate) fn is_valid_jsonrpc_response(message: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// Validate one message against the pinned SDK 2.0.0 `JSONRPCMessageSchema`
+/// union (request, notification, result response, or error response).
+pub(crate) fn validate_jsonrpc_message_union(message: &Value) -> Result<(), Value> {
+    if is_valid_jsonrpc_response(message) {
+        return Ok(());
+    }
+    validate_modern_jsonrpc_shape(message)
 }
 
 /// Top-level JSON-RPC object keys allowed by the pinned SDK's strict

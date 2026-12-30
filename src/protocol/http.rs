@@ -802,15 +802,16 @@ async fn handle_post(
                 "Bad Request: JSON-RPC batches may not contain requests for protocol revision 2026-07-28 or later",
             );
         }
-        if has_modern_protocol_version_header(&headers) {
-            if items.is_empty() {
-                return batch_error("Bad Request: empty JSON-RPC batch");
-            }
-            for message in items {
-                if let Err(mut error) = dispatch::validate_modern_jsonrpc_shape(message) {
-                    error["id"] = Value::Null;
-                    return json_response(StatusCode::BAD_REQUEST, error);
-                }
+        if items.is_empty() {
+            return batch_error("Bad Request: empty JSON-RPC batch");
+        }
+        // SDK 2.0.0 `classifyBatch`: validate every batch element against the
+        // JSON-RPC message union (requests, notifications, result/error
+        // responses) before session routing or tool dispatch.
+        for message in items {
+            if let Err(mut error) = dispatch::validate_jsonrpc_message_union(message) {
+                error["id"] = Value::Null;
+                return json_response(StatusCode::BAD_REQUEST, error);
             }
         }
         // Envelope-free JSON-RPC arrays (including notification-only arrays)
@@ -976,8 +977,8 @@ async fn handle_legacy_post(
     query: std::collections::HashMap<String, String>,
     headers: HeaderMap,
 ) -> Response {
-    if !body.is_array() && !dispatch::is_valid_jsonrpc_response(&body) {
-        if let Err(error) = dispatch::validate_request_id(&body) {
+    if !body.is_array() {
+        if let Err(error) = dispatch::validate_jsonrpc_message_union(&body) {
             return json_response(StatusCode::BAD_REQUEST, error);
         }
     }
@@ -1024,19 +1025,11 @@ async fn dispatch_session(
 ) -> Response {
     let is_batch = body.is_array();
     for message in messages_of(body) {
-        if !message.is_object() || dispatch::is_valid_jsonrpc_response(message) {
-            continue;
-        }
-        if let Err(mut error) = dispatch::validate_request_id(message) {
+        if let Err(mut error) = dispatch::validate_jsonrpc_message_union(message) {
             if is_batch {
                 error["id"] = Value::Null;
             }
             return json_response(StatusCode::BAD_REQUEST, error);
-        }
-        if jsonrpc::is_notification(message) {
-            if let Err(error) = dispatch::validate_modern_jsonrpc_shape(message) {
-                return json_response(StatusCode::BAD_REQUEST, error);
-            }
         }
     }
     let mut responses = ResponseBuffer::new(is_batch);
@@ -1161,7 +1154,7 @@ mod tests {
             ),
             (
                 post_headers(),
-                r#"{"id":1,"method":"initialize"}"#,
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
                 StatusCode::OK,
             ),
         ] {
@@ -1399,7 +1392,12 @@ mod tests {
                     headers.insert(name, value.parse().unwrap());
                 }
             }
-            let response = post(&shared, headers, &json!({"id":1,"method":"initialize"})).await;
+            let response = post(
+                &shared,
+                headers,
+                &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+            )
+            .await;
             if allowed {
                 assert_eq!(response.status(), StatusCode::OK, "{origin:?} {host:?}");
             } else {
@@ -2097,9 +2095,40 @@ mod tests {
         assert_eq!(error["error"]["code"], -32600);
         assert_eq!(error["id"], Value::Null);
 
-        // Valid ID-less JSON-RPC error responses are accepted (HTTP 202 singly
-        // and non-failing in a legacy batch) matching SDK 2.0.0.
-        let idless_error = json!({"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}});
+        // Malformed ID-bearing request later in a legacy batch must also reject
+        // before any preceding `tools/call` executes.
+        let bad_params_batch = json!([
+            {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"test","arguments":{}}},
+            {"jsonrpc":"2.0","id":9,"method":"ping","params":[]}
+        ]);
+        let response = post(&shared, legacy_headers.clone(), &bad_params_batch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["id"], Value::Null);
+
+        // Posted JSON-RPC result with malformed `_meta` must reject singly and in batches.
+        let bad_result = json!({"jsonrpc":"2.0","id":1,"result":{"_meta":3}});
+        let response = post(&shared, legacy_headers.clone(), &bad_result).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32600);
+        let bad_result_batch = json!([
+            {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"test","arguments":{}}},
+            bad_result
+        ]);
+        let response = post(&shared, legacy_headers.clone(), &bad_result_batch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["id"], Value::Null);
+
+        // Valid ID-less JSON-RPC error responses (including extension fields in
+        // `error`) are accepted (HTTP 202 singly and non-failing in a legacy
+        // batch) matching SDK 2.0.0.
+        let idless_error = json!({
+            "jsonrpc": "2.0",
+            "error": {"code": -32700, "message": "Parse error", "reason": "extra"}
+        });
         assert_eq!(
             post(&shared, legacy_headers.clone(), &idless_error)
                 .await
@@ -2326,7 +2355,8 @@ mod tests {
         let id = shared.sessions.create(OutputChannel::Content).await;
         let mut headers = post_headers();
         headers.insert("mcp-session-id", id.parse().unwrap());
-        let mut batch = vec![json!({"method":"ping","id":1}); MAX_JSONRPC_BATCH_LEN];
+        let mut batch =
+            vec![json!({"jsonrpc":"2.0","method":"ping","id":1}); MAX_JSONRPC_BATCH_LEN];
         let response = post(&shared, headers.clone(), &json!(batch)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), 10000)
@@ -2364,7 +2394,10 @@ mod tests {
         let session = shared.sessions.create(OutputChannel::Content).await;
         let mut headers = post_headers();
         headers.insert("mcp-session-id", session.parse().unwrap());
-        for request in [modern_list(), json!({"method":"tools/list","id":1})] {
+        for request in [
+            modern_list(),
+            json!({"jsonrpc":"2.0","method":"tools/list","id":1}),
+        ] {
             let batch = Value::Array(vec![request; 32]);
             let response = post(&shared, headers.clone(), &batch).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -2410,7 +2443,7 @@ mod tests {
                 method.clone(),
                 Query(Default::default()),
                 headers.clone(),
-                Body::from(&b"{\"method\":\"ping\",\"id\":1}"[..]),
+                Body::from(&b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}"[..]),
             )
             .await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND);

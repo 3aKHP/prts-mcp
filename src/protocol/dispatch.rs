@@ -5,7 +5,7 @@ mod envelope;
 
 use envelope::validate_modern_envelope;
 pub(super) use envelope::{
-    is_valid_jsonrpc_response, validate_modern_jsonrpc_shape, validate_request_id,
+    is_valid_jsonrpc_response, validate_jsonrpc_message_union, validate_modern_jsonrpc_shape,
 };
 use serde_json::{json, Value};
 
@@ -209,7 +209,7 @@ async fn handle_legacy_message(
             status_hint: StatusHint::Ok,
         };
     }
-    if let Err(error) = validate_request_id(message) {
+    if let Err(error) = validate_modern_jsonrpc_shape(message) {
         return Dispatched {
             outcome: WireOutcome::Response(error),
             status_hint: StatusHint::BadRequest,
@@ -217,16 +217,7 @@ async fn handle_legacy_message(
     }
     // JSON-RPC notifications (no `id` field) must never execute request
     // handlers or emit unsolicited responses, including inside mixed batches.
-    // Validate JSON-RPC frame shape before accepting so malformed ID-less
-    // frames (e.g. non-object `params`) fail with HTTP 400 / `-32600` like
-    // the pinned SDK instead of returning HTTP 202.
     if jsonrpc::is_notification(message) {
-        if let Err(error) = validate_modern_jsonrpc_shape(message) {
-            return Dispatched {
-                outcome: WireOutcome::Response(error),
-                status_hint: StatusHint::BadRequest,
-            };
-        }
         return Dispatched {
             outcome: WireOutcome::Accepted,
             status_hint: StatusHint::Ok,
@@ -953,10 +944,24 @@ mod tests {
             handle_http_legacy(&mut state, &valid, OutputChannel::Content, &app, &[]).await;
         assert!(matches!(accepted.outcome, WireOutcome::Accepted));
 
-        // SDK 2.0.0 `JSONRPCErrorResponseSchema` permits omitted `id`.
-        let idless_error = json!({"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}});
+        // SDK 2.0.0 `JSONRPCErrorResponseSchema` permits omitted `id` and
+        // extension properties inside `error`.
+        let idless_error = json!({
+            "jsonrpc": "2.0",
+            "error": {"code": -32700, "message": "Parse error", "reason": "extra"}
+        });
         let accepted =
             handle_http_legacy(&mut state, &idless_error, OutputChannel::Content, &app, &[]).await;
         assert!(matches!(accepted.outcome, WireOutcome::Accepted));
+
+        // SDK 2.0.0 `ResultSchema` requires optional `result._meta` to be an object.
+        let bad_result = json!({"jsonrpc":"2.0","id":1,"result":{"_meta":3}});
+        let rejected =
+            handle_http_legacy(&mut state, &bad_result, OutputChannel::Content, &app, &[]).await;
+        assert_eq!(rejected.status_hint, StatusHint::BadRequest);
+        let WireOutcome::Response(err) = rejected.outcome else {
+            panic!("malformed result._meta must return BadRequest");
+        };
+        assert_eq!(err["error"]["code"], -32600);
     }
 }
