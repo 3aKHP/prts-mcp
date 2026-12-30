@@ -92,6 +92,13 @@ impl AppHandle {
         self.data.snapshot()
     }
 
+    /// Cooperative-cancellation snapshot resolution for bounded workers.
+    pub(crate) fn snapshot_cancellable(
+        &self,
+    ) -> Result<std::sync::Arc<crate::app::DataView>, String> {
+        self.data.snapshot_cancellable()
+    }
+
     /// Static sync target for excel (missing-data message wording).
     pub fn excel_path(&self) -> std::path::PathBuf {
         self.data.config().excel_path.clone()
@@ -154,9 +161,7 @@ impl Drop for CancelOnDrop {
 pub(super) fn snapshot_for_tool(
     app: &AppHandle,
 ) -> Result<Arc<crate::domain::view::DataView>, String> {
-    let view = app.snapshot();
-    crate::text::cancellation::check()?;
-    Ok(view)
+    app.snapshot_cancellable()
 }
 
 /// Keep `DataView` destruction (parsed dataset caches, DB/ZIP handles) off the

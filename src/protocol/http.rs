@@ -561,9 +561,7 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
         let snap_token = Arc::clone(&token);
         let (effective_backend, has_database, permit) = match tokio::task::spawn_blocking(move || {
             let _scope = crate::text::cancellation::Scope::enter(snap_token);
-            crate::text::cancellation::check()?;
-            let view = app.snapshot();
-            crate::text::cancellation::check()?;
+            let view = app.snapshot_cancellable()?;
             let effective = view.effective_backend();
             let has_db = view.database.is_some();
             // Drop the DataView snapshot on this blocking worker rather than

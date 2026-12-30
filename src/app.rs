@@ -8,7 +8,8 @@
 //! new snapshot while in-flight calls keep reading the retained old tree.
 
 pub use crate::domain::view::DataView;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::config::{DataBackend, RuntimeConfig};
 
@@ -117,12 +118,91 @@ fn activation_signature(config: &RuntimeConfig) -> String {
     }
 }
 
+const SNAPSHOT_WAIT_POLL: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
+struct SnapshotSlotState {
+    view: Option<Arc<DataView>>,
+    initializing: bool,
+}
+
+#[derive(Default)]
+struct SnapshotSlot {
+    state: Mutex<SnapshotSlotState>,
+    ready: Condvar,
+}
+
+struct SnapshotInitGuard<'a> {
+    slot: &'a SnapshotSlot,
+    done: bool,
+}
+
+impl Drop for SnapshotInitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Ok(mut state) = self.slot.state.lock() {
+                state.initializing = false;
+            }
+            self.slot.ready.notify_all();
+        }
+    }
+}
+
+impl SnapshotSlot {
+    fn get_or_init(
+        &self,
+        cancellable: bool,
+        init: impl FnOnce() -> Arc<DataView>,
+    ) -> Result<Arc<DataView>, String> {
+        let mut state = self.state.lock().expect("snapshot slot lock");
+        loop {
+            if let Some(view) = state.view.as_ref() {
+                return Ok(Arc::clone(view));
+            }
+            if cancellable {
+                crate::text::cancellation::check()?;
+            }
+            if !state.initializing {
+                state.initializing = true;
+                break;
+            }
+            if cancellable {
+                let (next, _) = self
+                    .ready
+                    .wait_timeout(state, SNAPSHOT_WAIT_POLL)
+                    .expect("snapshot slot lock");
+                state = next;
+            } else {
+                state = self.ready.wait(state).expect("snapshot slot lock");
+            }
+        }
+        drop(state);
+
+        let mut guard = SnapshotInitGuard {
+            slot: self,
+            done: false,
+        };
+        let view = init();
+        {
+            let mut state = self.state.lock().expect("snapshot slot lock");
+            state.view = Some(Arc::clone(&view));
+            state.initializing = false;
+            guard.done = true;
+        }
+        self.ready.notify_all();
+        if cancellable {
+            crate::text::cancellation::check()?;
+        }
+        Ok(view)
+    }
+}
+
 /// Shared dynamic data state with signature-keyed snapshot caching: same
 /// pointer files → same `Arc<DataView>` (cheap steady state); a changed
 /// signature re-resolves. In-flight callers keep their old snapshot.
 struct CachedView {
     signature: String,
-    view: Arc<OnceLock<Arc<DataView>>>,
+    view: Arc<SnapshotSlot>,
 }
 
 pub struct DataState {
@@ -140,24 +220,37 @@ impl DataState {
 
     /// One consistent generation snapshot for a complete tool call.
     pub fn snapshot(&self) -> Arc<DataView> {
+        self.snapshot_inner(false)
+            .expect("non-cancellable snapshot cannot be cancelled")
+    }
+
+    /// Cooperative-cancellation variant for bounded request/diagnostics workers:
+    /// waiters blocked on a cold signature open exit promptly on cancellation
+    /// while the initializer finishes safely.
+    pub(crate) fn snapshot_cancellable(&self) -> Result<Arc<DataView>, String> {
+        crate::text::cancellation::check()?;
+        self.snapshot_inner(true)
+    }
+
+    fn snapshot_inner(&self, cancellable: bool) -> Result<Arc<DataView>, String> {
         if let Err(error) = crate::sync::source_guard::verify_data(&self.config) {
             crate::log_warn(&error);
             self.invalidate();
-            return Arc::new(DataView::unavailable());
+            return Ok(Arc::new(DataView::unavailable()));
         }
-        let view = self.snapshot_resolved();
+        let view = self.snapshot_resolved(cancellable)?;
         // A default reader may have started before a custom process bound
         // an empty shared directory. Recheck after resolving/caching files:
         // custom writers publish their immutable marker before those files.
         if let Err(error) = crate::sync::source_guard::verify_data(&self.config) {
             crate::log_warn(&error);
             self.invalidate();
-            return Arc::new(DataView::unavailable());
+            return Ok(Arc::new(DataView::unavailable()));
         }
-        view
+        Ok(view)
     }
 
-    fn snapshot_resolved(&self) -> Arc<DataView> {
+    fn snapshot_resolved(&self, cancellable: bool) -> Result<Arc<DataView>, String> {
         let signature = activation_signature(&self.config);
         // Share a single cold open per signature. Hashing and dropping an old
         // generation happen outside the cache lock. An invalidated initializer
@@ -176,7 +269,7 @@ impl DataState {
         };
         let slot = Arc::clone(&cache.as_ref().expect("snapshot slot installed").view);
         drop(cache);
-        let resolved = Arc::clone(slot.get_or_init(|| {
+        let resolved = slot.get_or_init(cancellable, || {
             let view = Arc::new(resolve_view(&self.config));
             crate::log_info(&format!(
                 "Data backend preference={:?}, effective={}, JSON fallback permitted={}",
@@ -185,7 +278,7 @@ impl DataState {
                 self.config.allow_json_fallback
             ));
             view
-        }));
+        });
         // Keep the previous generation (and its GameDb strong Arc) alive until
         // resolve_view finishes so unchanged databases stay in the weak registry.
         drop(previous);
@@ -699,5 +792,67 @@ mod tests {
         assert!(Arc::ptr_eq(&upgraded, second_db));
         drop((state, second, upgraded));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_snapshot_waiter_exits_while_initializer_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let slot = Arc::new(SnapshotSlot::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let release_guard = ReleaseOnDrop(Arc::clone(&release));
+
+        let init_slot = Arc::clone(&slot);
+        let init_release = Arc::clone(&release);
+        let initializer = std::thread::spawn(move || {
+            init_slot
+                .get_or_init(false, || {
+                    let _ = started_tx.send(());
+                    while !init_release.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Arc::new(DataView::unavailable())
+                })
+                .unwrap()
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initializer should start");
+
+        let token = Arc::new(AtomicBool::new(false));
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let w_slot = Arc::clone(&slot);
+        let w_token = Arc::clone(&token);
+        let waiter = std::thread::spawn(move || {
+            let _scope = crate::text::cancellation::Scope::enter(w_token);
+            let res = w_slot
+                .get_or_init(true, || unreachable!("waiter must not initialize"))
+                .map(|_| ());
+            let _ = waiter_tx.send(res);
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        token.store(true, Ordering::Release);
+
+        let waiter_res = waiter_rx.recv_timeout(Duration::from_secs(2));
+        let init_still_blocked = !release.load(Ordering::Acquire);
+        drop(release_guard);
+        let initialized = initializer.join().unwrap();
+        let _ = waiter.join();
+
+        let err = waiter_res
+            .expect("cancelled snapshot waiter timed out while initializer was running")
+            .expect_err("cancelled snapshot waiter must fail");
+        assert!(!err.is_empty());
+        assert!(init_still_blocked);
+        assert!(initialized.database.is_none());
     }
 }

@@ -89,11 +89,11 @@ impl Datasets {
                     return Ok(typed);
                 }
             }
+            crate::text::cancellation::check()?;
             if !state.loading {
                 state.loading = true;
                 break;
             }
-            crate::text::cancellation::check()?;
             let (next, _) = slot
                 .ready
                 .wait_timeout(state, SINGLE_FLIGHT_POLL)
@@ -114,6 +114,13 @@ impl Datasets {
                 return Err(err);
             }
         };
+        // Never publish a derived value built while cancelled: optional inner
+        // dataset lookups (such as operator names in mode providers) may have
+        // returned a cancellation error that the provider downgraded with `.ok()`.
+        if let Err(err) = crate::text::cancellation::check() {
+            crate::diagnostics::record_load_failed(name);
+            return Err(err);
+        }
         let count = count_of(&value);
         let value = Arc::new(value);
         {
@@ -252,16 +259,25 @@ mod tests {
 
     #[test]
     fn cancelled_cold_load_waiter_exits_while_builder_runs() {
+        use std::sync::mpsc;
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
         let ds = Arc::new(Datasets::new());
-        let entered = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
         let release = Arc::new(AtomicBool::new(false));
+        let release_guard = ReleaseOnDrop(Arc::clone(&release));
 
         let b_ds = Arc::clone(&ds);
-        let b_entered = Arc::clone(&entered);
         let b_release = Arc::clone(&release);
         let builder = std::thread::spawn(move || {
             b_ds.get_or_load("slow", || {
-                b_entered.store(true, Ordering::Release);
+                let _ = entered_tx.send(());
                 while !b_release.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -269,29 +285,56 @@ mod tests {
             })
             .unwrap()
         });
-        while !entered.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("builder should start");
 
         let token = Arc::new(AtomicBool::new(false));
+        let (waiter_tx, waiter_rx) = mpsc::channel();
         let w_ds = Arc::clone(&ds);
         let w_token = Arc::clone(&token);
         let waiter = std::thread::spawn(move || {
             let _scope = crate::text::cancellation::Scope::enter(w_token);
-            w_ds.get_or_load("slow", || Ok(vec![99i64]))
+            let res = w_ds.get_or_load("slow", || Ok(vec![99i64]));
+            let _ = waiter_tx.send(res);
         });
         std::thread::sleep(Duration::from_millis(15));
         token.store(true, Ordering::Release);
 
-        // Waiter must exit promptly while the builder is still blocked.
-        let waiter_err = waiter
-            .join()
-            .unwrap()
+        // Waiter must exit promptly (bounded wait) while builder is still blocked.
+        let waiter_res = waiter_rx.recv_timeout(Duration::from_secs(2));
+        let builder_still_blocked = !release.load(Ordering::Acquire);
+        drop(release_guard);
+        let built = builder.join().unwrap();
+        let _ = waiter.join();
+
+        let waiter_err = waiter_res
+            .expect("cancelled waiter timed out while builder was running")
             .expect_err("cancelled waiter must fail");
         assert!(!waiter_err.is_empty());
-        assert!(!release.load(Ordering::Acquire));
+        assert!(builder_still_blocked);
+        assert_eq!(*built, vec![42]);
+    }
 
-        release.store(true, Ordering::Release);
-        assert_eq!(*builder.join().unwrap(), vec![42]);
+    #[test]
+    fn cancelled_outer_load_does_not_publish_incomplete_projection() {
+        let ds = Datasets::new();
+        let token = Arc::new(AtomicBool::new(false));
+        let err = {
+            let _scope = crate::text::cancellation::Scope::enter(Arc::clone(&token));
+            ds.get_or_load("mode_projection", || {
+                token.store(true, Ordering::Release);
+                // Simulate an optional dependency lookup that suppressed
+                // cancellation via `.ok()` and returned partial data.
+                let _missing = ds
+                    .get_or_load::<Vec<i64>>("character_table", || Ok(vec![1]))
+                    .ok();
+                Ok(vec![0i64])
+            })
+        }
+        .expect_err("cancelled load must not publish incomplete value");
+        assert!(!err.is_empty());
+        assert!(!ds.is_loaded("mode_projection"));
+        assert!(!ds.is_loaded("character_table"));
     }
 }

@@ -855,6 +855,7 @@ mod tests {
     #[test]
     fn cancelled_story_index_waiter_exits_while_builder_runs() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
         let dir =
             std::env::temp_dir().join(format!("prts-story-waiter-cancel-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -880,28 +881,36 @@ mod tests {
             state.current = None;
             state.building = true;
         }
-        let _reset = StoryBuildGuard { cache, done: false };
+        let reset = StoryBuildGuard { cache, done: false };
 
         let token = Arc::new(AtomicBool::new(false));
+        let (waiter_tx, waiter_rx) = mpsc::channel();
         let w_path = zip_path.clone();
         let w_store = Arc::clone(&store);
         let w_token = Arc::clone(&token);
         let waiter = std::thread::spawn(move || {
             let _scope = cancellation::Scope::enter(w_token);
-            story_search_index_with_datasets(&w_path, &w_store, None)
+            let res = story_search_index_with_datasets(&w_path, &w_store, None).map(|_| ());
+            let _ = waiter_tx.send(res);
         });
         std::thread::sleep(Duration::from_millis(15));
         token.store(true, Ordering::Release);
 
-        let Err(err) = waiter.join().unwrap() else {
-            panic!("cancelled waiter must not block until builder finishes");
-        };
+        // Bounded wait so a regression fails fast instead of hanging CI; always
+        // release the builder guard before asserting or joining the waiter.
+        let waiter_res = waiter_rx.recv_timeout(Duration::from_secs(2));
+        let still_building = cache.state.lock().unwrap().building;
+        drop(reset);
+        let _ = waiter.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let err = waiter_res
+            .expect("cancelled waiter timed out while builder flag was active")
+            .expect_err("cancelled waiter must not block until builder finishes");
         assert!(!err.is_empty());
         assert!(
-            cache.state.lock().unwrap().building,
+            still_building,
             "builder flag must still be active when waiter exits"
         );
-        drop(_reset);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
