@@ -17,6 +17,8 @@ use super::packed_lines::PackedLines;
 use super::reader::{
     format_line_parts, is_memoir_event, load_event_table, py_repr, read_story_from_store,
 };
+use crate::domain::datasets::Datasets;
+use crate::domain::view::DataView;
 use crate::storage::ZipStore;
 use crate::text::cancellation;
 
@@ -51,21 +53,23 @@ struct SharedIndex {
 
 static INDEX_CACHE: OnceLock<Mutex<Option<SharedIndex>>> = OnceLock::new();
 
+type JobManifestEntry = (String, String, String, String);
+
 struct PartialStoryIndex {
     identity: String,
+    /// Exact job manifest `(event_id, story_key, story_code, story_name)` for
+    /// this build. If an optional supplement appears/disappears across retries,
+    /// the checkpoint is discarded instead of publishing mismatched ordinals.
+    manifest: Vec<JobManifestEntry>,
     /// Only successfully parsed chapters are checkpointed so transient read
     /// failures (even if surfaced as missing) are always retried on resume.
     completed: std::collections::BTreeMap<usize, StorySearchChapter>,
 }
 
-static PARTIAL_INDEX_CACHE: OnceLock<Mutex<Option<PartialStoryIndex>>> = OnceLock::new();
+type PartialStoryIndexSlot = Mutex<Option<PartialStoryIndex>>;
 
 fn cache() -> &'static Mutex<Option<SharedIndex>> {
     INDEX_CACHE.get_or_init(|| Mutex::new(None))
-}
-
-fn partial_cache() -> &'static Mutex<Option<PartialStoryIndex>> {
-    PARTIAL_INDEX_CACHE.get_or_init(|| Mutex::new(None))
 }
 
 /// `zip:{path}:{size}:{mtime_ns}` — the TS ZipStore descriptor.
@@ -103,10 +107,22 @@ pub fn index_build_count() -> u64 {
 
 /// The shared index: cached by opened archive identity, rebuilt once per archive generation.
 pub fn story_search_index(
-    _zip_path: &Path,
+    zip_path: &Path,
     store: &ZipStore,
 ) -> Result<Arc<StorySearchIndex>, String> {
+    story_search_index_with_datasets(zip_path, store, None)
+}
+
+/// Generation-scoped index builder: resumable checkpoint state lives inside
+/// `datasets` (attached to the owning `DataView`) so it is automatically
+/// released whenever the generation expires or switches to SQLite.
+pub(crate) fn story_search_index_with_datasets(
+    _zip_path: &Path,
+    store: &ZipStore,
+    datasets: Option<&Datasets>,
+) -> Result<Arc<StorySearchIndex>, String> {
     const SLOT: &str = "story_search:story_search_index";
+    const PARTIAL_SLOT: &str = "story_search:partial_index";
     let mut guard = cache().lock().expect("story index lock");
     cancellation::check()?;
     let identity = store.opened_identity()?;
@@ -119,9 +135,12 @@ pub fn story_search_index(
     }
     crate::diagnostics::record_miss(SLOT);
     let identity_key = identity.unwrap_or_default();
+    let partial_slot =
+        datasets.map(|ds| ds.get_or_init_state::<PartialStoryIndexSlot>(PARTIAL_SLOT));
     let index = Arc::new(build_story_search_index_resumable(
         store,
         (!identity_key.is_empty()).then_some(identity_key.as_str()),
+        partial_slot.as_deref(),
     )?);
     let builds = guard.as_ref().map(|s| s.builds + 1).unwrap_or(1);
     crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
@@ -136,6 +155,7 @@ pub fn story_search_index(
 fn build_story_search_index_resumable(
     store: &ZipStore,
     descriptor: Option<&str>,
+    partial_slot: Option<&PartialStoryIndexSlot>,
 ) -> Result<StorySearchIndex, String> {
     let table = load_event_table(store)?;
     let mut event_ids = HashSet::new();
@@ -175,7 +195,7 @@ fn build_story_search_index_resumable(
             jobs.push((ev_id.as_str(), story_txt, d));
         }
     }
-    let chapters = load_index_chapters(store, &jobs, descriptor)?;
+    let chapters = load_index_chapters(store, &jobs, descriptor, partial_slot)?;
     Ok(StorySearchIndex {
         event_ids,
         chapters,
@@ -184,22 +204,50 @@ fn build_story_search_index_resumable(
 
 type ChapterJob<'a> = (&'a str, &'a str, &'a Value);
 
+fn job_manifest(jobs: &[ChapterJob<'_>]) -> Vec<JobManifestEntry> {
+    jobs.iter()
+        .map(|(event_id, story_key, data)| {
+            (
+                (*event_id).to_owned(),
+                (*story_key).to_owned(),
+                data.get("storyCode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                data.get("storyName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
 /// At most four readers share serialized ZIP access, then parse independently.
 /// Ordinals restore the exact oracle order, including which failure surfaces.
-/// When a descriptor is provided, completed chapters are kept in private
-/// resumable state across timeouts without publishing an incomplete index.
+/// When a generation-scoped `partial_slot` and archive identity are provided,
+/// completed chapters are kept in generation-private resumable state across
+/// timeouts without publishing an incomplete index.
 fn load_index_chapters(
     store: &ZipStore,
     jobs: &[ChapterJob<'_>],
     identity: Option<&str>,
+    partial_slot: Option<&PartialStoryIndexSlot>,
 ) -> Result<Vec<StorySearchChapter>, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    let manifest = if identity.is_some() && partial_slot.is_some() {
+        Some(job_manifest(jobs))
+    } else {
+        None
+    };
     let mut completed_map = identity
-        .and_then(|key| {
-            let mut partial = partial_cache().lock().expect("partial story index lock");
+        .zip(partial_slot)
+        .and_then(|(key, slot)| {
+            let expected = manifest.as_ref()?;
+            let mut partial = slot.lock().expect("partial story index lock");
             partial
                 .take()
-                .filter(|entry| entry.identity == key)
+                .filter(|entry| entry.identity == key && &entry.manifest == expected)
                 .map(|entry| entry.completed)
         })
         .unwrap_or_default();
@@ -269,15 +317,16 @@ fn load_index_chapters(
         }
     }
     // An interrupted build preserves only successfully loaded chapters keyed
-    // to the opened archive identity; any error/missing chapter is retried.
+    // to the opened archive identity and job manifest inside the owning
+    // generation's `Datasets`; any error/missing chapter is retried.
     if let Err(error) = cancellation::check() {
-        if let Some(key) = identity {
+        if let (Some(key), Some(slot), Some(manifest)) = (identity, partial_slot, manifest) {
             if !completed_map.is_empty() {
-                *partial_cache().lock().expect("partial story index lock") =
-                    Some(PartialStoryIndex {
-                        identity: key.to_owned(),
-                        completed: completed_map,
-                    });
+                *slot.lock().expect("partial story index lock") = Some(PartialStoryIndex {
+                    identity: key.to_owned(),
+                    manifest,
+                    completed: completed_map,
+                });
             }
         }
         return Err(error);
@@ -312,6 +361,32 @@ pub fn build_story_search(
     )
 }
 
+pub(crate) fn build_story_search_for_view(
+    view: &DataView,
+    pattern: &str,
+    character: Option<&str>,
+    line_type: Option<&str>,
+    context_lines: i64,
+    max_results: i64,
+    event_id: Option<&str>,
+) -> Result<Value, String> {
+    let store = view
+        .story_store()
+        .ok_or_else(|| "剧情数据不可用。".to_string())?;
+    build_story_search_inner(
+        &store,
+        Some(&view.datasets),
+        StorySearchArgs {
+            pattern,
+            character,
+            line_type,
+            context_lines,
+            max_results,
+            event_id,
+        },
+    )
+}
+
 pub(crate) fn build_story_search_from_store(
     store: &ZipStore,
     pattern: &str,
@@ -321,6 +396,42 @@ pub(crate) fn build_story_search_from_store(
     max_results: i64,
     event_id: Option<&str>,
 ) -> Result<Value, String> {
+    build_story_search_inner(
+        store,
+        None,
+        StorySearchArgs {
+            pattern,
+            character,
+            line_type,
+            context_lines,
+            max_results,
+            event_id,
+        },
+    )
+}
+
+struct StorySearchArgs<'a> {
+    pattern: &'a str,
+    character: Option<&'a str>,
+    line_type: Option<&'a str>,
+    context_lines: i64,
+    max_results: i64,
+    event_id: Option<&'a str>,
+}
+
+fn build_story_search_inner(
+    store: &ZipStore,
+    datasets: Option<&Datasets>,
+    args: StorySearchArgs<'_>,
+) -> Result<Value, String> {
+    let StorySearchArgs {
+        pattern,
+        character,
+        line_type,
+        context_lines,
+        max_results,
+        event_id,
+    } = args;
     let zip_path = store.zip_path();
     if max_results < 1 {
         return Err("max_results 必须 >= 1。".to_string());
@@ -365,8 +476,8 @@ pub(crate) fn build_story_search_from_store(
             );
         }
     }
-    let index =
-        story_search_index(zip_path, store).map_err(|e| format!("读取剧情数据索引失败：{e}"))?;
+    let index = story_search_index_with_datasets(zip_path, store, datasets)
+        .map_err(|e| format!("读取剧情数据索引失败：{e}"))?;
 
     if let Some(event_id) = event_id {
         if !index.event_ids.contains(event_id) {
@@ -492,4 +603,145 @@ pub fn render_story_search(data: &Value) -> String {
         ));
     }
     parts.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn write_story_zip(path: &Path, chapters: &[(&str, &str)]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        let infos: Vec<Value> = chapters
+            .iter()
+            .enumerate()
+            .map(|(idx, (key, _))| {
+                json!({
+                    "storyTxt": key,
+                    "storyCode": format!("ST-{}", idx + 1),
+                    "storyName": format!("Chapter {}", idx + 1),
+                    "storySort": idx as i64,
+                })
+            })
+            .collect();
+        let review = json!({
+            "ev_test": {
+                "entryType": "ACTIVITY",
+                "name": "Test Event",
+                "infoUnlockDatas": infos,
+            }
+        });
+        zip.start_file("zh_CN/gamedata/excel/story_review_table.json", options)
+            .unwrap();
+        zip.write_all(&serde_json::to_vec(&review).unwrap())
+            .unwrap();
+        for (key, text) in chapters {
+            let entry = format!("zh_CN/gamedata/story/{key}.json");
+            let doc = json!({
+                "storyList": [
+                    { "prop": "name", "attributes": { "name": "Amiya", "content": text } }
+                ]
+            });
+            zip.start_file(entry, options).unwrap();
+            zip.write_all(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn partial_story_index_is_generation_scoped_and_validates_job_manifest() {
+        let dir = std::env::temp_dir().join(format!("prts-story-partial-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("story.zip");
+        write_story_zip(&zip_path, &[("ch1", "hello one"), ("ch2", "hello two")]);
+        let store = ZipStore::new(&zip_path);
+        let identity = store.opened_identity().unwrap().unwrap();
+        let jobs_full_data = [
+            json!({"storyTxt": "ch1", "storyCode": "ST-1", "storyName": "Chapter 1"}),
+            json!({"storyTxt": "ch2", "storyCode": "ST-2", "storyName": "Chapter 2"}),
+        ];
+        let jobs_full: Vec<ChapterJob<'_>> = vec![
+            ("ev_test", "ch1", &jobs_full_data[0]),
+            ("ev_test", "ch2", &jobs_full_data[1]),
+        ];
+
+        // Seed a generation-scoped partial checkpoint inside Datasets.
+        let datasets = Arc::new(Datasets::new());
+        let slot =
+            datasets.get_or_init_state::<PartialStoryIndexSlot>("story_search:partial_index");
+        {
+            let mut guard = slot.lock().unwrap();
+            let mut completed = std::collections::BTreeMap::new();
+            completed.insert(
+                0,
+                StorySearchChapter {
+                    event_id: "ev_test".into(),
+                    story_key: "ch1".into(),
+                    story_code: "ST-1".into(),
+                    story_name: "Chapter 1".into(),
+                    lines: PackedLines::new(Vec::new()),
+                },
+            );
+            completed.insert(
+                1,
+                StorySearchChapter {
+                    event_id: "ev_supplement".into(),
+                    story_key: "supp".into(),
+                    story_code: "SUP-1".into(),
+                    story_name: "Supplement".into(),
+                    lines: PackedLines::new(Vec::new()),
+                },
+            );
+            *guard = Some(PartialStoryIndex {
+                identity: identity.clone(),
+                manifest: vec![
+                    (
+                        "ev_test".into(),
+                        "ch1".into(),
+                        "ST-1".into(),
+                        "Chapter 1".into(),
+                    ),
+                    (
+                        "ev_supplement".into(),
+                        "supp".into(),
+                        "SUP-1".into(),
+                        "Supplement".into(),
+                    ),
+                ],
+                completed,
+            });
+        }
+
+        // If the rebuilt job manifest differs (supplement absent), stale checkpoint
+        // entries must be discarded rather than published into the result.
+        let jobs_without_supp = vec![("ev_test", "ch1", &jobs_full_data[0])];
+        let chapters =
+            load_index_chapters(&store, &jobs_without_supp, Some(&identity), Some(&slot)).unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].event_id, "ev_test");
+        assert_eq!(chapters[0].lines.len(), 1);
+
+        // Cancelled build stores partial progress inside `slot`, and dropping the
+        // owning `Datasets` generation releases it cleanly.
+        let token = Arc::new(AtomicBool::new(true));
+        let err = {
+            let _scope = cancellation::Scope::enter(Arc::clone(&token));
+            load_index_chapters(&store, &jobs_full, Some(&identity), Some(&slot))
+        }
+        .err()
+        .expect("cancelled build should fail");
+        assert!(err.contains("cancelled") || err.contains("timed out") || !err.is_empty());
+        token.store(false, Ordering::Relaxed);
+        let weak_slot = Arc::downgrade(&slot);
+        drop(slot);
+        drop(datasets);
+        assert!(
+            weak_slot.upgrade().is_none(),
+            "partial index state must be released when owning Datasets generation drops"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

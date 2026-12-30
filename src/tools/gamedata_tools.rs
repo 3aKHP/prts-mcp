@@ -27,7 +27,10 @@ pub fn get_operator_archives(app: &AppHandle, arguments: &Value) -> DispatchResu
         return invalid_args("get_operator_archives", joined);
     }
     let name = name.expect("required_string ok");
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     DispatchResult::Outcome(ToolOutcome::text(operator::get_operator_archives(
         &view,
         &app.excel_path(),
@@ -42,7 +45,10 @@ pub fn get_operator_voicelines(app: &AppHandle, arguments: &Value) -> DispatchRe
         return invalid_args("get_operator_voicelines", joined);
     }
     let name = name.expect("required_string ok");
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     DispatchResult::Outcome(ToolOutcome::text(operator::get_operator_voicelines(
         &view,
         &app.excel_path(),
@@ -65,7 +71,10 @@ pub fn get_operator_basic_info(app: &AppHandle, arguments: &Value) -> DispatchRe
             "name: Invalid input: expected string, received undefined".to_string(),
         );
     };
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     let excel_path = app.excel_path();
 
     if action != "stats" && (phase.is_some() || level.is_some()) {
@@ -120,7 +129,10 @@ pub fn list_enemies(app: &AppHandle, arguments: &Value) -> DispatchResult {
     if let Err(joined) = args.finish() {
         return invalid_args("list_enemies", joined);
     }
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     match enemy::build_enemies_listing(
         &view,
         &app.excel_path(),
@@ -150,7 +162,10 @@ pub fn get_enemy_info(app: &AppHandle, arguments: &Value) -> DispatchResult {
             "name: Invalid input: expected string, received undefined".to_string(),
         );
     };
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     // `if (stage_id)` — empty string is falsy and takes the handbook path.
     if let Some(stage_id) = stage_id.filter(|s| !s.is_empty()) {
         return DispatchResult::Outcome(ToolOutcome::text(stage_enemy::get_enemy_stage_info(
@@ -184,7 +199,10 @@ pub fn get_stage_enemies(app: &AppHandle, arguments: &Value) -> DispatchResult {
             "stage_id: Invalid input: expected string, received undefined".to_string(),
         );
     };
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     match stage_enemy::build_stage_enemies(&view, &app.levels_path(), &stage_id) {
         Ok(data) => DispatchResult::Outcome(ToolOutcome {
             summary_override: Some(format!(
@@ -251,7 +269,10 @@ pub fn list_stages(app: &AppHandle, arguments: &Value) -> DispatchResult {
     if let Err(joined) = args.finish() {
         return invalid_args("list_stages", joined);
     }
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     match stage::list_stages(
         &view,
         &app.excel_path(),
@@ -279,7 +300,10 @@ pub fn get_stage_info(app: &AppHandle, arguments: &Value) -> DispatchResult {
             "stage_id: Invalid input: expected string, received undefined".to_string(),
         );
     };
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     match stage::build_stage_info(&view, &app.excel_path(), &stage_id) {
         Ok(data) => DispatchResult::Outcome(ToolOutcome {
             summary_override: Some(format!(
@@ -302,7 +326,10 @@ pub fn list_items(app: &AppHandle, arguments: &Value) -> DispatchResult {
     if let Err(joined) = args.finish() {
         return invalid_args("list_items", joined);
     }
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     match item::build_items_listing(&view, &app.excel_path(), category.as_deref(), limit, offset) {
         Ok(data) => DispatchResult::Outcome(ToolOutcome::structured(
             item::render_items_listing(&data),
@@ -324,7 +351,10 @@ pub fn get_item_info(app: &AppHandle, arguments: &Value) -> DispatchResult {
             "name: Invalid input: expected string, received undefined".to_string(),
         );
     };
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     match item::build_item_info(&view, &app.excel_path(), &name) {
         Ok(data) => DispatchResult::Outcome(ToolOutcome {
             summary_override: Some(format!(
@@ -359,7 +389,10 @@ pub fn search(app: &AppHandle, arguments: &Value) -> DispatchResult {
     }
     let scope = scope.expect("required_enum ok");
     let pattern = pattern.expect("required_string ok");
-    let view = app.snapshot();
+    let view = match super::snapshot_for_tool(app) {
+        Ok(view) => view,
+        Err(error) => return DispatchResult::RpcError(-32603, error),
+    };
     match search::build_search(
         &view,
         &app.excel_path(),

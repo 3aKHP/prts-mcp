@@ -515,8 +515,14 @@ async fn debug_response(snapshot: impl FnOnce() -> Value + Send + 'static) -> Re
             .acquire()
             .await
             .expect("diagnostics semaphore remains open");
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel = crate::tools::CancelOnDrop(Arc::clone(&token));
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _scope = crate::text::cancellation::Scope::enter(token);
+            if crate::text::cancellation::check().is_err() {
+                return diagnostics_timeout();
+            }
             json_response(StatusCode::OK, snapshot())
         })
         .await
@@ -549,12 +555,21 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
             .acquire()
             .await
             .expect("diagnostics semaphore remains open");
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel = crate::tools::CancelOnDrop(Arc::clone(&token));
         let observations = shared.sessions.observations().await;
         let idle_timeout = shared.sessions.idle_timeout_ms();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
+            let _scope = crate::text::cancellation::Scope::enter(token);
+            if crate::text::cancellation::check().is_err() {
+                return diagnostics_timeout();
+            }
             let view = shared.app.snapshot();
+            if crate::text::cancellation::check().is_err() {
+                return diagnostics_timeout();
+            }
+            let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
             let config = shared.app.config();
             snapshot["data_backend"] = json!({
                 "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
@@ -1539,5 +1554,23 @@ mod tests {
         assert!(body.next().await.is_none());
         assert_eq!(start.elapsed(), Duration::from_secs(32));
         assert!(!sessions.contains(&id).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn debug_response_timeout_cancels_before_running_snapshot() {
+        let permit1 = DIAGNOSTICS_SLOTS.acquire().await.unwrap();
+        let permit2 = DIAGNOSTICS_SLOTS.acquire().await.unwrap();
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let response = debug_response(move || {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            json!({"ok": true})
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(read_json(response).await["error"], "diagnostics timed out");
+        drop(permit1);
+        drop(permit2);
+        assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

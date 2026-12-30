@@ -547,9 +547,12 @@ impl ZipStore {
         }
     }
 
-    /// TS `close()` drops the cached archive (resource release only).
+    /// TS `close()` drops the cached archive and any lazily opened database
+    /// handle (resource release only; explicitly pinned `from_database`
+    /// snapshots remain intact).
     pub fn close(&self) {
         *self.cache.lock().expect("ZipStore lock") = ZipHandle::Unopened;
+        *self.opened_database.lock().expect("ZipStore db lock") = None;
     }
 }
 
@@ -986,6 +989,63 @@ mod tests {
             .read_to_string_with_limit("over.json", "over.json", 64)
             .unwrap_err();
         assert!(err.to_string().contains("64-byte limit"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_store_close_releases_lazy_database_but_preserves_pinned_snapshot() {
+        let dir = std::env::temp_dir().join(format!("prts-zip-close-db-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("story.sqlite");
+        let write_db = |path: &Path, marker: &str| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(include_str!("../../contracts/sqlite-schema-v1.sql"))
+                .unwrap();
+            for (k, v) in [
+                ("contract", crate::storage::sqlite::CONTRACT),
+                ("index_version", "1"),
+                ("language", "zh_CN"),
+                ("sources_complete", "1"),
+                ("derived_complete", "1"),
+                ("story_available", "1"),
+                ("source_version", marker),
+            ] {
+                conn.execute("INSERT INTO meta VALUES(?1,?2)", [k, v])
+                    .unwrap();
+            }
+        };
+        write_db(&db_path, "v1");
+        let lazy = ZipStore::new(&db_path);
+        let first_db = lazy.database_handle().unwrap().unwrap();
+        assert_eq!(
+            first_db.metadata("source_version").unwrap().as_deref(),
+            Some("v1")
+        );
+
+        let pinned = ZipStore::from_database(Arc::clone(&first_db));
+        let replacement = dir.join("story-v2.sqlite");
+        write_db(&replacement, "v2");
+        std::fs::rename(&replacement, &db_path).unwrap();
+
+        // Closing the lazy store drops its cached handle so reopening sees v2.
+        lazy.close();
+        let reopened = lazy.database_handle().unwrap().unwrap();
+        assert_eq!(
+            reopened.metadata("source_version").unwrap().as_deref(),
+            Some("v2")
+        );
+        // Closing a `from_database` store preserves its pinned snapshot.
+        pinned.close();
+        let still_pinned = pinned.database_handle().unwrap().unwrap();
+        assert_eq!(
+            still_pinned.metadata("source_version").unwrap().as_deref(),
+            Some("v1")
+        );
+        drop(first_db);
+        drop(reopened);
+        drop(still_pinned);
+        drop(lazy);
+        drop(pinned);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

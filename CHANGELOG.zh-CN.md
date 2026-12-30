@@ -10,7 +10,7 @@
 
 ### 安全
 
-- **查询阻塞隔离、30 秒超时与 16 MiB 原生正则堆上限**：将 JSON 后端工具执行、本地 `operator_artwork` 读取与 `/debug/cache`、`/debug/metrics` 快照统一迁入有界 `spawn_blocking` 工作池，配合协作式取消与覆盖排队加执行的 30 秒超时（超时返回 JSON-RPC `-32000`）；在 `native/regexp.c` 实施单次编译/执行 16 MiB 堆上限，并在内置 `libregexp.c` 补齐分配失败局部字节码防护与编译循环取消轮询（同步更新 `vendor/quickjs-regexp/SOURCE.json`）；为 HTTP 指标 `RequestToken` 增加 `Drop` 守卫，确保中断请求正确归还 `in_flight` 计数（#424）。
+- **查询阻塞隔离、30 秒超时与 16 MiB 原生正则堆上限**：将同步 SQLite 与 JSON 后端工具执行以及本地 `operator_artwork` 读取统一迁入有界 `spawn_blocking` 工作池，配合协作式取消与覆盖排队加执行的 30 秒超时（超时返回 JSON-RPC `-32000`），并将 `/debug/cache` 与 `/debug/metrics` 快照隔离至带协作式取消的有界诊断工作池（同样 30 秒超时，超时返回 HTTP `504` 与纯 JSON 错误对象）；在 `native/regexp.c` 实施单次编译/执行 16 MiB 堆上限，并在内置 `libregexp.c` 补齐分配失败局部字节码防护与编译循环取消轮询（同步更新 `vendor/quickjs-regexp/SOURCE.json`）；为 HTTP 指标 `RequestToken` 增加 `Drop` 守卫，确保中断请求正确归还 `in_flight` 计数（#424）。
 
 ## [3.3.3] - 2026-12-29
 

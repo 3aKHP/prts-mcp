@@ -10,7 +10,7 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ### Security
 
-- **Query blocking isolation, 30s timeout & 16 MiB native regex heap limit**: Routed JSON-backend tool execution, local `operator_artwork` reads, and `/debug/cache` + `/debug/metrics` snapshots onto bounded `spawn_blocking` workers with cooperative cancellation and a 30-second combined queueing and execution deadline (returning JSON-RPC `-32000` on timeout); enforced a 16 MiB per-call heap cap inside `native/regexp.c` with OOM bytecode guards and compilation-loop cancellation in vendored `libregexp.c` (`vendor/quickjs-regexp/SOURCE.json` updated); and added a `Drop` guard on HTTP metrics `RequestToken` so aborted requests release `in_flight` counters (#424).
+- **Query blocking isolation, 30s timeout & 16 MiB native regex heap limit**: Routed synchronous SQLite- and JSON-backed tool execution and local `operator_artwork` reads onto bounded `spawn_blocking` workers with cooperative cancellation and a 30-second combined queueing and execution deadline (returning JSON-RPC `-32000` on timeout), and isolated `/debug/cache` and `/debug/metrics` snapshots onto bounded diagnostic workers with cooperative cancellation and the same 30-second deadline (returning HTTP `504` with a plain JSON error object on timeout); enforced a 16 MiB per-call heap cap inside `native/regexp.c` with OOM bytecode guards and compilation-loop cancellation in vendored `libregexp.c` (`vendor/quickjs-regexp/SOURCE.json` updated); and added a `Drop` guard on HTTP metrics `RequestToken` so aborted requests release `in_flight` counters (#424).
 
 ## [3.3.3] - 2026-12-29
 

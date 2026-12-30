@@ -133,12 +133,22 @@ fn query_slots(tool: &str) -> &'static Semaphore {
     query_slots_for(tool, false)
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
+pub(crate) struct CancelOnDrop(pub(crate) Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }
+}
+
+/// Resolve one generation snapshot for a tool call and recheck cancellation
+/// immediately after cold admission so expired callers do not start domain work.
+pub(super) fn snapshot_for_tool(
+    app: &AppHandle,
+) -> Result<Arc<crate::domain::view::DataView>, String> {
+    let view = app.snapshot();
+    crate::text::cancellation::check()?;
+    Ok(view)
 }
 
 /// Resolve `app.snapshot()` off the async transport thread inside the query
@@ -232,9 +242,9 @@ async fn blocking_dispatch(
 }
 
 /// Embed a tool declaration and wrap a synchronous dispatcher into the
-/// boxed-future slot. Clones arguments only after acquiring a query slot and
-/// rechecks cancellation after cold snapshot resolution so expired callers do
-/// not start domain work.
+/// boxed-future slot. Clones arguments only after acquiring a query slot; each
+/// dispatcher validates arguments first and then resolves a single snapshot via
+/// `snapshot_for_tool`.
 macro_rules! tool {
     ($name:literal, $dispatch:path) => {
         ToolEntry {
@@ -260,10 +270,6 @@ macro_rules! tool {
                         tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             let _scope = crate::text::cancellation::Scope::enter(token);
-                            if let Err(error) = crate::text::cancellation::check() {
-                                return DispatchResult::RpcError(-32603, error);
-                            }
-                            let _view = app.snapshot();
                             if let Err(error) = crate::text::cancellation::check() {
                                 return DispatchResult::RpcError(-32603, error);
                             }
@@ -463,5 +469,17 @@ mod query_tests {
             query_slots_for("get_enemy_appearances", true),
             query_slots_for("search_stories", true)
         ));
+    }
+
+    #[test]
+    fn snapshot_for_tool_rejects_already_cancelled_request() {
+        let config = crate::config::RuntimeConfig::from_lookup(|key| {
+            (key == "PRTS_DATA_BACKEND").then(|| "json".into())
+        });
+        let app = AppHandle::from_config(&config);
+        let token = Arc::new(AtomicBool::new(true));
+        let _scope = crate::text::cancellation::Scope::enter(token);
+        let result = snapshot_for_tool(&app);
+        assert!(result.is_err());
     }
 }
