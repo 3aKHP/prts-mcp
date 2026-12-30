@@ -66,6 +66,11 @@ fn is_filesystem_loop(io_err: &std::io::Error) -> bool {
     {
         io_err.raw_os_error() == Some(62)
     }
+    #[cfg(windows)]
+    {
+        // ERROR_CANT_RESOLVE_FILENAME (1921) for cyclic symlinks / junctions.
+        io_err.raw_os_error() == Some(1921)
+    }
     #[cfg(not(any(
         target_os = "linux",
         target_os = "macos",
@@ -73,7 +78,8 @@ fn is_filesystem_loop(io_err: &std::io::Error) -> bool {
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
-        target_os = "dragonfly"
+        target_os = "dragonfly",
+        windows
     )))]
     {
         let _ = io_err;
@@ -807,6 +813,34 @@ mod tests {
             store.exists("../escape.json"),
             Err(StoreError::UnsafePath(_))
         ));
+    }
+
+    #[test]
+    fn filesystem_loop_os_error_is_classified_as_permanent() {
+        #[cfg(target_os = "linux")]
+        let code = 40;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        let code = 62;
+        #[cfg(windows)]
+        let code = 1921;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            windows
+        ))]
+        assert!(StoreError::Io(std::io::Error::from_raw_os_error(code)).is_permanent_entry_error());
     }
 
     #[test]

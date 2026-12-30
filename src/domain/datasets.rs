@@ -46,8 +46,36 @@ impl Drop for LoadGuard<'_> {
     }
 }
 
+/// RAII handle for one `DataState` lineage. Shared via `Arc` between the
+/// `DataState` and all outstanding `Datasets` snapshots it creates; dropping
+/// the final reference retires that lineage's watermarks from process-global
+/// diagnostics and story-index registries.
+pub(crate) struct LineageToken {
+    state_id: u64,
+}
+
+impl LineageToken {
+    pub(crate) fn new(state_id: u64) -> Self {
+        Self { state_id }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.state_id
+    }
+}
+
+impl Drop for LineageToken {
+    fn drop(&mut self) {
+        if self.state_id != 0 {
+            crate::diagnostics::retire_lineage(self.state_id);
+            crate::domain::story::search::retire_lineage(self.state_id);
+        }
+    }
+}
+
 pub struct Datasets {
     owner_state_id: u64,
+    _lineage_token: Option<Arc<LineageToken>>,
     generation: u64,
     slots: Mutex<HashMap<String, Arc<DatasetSlot>>>,
 }
@@ -66,6 +94,16 @@ impl Datasets {
     pub(crate) fn with_lineage(owner_state_id: u64, generation: u64) -> Self {
         Self {
             owner_state_id,
+            _lineage_token: None,
+            generation,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn with_lineage_token(lineage: Arc<LineageToken>, generation: u64) -> Self {
+        Self {
+            owner_state_id: lineage.id(),
+            _lineage_token: Some(lineage),
             generation,
             slots: Mutex::new(HashMap::new()),
         }

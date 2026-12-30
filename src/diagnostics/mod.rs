@@ -48,11 +48,13 @@ pub fn next_cache_generation() -> u64 {
 
 /// Per-slot generation ownership gate: global swaps advance `global_floor`,
 /// while per-`DataState` swaps/invalidations advance only that lineage's floor
-/// so unrelated `DataState` instances do not suppress each other's updates.
+/// so unrelated `DataState` instances do not suppress or clear each other's
+/// updates.
 #[derive(Default, Clone)]
 struct SlotGate {
     global_floor: u64,
     lineage_floors: HashMap<u64, u64>,
+    last_publisher_state_id: Option<u64>,
 }
 
 impl SlotGate {
@@ -65,6 +67,7 @@ impl SlotGate {
             return false;
         }
         *floor = generation;
+        self.last_publisher_state_id = Some(state_id);
         true
     }
 
@@ -81,6 +84,14 @@ impl SlotGate {
     fn advance_global(&mut self, generation: u64) {
         if generation > self.global_floor {
             self.global_floor = generation;
+        }
+        self.last_publisher_state_id = None;
+    }
+
+    fn retire_lineage(&mut self, state_id: u64) {
+        self.lineage_floors.remove(&state_id);
+        if self.last_publisher_state_id == Some(state_id) {
+            self.last_publisher_state_id = None;
         }
     }
 }
@@ -170,22 +181,25 @@ fn registry() -> &'static CacheRegistry {
 }
 
 impl CacheRegistry {
+    fn new_slot_from_state(state: &CacheRegistryState) -> Arc<CacheSlot> {
+        Arc::new(CacheSlot {
+            generation_gate: Mutex::new(SlotGate {
+                global_floor: state.global_floor,
+                lineage_floors: state.lineage_floors.clone(),
+                last_publisher_state_id: None,
+            }),
+            ..CacheSlot::default()
+        })
+    }
+
     fn slot(&self, name: &str) -> Arc<CacheSlot> {
         let mut state = self.state.lock().expect("cache registry lock");
-        let gate = SlotGate {
-            global_floor: state.global_floor,
-            lineage_floors: state.lineage_floors.clone(),
-        };
-        state
-            .slots
-            .entry(name.to_string())
-            .or_insert_with(|| {
-                Arc::new(CacheSlot {
-                    generation_gate: Mutex::new(gate),
-                    ..CacheSlot::default()
-                })
-            })
-            .clone()
+        if let Some(existing) = state.slots.get(name) {
+            return Arc::clone(existing);
+        }
+        let created = Self::new_slot_from_state(&state);
+        state.slots.insert(name.to_string(), Arc::clone(&created));
+        created
     }
 
     fn record_hit(&self, name: &str) {
@@ -256,21 +270,18 @@ impl CacheRegistry {
 
     fn advance_activation_generation(&self, state_id: u64, generation: u64) {
         let mut state = self.state.lock().expect("cache registry lock");
-        let inherited = SlotGate {
-            global_floor: state.global_floor,
-            lineage_floors: state.lineage_floors.clone(),
-        };
+        let missing: Vec<&str> = DATASET_SLOTS
+            .iter()
+            .copied()
+            .filter(|name| !state.slots.contains_key(*name))
+            .collect();
+        for name in missing {
+            let created = Self::new_slot_from_state(&state);
+            state.slots.insert(name.to_string(), created);
+        }
         let entry = state.lineage_floors.entry(state_id).or_insert(0);
         if generation > *entry {
             *entry = generation;
-        }
-        for name in DATASET_SLOTS.iter() {
-            state.slots.entry((*name).to_string()).or_insert_with(|| {
-                Arc::new(CacheSlot {
-                    generation_gate: Mutex::new(inherited.clone()),
-                    ..CacheSlot::default()
-                })
-            });
         }
         for (name, s) in state.slots.iter() {
             if OTHER_SLOTS.contains(&name.as_str()) {
@@ -279,9 +290,23 @@ impl CacheRegistry {
             let mut gate = s.generation_gate.lock().expect("cache slot gate lock");
             if gate.advance_lineage(state_id, generation) {
                 s.clears.fetch_add(1, Ordering::Relaxed);
-                s.loaded.store(false, Ordering::Relaxed);
-                s.count.store(0, Ordering::Relaxed);
+                if gate
+                    .last_publisher_state_id
+                    .is_none_or(|owner| owner == state_id)
+                {
+                    s.loaded.store(false, Ordering::Relaxed);
+                    s.count.store(0, Ordering::Relaxed);
+                }
             }
+        }
+    }
+
+    fn retire_lineage(&self, state_id: u64) {
+        let mut state = self.state.lock().expect("cache registry lock");
+        state.lineage_floors.remove(&state_id);
+        for s in state.slots.values() {
+            let mut gate = s.generation_gate.lock().expect("cache slot gate lock");
+            gate.retire_lineage(state_id);
         }
     }
 
@@ -291,17 +316,15 @@ impl CacheRegistry {
         if swap_generation > state.global_floor {
             state.global_floor = swap_generation;
         }
-        let inherited = SlotGate {
-            global_floor: state.global_floor,
-            lineage_floors: state.lineage_floors.clone(),
-        };
-        for name in DATASET_SLOTS.iter().chain(OTHER_SLOTS.iter()) {
-            state.slots.entry((*name).to_string()).or_insert_with(|| {
-                Arc::new(CacheSlot {
-                    generation_gate: Mutex::new(inherited.clone()),
-                    ..CacheSlot::default()
-                })
-            });
+        let missing: Vec<&str> = DATASET_SLOTS
+            .iter()
+            .chain(OTHER_SLOTS.iter())
+            .copied()
+            .filter(|name| !state.slots.contains_key(*name))
+            .collect();
+        for name in missing {
+            let created = Self::new_slot_from_state(&state);
+            state.slots.insert(name.to_string(), created);
         }
         for s in state.slots.values() {
             let mut gate = s.generation_gate.lock().expect("cache slot gate lock");
@@ -314,17 +337,15 @@ impl CacheRegistry {
 
     fn cache_snapshot(&self) -> Value {
         let mut state = self.state.lock().expect("cache registry lock");
-        let inherited = SlotGate {
-            global_floor: state.global_floor,
-            lineage_floors: state.lineage_floors.clone(),
-        };
-        for name in DATASET_SLOTS.iter().chain(OTHER_SLOTS.iter()) {
-            state.slots.entry((*name).to_string()).or_insert_with(|| {
-                Arc::new(CacheSlot {
-                    generation_gate: Mutex::new(inherited.clone()),
-                    ..CacheSlot::default()
-                })
-            });
+        let missing: Vec<&str> = DATASET_SLOTS
+            .iter()
+            .chain(OTHER_SLOTS.iter())
+            .copied()
+            .filter(|name| !state.slots.contains_key(*name))
+            .collect();
+        for name in missing {
+            let created = Self::new_slot_from_state(&state);
+            state.slots.insert(name.to_string(), created);
         }
         let slots = &state.slots;
         let empty_stat = || {
@@ -486,6 +507,12 @@ pub fn record_bytes(name: &str, bytes: u64, count: u64) {
 /// diagnostics, without blocking independent `DataState` instances.
 pub fn advance_activation_generation(state_id: u64, generation: u64) {
     registry().advance_activation_generation(state_id, generation);
+}
+
+/// Remove retired `DataState` lineage bookkeeping once the `DataState` and all
+/// of its outstanding snapshots have dropped.
+pub(crate) fn retire_lineage(state_id: u64) {
+    registry().retire_lineage(state_id);
 }
 
 /// An activation swap replaced the per-generation caches: lifetime hit/miss
@@ -962,11 +989,28 @@ mod tests {
         assert_eq!(snap["operator"]["character_table"]["loaded"], json!(true));
         assert_eq!(snap["operator"]["character_table"]["count"], json!(77));
 
-        // Current generation 10 in lineage 1 also succeeds.
-        reg.record_loaded_for_generation("operator:character_table", 123, 1, 10);
+        // Invalidating lineage 1 again must NOT clear lineage 2's active loaded/count state.
+        reg.advance_activation_generation(1, 11);
+        let snap = reg.cache_snapshot();
+        assert_eq!(snap["operator"]["character_table"]["loaded"], json!(true));
+        assert_eq!(snap["operator"]["character_table"]["count"], json!(77));
+
+        // Current generation 11 in lineage 1 succeeds.
+        reg.record_loaded_for_generation("operator:character_table", 123, 1, 11);
         let snap = reg.cache_snapshot();
         assert_eq!(snap["operator"]["character_table"]["loaded"], json!(true));
         assert_eq!(snap["operator"]["character_table"]["count"], json!(123));
+
+        // Retiring lineage 1 removes its floor entries from both registry and slots.
+        reg.retire_lineage(1);
+        let state = reg.state.lock().unwrap();
+        assert!(!state.lineage_floors.contains_key(&1));
+        assert!(state.slots.values().all(|s| !s
+            .generation_gate
+            .lock()
+            .unwrap()
+            .lineage_floors
+            .contains_key(&1)));
     }
 
     #[test]

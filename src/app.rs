@@ -215,15 +215,16 @@ struct DataStateCache {
 }
 
 pub struct DataState {
-    state_id: u64,
+    lineage: Arc<crate::domain::datasets::LineageToken>,
     config: Arc<RuntimeConfig>,
     cache: Mutex<DataStateCache>,
 }
 
 impl DataState {
     pub fn new(config: Arc<RuntimeConfig>) -> Self {
+        let state_id = DATA_STATE_ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
-            state_id: DATA_STATE_ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            lineage: Arc::new(crate::domain::datasets::LineageToken::new(state_id)),
             config,
             cache: Mutex::new(DataStateCache::default()),
         }
@@ -292,13 +293,15 @@ impl DataState {
             });
             cache.epoch = cache.epoch.wrapping_add(1);
             if replaced.is_some() {
-                crate::diagnostics::advance_activation_generation(self.state_id, generation);
+                crate::diagnostics::advance_activation_generation(self.lineage.id(), generation);
             }
             let entry = cache.entry.as_ref().expect("snapshot slot installed");
             break (Arc::clone(&entry.view), entry.generation, replaced);
         };
         let resolved = slot.get_or_init(cancellable, || {
-            let view = Arc::new(resolve_view(&self.config).with_lineage(self.state_id, generation));
+            let view = Arc::new(
+                resolve_view(&self.config).with_lineage(Arc::clone(&self.lineage), generation),
+            );
             crate::log_info(&format!(
                 "Data backend preference={:?}, effective={}, JSON fallback permitted={}",
                 self.config.data_backend,
@@ -320,7 +323,7 @@ impl DataState {
         cache.epoch = cache.epoch.wrapping_add(1);
         if previous.is_some() {
             let generation = crate::diagnostics::next_cache_generation();
-            crate::diagnostics::advance_activation_generation(self.state_id, generation);
+            crate::diagnostics::advance_activation_generation(self.lineage.id(), generation);
         }
     }
 

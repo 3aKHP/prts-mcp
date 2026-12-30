@@ -155,6 +155,14 @@ pub fn index_build_count() -> u64 {
     cache().state.lock().expect("story index lock").builds
 }
 
+/// Remove retired `DataState` lineage watermark once the `DataState` and all
+/// of its outstanding snapshots have dropped.
+pub(crate) fn retire_lineage(state_id: u64) {
+    if let Ok(mut guard) = cache().state.lock() {
+        guard.lineage_watermarks.remove(&state_id);
+    }
+}
+
 /// The shared index: cached by opened archive identity, rebuilt once per archive generation.
 pub fn story_search_index(
     zip_path: &Path,
