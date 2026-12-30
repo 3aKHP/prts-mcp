@@ -288,9 +288,48 @@ pub(crate) fn validate_jsonrpc_message_union(message: &Value) -> Result<(), Valu
     validate_modern_jsonrpc_shape(message)
 }
 
+/// SDK 2.0.0 `ClientTasksCapabilitySchema` (legacy `initialize` only).
+fn check_legacy_tasks_capability(tasks: &Value) -> Result<(), Issue> {
+    let Some(obj) = tasks.as_object() else {
+        return Err(Issue::wrong_type(
+            &format!("{CAPS}.tasks"),
+            "object",
+            Some(tasks),
+        ));
+    };
+    capability_object(obj.get("list"), "tasks.list", "record")?;
+    capability_object(obj.get("cancel"), "tasks.cancel", "record")?;
+    if let Some(requests) = capability_object(obj.get("requests"), "tasks.requests", "object")? {
+        if let Some(sampling) = capability_object(
+            requests.get("sampling"),
+            "tasks.requests.sampling",
+            "object",
+        )? {
+            capability_object(
+                sampling.get("createMessage"),
+                "tasks.requests.sampling.createMessage",
+                "record",
+            )?;
+        }
+        if let Some(elicitation) = capability_object(
+            requests.get("elicitation"),
+            "tasks.requests.elicitation",
+            "object",
+        )? {
+            capability_object(
+                elicitation.get("create"),
+                "tasks.requests.elicitation.create",
+                "record",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// SDK 2.0.0 `isInitializeRequest` (`InitializeRequestSchema`): requires
 /// `method == "initialize"`, a valid request `id`, and `params` containing
-/// string `protocolVersion`, valid `capabilities`, and valid `clientInfo`.
+/// string `protocolVersion`, valid `capabilities` (including legacy `tasks`),
+/// and valid `clientInfo`.
 pub(crate) fn is_valid_legacy_initialize(message: &Value) -> bool {
     if jsonrpc::is_notification(message) || jsonrpc::method_of(message) != Some("initialize") {
         return false;
@@ -302,9 +341,11 @@ pub(crate) fn is_valid_legacy_initialize(message: &Value) -> bool {
         return false;
     };
     params.get("protocolVersion").is_some_and(Value::is_string)
-        && params
-            .get("capabilities")
-            .is_some_and(|c| check_capabilities(c).is_ok())
+        && params.get("capabilities").is_some_and(|c| {
+            check_capabilities(c).is_ok()
+                && c.get("tasks")
+                    .is_none_or(|t| check_legacy_tasks_capability(t).is_ok())
+        })
         && params
             .get("clientInfo")
             .is_some_and(|i| check_client_info(i).is_ok())

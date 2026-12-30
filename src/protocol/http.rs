@@ -2260,6 +2260,24 @@ mod tests {
         let response = post(&shared, post_headers(), &partial_meta_init).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(read_json(response).await["error"]["code"], -32000);
+
+        // Invalid legacy `capabilities.tasks` must also fail before creating a session.
+        let bad_tasks_init = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": { "tasks": true },
+                "clientInfo": {"name": "t", "version": "1"},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2025-03-26"
+                }
+            }
+        });
+        let response = post(&shared, post_headers(), &bad_tasks_init).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32000);
         assert_eq!(shared.sessions.observations().await.len(), before);
     }
 
