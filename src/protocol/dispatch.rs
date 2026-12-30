@@ -201,7 +201,16 @@ async fn handle_legacy_message(
 ) -> Dispatched {
     // JSON-RPC notifications (no `id` field) must never execute request
     // handlers or emit unsolicited responses, including inside mixed batches.
+    // Validate JSON-RPC frame shape before accepting so malformed ID-less
+    // frames (e.g. non-object `params`) fail with HTTP 400 / `-32600` like
+    // the pinned SDK instead of returning HTTP 202.
     if jsonrpc::is_notification(message) {
+        if let Err(error) = validate_modern_jsonrpc_shape(message) {
+            return Dispatched {
+                outcome: WireOutcome::Response(error),
+                status_hint: StatusHint::BadRequest,
+            };
+        }
         return Dispatched {
             outcome: WireOutcome::Accepted,
             status_hint: StatusHint::Ok,
@@ -477,20 +486,23 @@ pub async fn handle_stdio_message(
     app: &AppHandle,
     tools: &[ToolEntry],
 ) -> Option<Value> {
-    if envelope::validate_request_id(message).is_err() {
-        // SDK 2.0.0 `ReadBuffer.deserializeMessage` rejects invalid JSON-RPC
-        // request IDs (e.g. null, booleans, fractional or unsafe integers) and
-        // `StdioServerTransport` stays silent without writing a response.
-        return None;
-    }
-    if jsonrpc::has_modern_envelope(message)
+    if envelope::validate_request_id(message).is_err()
         || message
             .pointer("/params/_meta")
             .is_some_and(|meta| !meta.is_object())
     {
+        // SDK 2.0.0 `ReadBuffer.deserializeMessage` rejects invalid JSON-RPC
+        // request IDs and non-object `params._meta` frames, and
+        // `StdioServerTransport` stays silent without writing a response.
+        return None;
+    }
+    // Once a legacy `initialize` handshake has succeeded, the stdio connection
+    // stays pinned to the legacy codec and must not apply modern-only envelope
+    // validation to subsequent messages carrying `_meta` protocol claims.
+    if !state.legacy_initialized && jsonrpc::has_modern_envelope(message) {
         if validate_modern_jsonrpc_shape(message).is_err() {
-            // Malformed JSON-RPC frames (e.g. non-object `_meta` or `params`,
-            // extra top-level keys, invalid `progressToken`) fail stdio
+            // Malformed JSON-RPC frames (e.g. non-object `params`, extra
+            // top-level keys, invalid `progressToken`) fail stdio
             // deserialization silently instead of returning an HTTP `-32600`.
             return None;
         }
@@ -503,6 +515,10 @@ pub async fn handle_stdio_message(
             WireOutcome::Response(v) => Some(v),
             WireOutcome::Accepted => None,
         };
+    }
+    if jsonrpc::is_notification(message) {
+        // Stdio notifications (valid or malformed) never emit stdout replies.
+        return None;
     }
     if jsonrpc::method_of(message) == Some("initialize") && state.modern_established {
         let requested = message
@@ -756,7 +772,16 @@ mod tests {
             );
             assert!(!state.modern_established);
         }
-        let init = json!({"jsonrpc":"2.0","id":8,"method":"initialize","params":{"protocolVersion":"2025-03-26"}});
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0.0" }
+            }
+        });
         let reply = handle_stdio_message(&mut state, &init, OutputChannel::Content, &app, &tools)
             .await
             .unwrap();
@@ -843,10 +868,58 @@ mod tests {
             );
             assert!(!state.modern_established);
         }
-        let init = json!({"id":8,"method":"initialize","params":{"protocolVersion":"2025-03-26"}});
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0.0" }
+            }
+        });
         let reply = handle_stdio_message(&mut state, &init, OutputChannel::Content, &app, &[])
             .await
             .unwrap();
         assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
+
+        // Once legacy initialize has succeeded, subsequent stdio messages
+        // carrying modern `_meta` fields (including non-modern logLevel values)
+        // stay on the negotiated legacy codec instead of failing modern validation.
+        let after_legacy = request(json!({
+            ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+            ENVELOPE_CLIENT_CAPABILITIES: {},
+            "io.modelcontextprotocol/logLevel": "warn"
+        }));
+        let listed =
+            handle_stdio_message(&mut state, &after_legacy, OutputChannel::Content, &app, &[])
+                .await
+                .unwrap();
+        assert!(
+            listed.get("result").is_some(),
+            "expected legacy tools/list result: {listed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_http_rejects_malformed_notification_frames() {
+        let app = AppHandle::from_config(&crate::config::RuntimeConfig::from_lookup(|_| None));
+        let mut state = ConnectionState {
+            legacy_initialized: true,
+            modern_established: false,
+        };
+        let malformed = json!({"jsonrpc":"2.0","method":"initialize","params":[]});
+        let dispatched =
+            handle_http_legacy(&mut state, &malformed, OutputChannel::Content, &app, &[]).await;
+        assert_eq!(dispatched.status_hint, StatusHint::BadRequest);
+        let WireOutcome::Response(err) = dispatched.outcome else {
+            panic!("malformed legacy notification must not return Accepted");
+        };
+        assert_eq!(err["error"]["code"], -32600);
+
+        let valid = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        let accepted =
+            handle_http_legacy(&mut state, &valid, OutputChannel::Content, &app, &[]).await;
+        assert!(matches!(accepted.outcome, WireOutcome::Accepted));
     }
 }
