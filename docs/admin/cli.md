@@ -70,7 +70,7 @@ prtsctl serve
 | 子命令 | 功能说明 |
 | --- | --- |
 | `config show [--sources]` | 显示本次调用的最终生效配置、各字段来源及配置联动说明 |
-| `config validate` | 校验 TOML 配置文件与合并后的最终配置；环境变量继续遵循既有的解析与回退规则 |
+| `config validate` | 校验 TOML 配置文件与合并后的最终配置，并严格校验 `GITHUB_MIRRORS`、`PRTS_INSTANCE_NAME` 与 `PRTS_CONTROL_ENDPOINT`（其余环境变量继续遵循既有的解析与回退规则） |
 | `config init [--force] [--dry-run]` | 在目标路径创建带注释的 TOML 配置模板；覆盖已有文件须显式加 `--force` |
 | `config set <key> <value> [--dry-run]` | 修改已有配置文件中的指定字段（保留原有注释与排版） |
 | `config unset <key> [--dry-run]` | 从配置文件中删除指定字段；若字段原本不存在也视为成功 |

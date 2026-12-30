@@ -12,6 +12,11 @@
 
 - **查询阻塞隔离、30 秒超时与 16 MiB 原生正则堆上限**：将同步 SQLite 与 JSON 后端工具执行以及本地 `operator_artwork` 读取统一迁入有界 `spawn_blocking` 工作池，配合协作式取消与覆盖排队加执行的 30 秒超时（超时返回 JSON-RPC `-32000`），并将 `/debug/cache` 与 `/debug/metrics` 快照隔离至带协作式取消的有界诊断工作池（同样 30 秒超时，超时返回 HTTP `504` 与纯 JSON 错误对象）；在 `native/regexp.c` 实施单次编译/执行 16 MiB 堆上限，并在内置 `libregexp.c` 补齐分配失败局部字节码防护与编译循环取消轮询（同步更新 `vendor/quickjs-regexp/SOURCE.json`）；为 HTTP 指标 `RequestToken` 增加 `Drop` 守卫，确保中断请求正确归还 `in_flight` 计数（#424）。
 
+### 修复
+
+- **现代 MCP 信封与路由请求头校验**：对 `2026-07-28` 现代协议请求补齐 `_meta` 字段类型校验（`protocolVersion`、`clientCapabilities`、可选 `clientInfo.{name,version}`）、单值路由头校验（`MCP-Protocol-Version`、`Mcp-Method`、`Mcp-Name` 含 `=?base64?...?=` 解码）以及无 `id` 通知消息防护，保持 Legacy 协议行为不变。
+- **同步诊断脱敏、镜像校验统一与本地 I/O 错误隔离**：从同步发现与清单校验错误中移除不可信远端标签与 URL，统一 `prtsctl config validate`、`config set`、`config show` 与 `runtime config diff`/`reload` 的 `GITHUB_MIRRORS` 严格校验（同时保留服务端启动时的告警跳过兼容策略），将 `TransportError::LocalIo` 从镜像级联重试路径中隔离，并加固 `atomic_write_json` 落盘刷盘与 `source_guard` 残留临时标记清理。
+
 ## [3.3.3] - 2026-12-29
 
 **原生正则、传输、同步与输入边界安全加固**：加固原生 C FFI 正则寄存器分配与内置 Unicode 分配失败清理；全量强制工具整型参数 JavaScript 安全整数边界与安全分页切片；修复 MediaWiki 立绘 LRU 缓存淘汰索引错位并收紧 Wiki 重定向、响应体上限、XML 嵌套深度与返回文件名核验；加固同步激活锁租约、镜像格式校验与读体回退、先验清单再解 ZIP、游戏数据解压上限、不可信/缺失修订资产默认拒绝与规范化立绘目录隔离；为 HTTP `/mcp` 增设 JSON-RPC 批量与会话上限、RFC 6454 `Origin` 校验及控制面瞬态 accept 退避恢复；并强化发布流水线供应链 SHA 锁定与原生 Cargo 缓存失效键。保留 `HOST=0.0.0.0` 默认值、SQLite Schema 兼容性与冻结的 v2.8.1 工具契约。**升级注意**：`GITHUB_MIRRORS` 现仅接受不含凭据、反斜杠、查询参数或片段的 `https://<域名>[:端口][/<前缀>]` 及本机回环 `http://` 镜像（不支持条目将被忽略并在 `stderr` 输出仅含序号的脱敏告警）；在 `/mcp` 前置 HTTPS 终止反向代理服务浏览器客户端时，须在代理层转发对外 `Host`/`X-Forwarded-Host` 与 `X-Forwarded-Proto: https`（并覆盖客户端伪造的 `X-Forwarded-*` 请求头）；Legacy 有状态会话的 1,024 并发 LRU 容量上限即使在 `SESSION_IDLE_TIMEOUT_MS <= 0` 时依然生效。

@@ -168,13 +168,26 @@ fn describe_rejected_mirror(index: usize, raw: &str) -> String {
     }
 }
 
+pub(crate) fn supported_mirror(raw: &str) -> bool {
+    has_explicit_http_authority(raw)
+        && Url::parse(raw).is_ok_and(|url| is_supported_mirror_url(&url))
+}
+
+pub(crate) fn validate_mirrors(mirrors: &[String]) -> Result<(), String> {
+    if let Some(index) = mirrors.iter().position(|mirror| !supported_mirror(mirror)) {
+        return Err(format!(
+            "GITHUB_MIRRORS 第 {} 项不是受支持的镜像地址",
+            index + 1
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn filter_supported_mirrors(mirrors: Vec<String>) -> (Vec<String>, Vec<String>) {
     let mut accepted = Vec::with_capacity(mirrors.len());
     let mut warnings = Vec::new();
     for (idx, mirror) in mirrors.into_iter().enumerate() {
-        if has_explicit_http_authority(&mirror)
-            && Url::parse(&mirror).is_ok_and(|url| is_supported_mirror_url(&url))
-        {
+        if supported_mirror(&mirror) {
             accepted.push(mirror);
         } else {
             warnings.push(describe_rejected_mirror(idx + 1, &mirror));
