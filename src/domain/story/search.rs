@@ -183,7 +183,13 @@ pub(crate) fn story_search_index_with_datasets(
     const PARTIAL_SLOT: &str = "story_search:partial_index";
     let cache = cache();
     cancellation::check()?;
-    let identity = store.opened_identity()?;
+    let Some(identity_key) = store.opened_identity()? else {
+        // Without a verified file identity, never touch shared cache state or
+        // resumable checkpoints; serve via a private build instead.
+        return Ok(Arc::new(build_story_search_index_resumable(
+            store, None, None,
+        )?));
+    };
     let snapshot_lineage = datasets.map(Datasets::lineage);
     // Probe on-disk identity outside the process-global index mutex so slow
     // storage never blocks other waiters or publishers on the mutex.
@@ -194,33 +200,35 @@ pub(crate) fn story_search_index_with_datasets(
         loop {
             cancellation::check()?;
             let hit = guard.current.as_ref().and_then(|(descriptor, index)| {
-                (identity.is_some() && Some(descriptor) == identity.as_ref())
-                    .then(|| Arc::clone(index))
+                (descriptor == &identity_key).then(|| Arc::clone(index))
             });
             if let Some(index) = hit {
                 guard.record_lineage(snapshot_lineage);
+                crate::diagnostics::record_hit(SLOT);
+                crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
                 drop(guard);
                 // Release any redundant checkpoint in this generation for the
                 // same archive now that the process-global index is published
                 // (e.g., finished by another DataState). Preserve checkpoints
                 // belonging to a different archive identity.
-                if let (Some(ds), Some(key)) = (datasets, identity.as_deref()) {
+                if let Some(ds) = datasets {
                     if let Some(slot) = ds.get_state::<PartialStoryIndexSlot>(PARTIAL_SLOT) {
                         let mut partial = slot.lock().expect("partial story index lock");
-                        if partial.as_ref().is_some_and(|entry| entry.identity == key) {
+                        if partial
+                            .as_ref()
+                            .is_some_and(|entry| entry.identity == identity_key)
+                        {
                             *partial = None;
                         }
                     }
                 }
-                crate::diagnostics::record_hit(SLOT);
-                crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
                 return Ok(index);
             }
             // If another request is already building the exact same archive
             // identity (e.g. a newer DataView generation after a JSON gamedata
             // swap that left the story ZIP unchanged), wait for its single-
             // flight result instead of duplicating a private full build.
-            if guard.building && identity.is_some() && guard.building_identity == identity {
+            if guard.building && guard.building_identity.as_deref() == Some(identity_key.as_str()) {
                 let (next, _) = cache
                     .ready
                     .wait_timeout(guard, STORY_INDEX_WAIT_POLL)
@@ -242,7 +250,7 @@ pub(crate) fn story_search_index_with_datasets(
             }
             if !guard.building {
                 guard.building = true;
-                guard.building_identity = identity.clone();
+                guard.building_identity = Some(identity_key.clone());
                 claimed_slot = true;
                 break;
             }
@@ -262,7 +270,6 @@ pub(crate) fn story_search_index_with_datasets(
         )?));
     }
     let mut build_guard = StoryBuildGuard { cache, done: false };
-    let identity_key = identity.unwrap_or_default();
     let superseded_after_wait = store.is_superseded();
     // Recheck cancellation after the unlocked filesystem probe BEFORE mutating
     // cache ownership or evicting the current index.
@@ -310,7 +317,7 @@ pub(crate) fn story_search_index_with_datasets(
         datasets.map(|ds| ds.get_or_init_state::<PartialStoryIndexSlot>(PARTIAL_SLOT));
     let index = Arc::new(build_story_search_index_resumable(
         store,
-        (!identity_key.is_empty()).then_some(identity_key.as_str()),
+        Some(identity_key.as_str()),
         partial_slot.as_deref(),
     )?);
     // Check supersession outside the index mutex before publishing.
