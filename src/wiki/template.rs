@@ -362,66 +362,29 @@ pub async fn render_template_batch(
         return Err(TemplateRenderError("模板字段渲染结果为空。".to_string()));
     }
 
-    // The markers must interleave exactly begin₀<end₀<begin₁<end₁… (stable
-    // sort by first occurrence; a missing marker is -1 and breaks the order
-    // unless every marker is missing, which the per-marker split check then
-    // rejects).
-    #[derive(Clone, Copy, PartialEq)]
-    enum Kind {
-        Begin,
-        End,
-    }
-    let marker_positions: Vec<(i64, Kind, usize)> = markers
-        .iter()
-        .enumerate()
-        .flat_map(|(index, (begin, end))| {
-            vec![
-                (
-                    rendered.find(begin).map(|p| p as i64).unwrap_or(-1),
-                    Kind::Begin,
-                    index,
-                ),
-                (
-                    rendered.find(end).map(|p| p as i64).unwrap_or(-1),
-                    Kind::End,
-                    index,
-                ),
-            ]
-        })
-        .collect();
-    let mut sorted_positions = marker_positions.clone();
-    sorted_positions.sort_by_key(|(position, _, _)| *position);
-    let actual_order: Vec<(Kind, usize)> = sorted_positions
-        .into_iter()
-        .map(|(_, k, i)| (k, i))
-        .collect();
-    let expected_order: Vec<(Kind, usize)> = markers
-        .iter()
-        .enumerate()
-        .flat_map(|(index, _)| [(Kind::Begin, index), (Kind::End, index)])
-        .collect();
-    if actual_order != expected_order {
-        return Err(TemplateRenderError("模板字段渲染边界无效。".to_string()));
-    }
+    split_rendered(&rendered, &prefix, &markers)
+}
 
+/// The per-request UUID identifies every boundary. Consume each occurrence
+/// once, rejecting duplicates, missing markers and out-of-order pairs.
+fn split_rendered(
+    rendered: &str,
+    prefix: &str,
+    markers: &[(String, String)],
+) -> Result<Vec<String>, TemplateRenderError> {
+    let invalid = || TemplateRenderError("模板字段渲染边界无效。".to_string());
+    let mut positions = rendered.match_indices(prefix).map(|(i, _)| i);
     let mut out = Vec::with_capacity(markers.len());
-    for (begin, end) in &markers {
-        // Exactly one occurrence of each marker.
-        if rendered.split(begin).count() != 2 || rendered.split(end).count() != 2 {
-            return Err(TemplateRenderError("模板字段渲染边界无效。".to_string()));
+    for (begin, end) in markers {
+        let start = positions.next().ok_or_else(invalid)?;
+        let finish = positions.next().ok_or_else(invalid)?;
+        if !rendered[start..].starts_with(begin) || !rendered[finish..].starts_with(end) {
+            return Err(invalid());
         }
-        let begin_index = rendered
-            .find(begin)
-            .expect("position known from order check");
-        let finish = rendered.find(end).expect("position known from order check");
-        if (finish as i64) < (begin_index + begin.len()) as i64 {
-            return Err(TemplateRenderError("模板字段渲染边界无效。".to_string()));
-        }
-        out.push(
-            rendered[begin_index + begin.len()..finish]
-                .trim()
-                .to_string(),
-        );
+        out.push(rendered[start + begin.len()..finish].trim().to_string());
+    }
+    if positions.next().is_some() {
+        return Err(invalid());
     }
     Ok(out)
 }
@@ -494,6 +457,14 @@ pub async fn render_template_data(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batch_rejects_missing_duplicate_and_reordered_markers() {
+        let markers = [("M0".into(), "M1".into()), ("M2".into(), "M3".into())];
+        for bad in ["M0M1M2", "M0M1M2M3M0", "M0M2M1M3"] {
+            assert!(super::split_rendered(bad, "M", &markers).is_err());
+        }
+    }
+
     use super::*;
 
     fn parsetree(inner: &str) -> String {

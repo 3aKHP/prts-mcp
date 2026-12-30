@@ -11,6 +11,11 @@ const MANIFEST = '.github/issue-seal.json';
 const PUBLIC_KEY = '.github/private-context.pub';
 const SEAL_DIR = '.github/pages/seal';
 const SEAL_FILES = ['index.html', 'seal.js', 'vendor-crypto.js', 'THIRD-PARTY-LICENSES.txt'];
+// Update these pins only after reviewing a rebuilt bundle (including key rotations).
+const SCRIPT_SHA256 = {
+  'vendor-crypto.js': '0bc565ab6fc82fa9722983d0aa438e489f209242464210b3b6a3d6fd72f4efd2',
+  'seal.js': '0f68e3577dd704e059b8de0b5ef618cad1497a05fc784b0586a0776f068d3722',
+};
 // The split bundle starts with esbuild's config literal, with one level of nesting for active_key.
 const CONFIG_TOKEN = /(?:"(?:[^"\\]|\\.)*"|[^{}"])/.source;
 const EMBEDDED_CONFIG = new RegExp(
@@ -185,7 +190,16 @@ function checkEmbeddedConfig(seal, manifest, active, problems) {
 
 function checkPublishedKey(root, manifest, problems) {
   const pub = readFileSync(join(root, PUBLIC_KEY));
-  const seal = readFileSync(join(root, SEAL_DIR, 'seal.js'), 'utf8');
+  const scripts = new Map();
+  for (const [name, expected] of Object.entries(SCRIPT_SHA256)) {
+    const bytes = readFileSync(join(root, SEAL_DIR, name));
+    if (createHash('sha256').update(bytes).digest('hex') !== expected) {
+      problems.push(`${name} SHA-256 mismatch`);
+    }
+    scripts.set(name, bytes.toString('utf8'));
+  }
+  const verified = problems.length === 0;
+  const seal = scripts.get('seal.js');
   const active = manifest.keys.find((key) => key.status === 'active');
   checkEmbeddedConfig(seal, manifest, active, problems);
   for (const key of manifest.keys) {
@@ -204,9 +218,11 @@ function checkPublishedKey(root, manifest, problems) {
   if (!pub.equals(Buffer.from(`${active.recipient}\n`))) {
     problems.push(`${PUBLIC_KEY} must match the active recipient followed by one LF`);
   }
+  // Only execute the exact bytes verified above. node:vm is not a sandbox.
+  if (!verified) return;
   try {
     const ctx = { crypto: globalThis.crypto, TextEncoder, TextDecoder };
-    const vendor = readFileSync(join(root, SEAL_DIR, 'vendor-crypto.js'), 'utf8');
+    const vendor = scripts.get('vendor-crypto.js');
     runInNewContext(vendor, ctx, { filename: 'vendor-crypto.js', timeout: 1000 });
     const encrypter = new ctx.__ISSUE_SEAL_AGE__.Encrypter();
     encrypter.addRecipient(active.recipient);

@@ -46,7 +46,7 @@ pub trait JsonStore: Send + Sync {
 /// segment are rejected, empty and `.` segments drop out.
 fn normalize_path(path: &str) -> Result<String, StoreError> {
     let normalized = path.replace('\\', "/");
-    if normalized.starts_with('/') {
+    if normalized.starts_with('/') || path.contains([':', '\0']) {
         return Err(StoreError::UnsafePath(path.to_string()));
     }
     let mut parts = Vec::new();
@@ -86,7 +86,7 @@ fn entry_too_large(limit: u64) -> std::io::Error {
 }
 
 fn normalize_zip_member_name(name: &str) -> Result<String, StoreError> {
-    if name.contains('\0') {
+    if name.contains([':', '\0']) {
         return Err(StoreError::UnsafePath(name.to_string()));
     }
     let normalized = name.replace('\\', "/");
@@ -740,6 +740,13 @@ mod tests {
     #[test]
     fn rejects_unsafe_paths() {
         let store = DirectoryStore::new("/tmp/whatever");
+        for name in ["C:/a", "a:b", "dir/a:stream", "nul\0.json"] {
+            assert!(matches!(
+                store.resolve(name),
+                Err(StoreError::UnsafePath(_))
+            ));
+            assert!(normalize_zip_member_name(name).is_err());
+        }
         assert!(store.read_json("../escape.json").is_err());
         assert!(store.read_json("/abs.json").is_err());
         assert!(store.read_json("a/../../b.json").is_err());

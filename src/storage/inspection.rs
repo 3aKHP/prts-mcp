@@ -13,7 +13,8 @@ use std::{
 pub(crate) fn database(
     candidate: &DatabaseCandidate,
 ) -> Result<std::sync::Arc<super::sqlite::GameDb>, String> {
-    let before = path_token(&candidate.path).ok_or("数据库不可读")?;
+    let _lease = super::validation::reader_lease(&candidate.path)?;
+    let mut observed = super::validation::Observation::begin(&candidate.path)?;
     let sidecars: Vec<_> = ["-wal", "-journal"]
         .iter()
         .map(|suffix| {
@@ -23,12 +24,25 @@ pub(crate) fn database(
         })
         .collect();
     let sidecar_tokens: Vec<_> = sidecars.iter().map(|p| path_token(p)).collect();
-    // Open first to hold an existing reader lease while hashing and verifying.
-    let db = super::sqlite::GameDb::for_inspection(&candidate.path)?;
     if let Some(pointer) = &candidate.pointer {
-        if super::digest::hash_file(&candidate.path)? != pointer.sha256 {
+        if observed.sha256()? != pointer.sha256 {
             return Err("数据库 SHA-256 不匹配".into());
         }
+    }
+    let check_identity = || {
+        observed.check()?;
+        if sidecars
+            .iter()
+            .map(|p| path_token(p))
+            .ne(sidecar_tokens.iter().cloned())
+        {
+            return Err("校验期间数据库发生变化，请重试".to_string());
+        }
+        Ok(())
+    };
+    check_identity()?;
+    let db = super::sqlite::GameDb::for_inspection(&candidate.path)?;
+    if let Some(pointer) = &candidate.pointer {
         if db.metadata("source_version")?.as_deref() != Some(pointer.source_version.as_str())
             || db.metadata("publication_revision")?.as_deref()
                 != Some(pointer.revision.to_string().as_str())
@@ -37,11 +51,7 @@ pub(crate) fn database(
         }
     }
     db.verify()?;
-    if path_token(&candidate.path).as_ref() != Some(&before)
-        || sidecars.iter().map(|p| path_token(p)).collect::<Vec<_>>() != sidecar_tokens
-    {
-        return Err("校验期间数据库发生变化，请重试".into());
-    }
+    check_identity()?;
     Ok(db)
 }
 

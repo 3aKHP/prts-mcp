@@ -270,6 +270,9 @@ fn pathdiff_lite(from: &Path, to: &Path) -> String {
 /// the way Node's `resolve` does (absolute `name` resets to the name), then
 /// require the result to stay inside `root`.
 fn resolve_inside_lexical(root: &Path, name: &str) -> Option<PathBuf> {
+    if name.contains([':', '\0']) {
+        return None;
+    }
     let name = name.replace('\\', "/");
     let root_abs = std::path::absolute(root).ok()?;
     let joined: PathBuf = if name.starts_with('/') {
@@ -441,6 +444,13 @@ pub fn prune_release_trees(spec: &ReleaseArchiveSpec, keep: &HashSet<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejects_windows_and_nul_zip_names_on_every_platform() {
+        for name in ["C:/a", "c:\\a", "dir/a:stream", "nul\0.json"] {
+            assert!(super::resolve_inside_lexical(std::path::Path::new("."), name).is_none());
+        }
+    }
+
     use super::*;
     use crate::storage::write_zip_entries;
 

@@ -159,6 +159,10 @@ fn is_truthy_field(release: &Value, key: &str) -> bool {
     matches!(release.get(key), Some(Value::Bool(true)))
 }
 
+pub(super) fn published(release: &Value) -> bool {
+    !is_truthy_field(release, "draft") && !is_truthy_field(release, "prerelease")
+}
+
 /// `latestDataRelease`: pick the newest data release by (versionId, revision)
 /// tuple. Two releases claiming the same tuple is an upstream integrity
 /// violation — fail closed.
@@ -173,7 +177,7 @@ fn latest_data_release_with_warning(
     let mut best: Option<(DataTagVersion, Value)> = None;
     let mut seen: std::collections::HashSet<(String, u64)> = std::collections::HashSet::new();
     for release in releases {
-        if is_truthy_field(release, "draft") || is_truthy_field(release, "prerelease") {
+        if !published(release) {
             continue;
         }
         let Some(tag) = release.get("tag_name").and_then(|v| v.as_str()) else {
@@ -246,6 +250,7 @@ pub fn latest_release_by_prefix(
 ) -> Option<Value> {
     let mut candidates: Vec<&Value> = releases
         .iter()
+        .filter(|release| published(release))
         .filter(|release| {
             let tag = release.get("tag_name").and_then(|t| t.as_str());
             match tag {
@@ -565,7 +570,13 @@ mod tests {
         let mut draft = release_entry("datarev-V-r2");
         draft["draft"] = Value::Bool(true);
         let normal = release_entry("data-V");
-        let releases = vec![draft, normal.clone()];
+        let mut preview = release_entry("datarev-V-r3");
+        preview["prerelease"] = Value::Bool(true);
+        let releases = vec![draft, preview, normal.clone()];
+        assert_eq!(
+            latest_release_by_prefix(&releases, "data", None),
+            Some(normal.clone())
+        );
         let latest = latest_data_release(&releases).unwrap().unwrap();
         assert_eq!(latest["tag_name"], "data-V");
     }

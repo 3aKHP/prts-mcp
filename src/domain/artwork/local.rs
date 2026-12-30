@@ -1,5 +1,6 @@
 //! Local AKDP-backed artwork backend — port of TS `data/artworkLocal.ts`.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -8,7 +9,9 @@ use super::format::{
     artwork_list_item, build_artwork_label, normalized_artwork_form_name, render_list, CharSkins,
 };
 use crate::config::RuntimeConfig;
-use crate::contracts::images::{parse_index, ArtworkEntry, ImagesIndex, INDEX_FILE, VARIANT_ORDER};
+use crate::contracts::images::{
+    parse_index, ArtworkEntry, ImagesIndex, VariantMeta, INDEX_FILE, VARIANT_ORDER,
+};
 use crate::domain::operator;
 use crate::domain::view::DataView;
 use crate::storage::images::{active_generation, contained_path};
@@ -132,10 +135,39 @@ fn verified_generation(config: &RuntimeConfig) -> Result<Option<PathBuf>, String
     Ok(contained_path(root, &generation))
 }
 
+// Local generations include original-resolution PNGs. The configurable
+// Wiki download limit applies only to remote images.
+const MAX_LOCAL_PNG_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+
+fn contained_file(gen_dir: &Path, name: &str) -> Option<std::fs::File> {
+    use crate::storage::identity::{file_token, path_token};
+    let requested = crate::storage::DirectoryStore::new(gen_dir)
+        .resolve(name)
+        .ok()?;
+    let path = contained_path(gen_dir, &requested)?;
+    if !path.is_file() {
+        return None;
+    }
+    let token = path_token(&path)?;
+    let file = std::fs::File::open(&path).ok()?;
+    if file_token(&file)? != token || contained_path(gen_dir, &requested)? != path {
+        return None;
+    }
+    Some(file)
+}
+
 fn load_index(gen_dir: &Path) -> Option<ImagesIndex> {
-    let index = contained_path(gen_dir, &gen_dir.join(INDEX_FILE))?;
-    let raw = std::fs::read_to_string(index).ok()?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
+    let index = contained_file(gen_dir, INDEX_FILE)?;
+    if index.metadata().ok()?.len() > MAX_INDEX_BYTES {
+        return None;
+    }
+    let mut raw = Vec::new();
+    index.take(MAX_INDEX_BYTES + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_INDEX_BYTES {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&raw).ok()?;
     parse_index(&value)
 }
 
@@ -257,14 +289,28 @@ pub fn list_artworks_local(
     }
 }
 
-/// Read the PNG under the generation dir with the realpath containment
-/// guard: both paths canonicalized, the relative check on the resolved
-/// paths, and the read operating on the verified path.
-fn read_contained_png(gen_dir: &Path, rel_file: &str) -> Result<Vec<u8>, String> {
-    let contained = contained_path(gen_dir, &gen_dir.join(rel_file))
-        .filter(|path| path.is_file())
+/// Bound the read even if the file grows, then authenticate the same
+/// bytes that will be encoded into the response.
+fn read_contained_png(gen_dir: &Path, variant: &VariantMeta) -> Result<Vec<u8>, String> {
+    let rel_file = &variant.file;
+    let file = contained_file(gen_dir, rel_file)
         .ok_or_else(|| format!("图片文件缺失：{rel_file}。同步可能不完整，请稍后重试。"))?;
-    std::fs::read(&contained).map_err(|err| format!("读取图片文件失败：{err}"))
+    let invalid = || format!("图片文件校验失败：{rel_file}。请重新同步立绘。");
+    let len = file.metadata().map_err(|_| invalid())?.len();
+    if len > MAX_LOCAL_PNG_BYTES || len as f64 != variant.bytes {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(len + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("读取图片文件失败：{err}"))?;
+    if bytes.len() as u64 != len
+        || !crate::wiki::client::image_magic_ok(&bytes, "image/png")
+        || !crate::storage::digest::hash_bytes(&bytes).eq_ignore_ascii_case(&variant.sha256)
+    {
+        return Err(invalid());
+    }
+    Ok(bytes)
 }
 
 pub fn get_artwork_local(
@@ -325,7 +371,7 @@ pub fn get_artwork_local(
     if let Err(error) = crate::text::cancellation::check() {
         return ArtworkOutcome::Cancelled(error);
     }
-    let image_bytes = match read_contained_png(gen_dir, &variant_meta.file) {
+    let image_bytes = match read_contained_png(gen_dir, variant_meta) {
         Ok(bytes) => bytes,
         Err(message) => return ArtworkOutcome::Message(message),
     };
@@ -372,6 +418,7 @@ fn format_number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
     #[test]
     fn char_id_shapes() {
@@ -392,29 +439,56 @@ mod tests {
         assert!(!config.images_path.exists());
     }
 
+    fn variant(name: &str, bytes: &[u8]) -> VariantMeta {
+        VariantMeta {
+            file: name.into(),
+            width: 1.0,
+            height: 1.0,
+            bytes: bytes.len() as f64,
+            sha256: crate::storage::digest::hash_bytes(bytes),
+        }
+    }
+
+    #[test]
+    fn png_checks_magic_size_limit_and_same_size_corruption() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a.png");
+        let png = [PNG_SIGNATURE, b"test"].concat();
+        std::fs::write(&path, &png).unwrap();
+        let mut meta = variant("a.png", &png);
+        assert_eq!(read_contained_png(&dir, &meta).unwrap(), png);
+        meta.bytes += 1.0;
+        assert!(read_contained_png(&dir, &meta).is_err());
+        meta.bytes -= 1.0;
+        std::fs::write(&path, [PNG_SIGNATURE, b"edit"].concat()).unwrap();
+        assert!(read_contained_png(&dir, &meta).is_err());
+        std::fs::write(&path, b"wrong magic").unwrap();
+        assert!(read_contained_png(&dir, &variant("a.png", b"wrong magic")).is_err());
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_LOCAL_PNG_BYTES + 1)
+            .unwrap();
+        meta.bytes = (MAX_LOCAL_PNG_BYTES + 1) as f64;
+        assert!(read_contained_png(&dir, &meta).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn path_containment_rejects_escape() {
-        let dir = std::env::temp_dir().join("prts-artwork-contain-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("chararts")).unwrap();
-        std::fs::write(dir.join("chararts/ok.png"), b"png").unwrap();
-        // A symlink escaping the generation dir must not be followed into a
-        // read.
-        let outside = std::env::temp_dir().join("prts-artwork-outside-secret.png");
-        std::fs::write(&outside, b"secret").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, dir.join("chararts/evil.png")).unwrap();
-
-        assert_eq!(read_contained_png(&dir, "chararts/ok.png").unwrap(), b"png");
-        assert!(read_contained_png(&dir, "chararts/missing.png").is_err());
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside, dir.join("index.json")).unwrap();
-            assert!(contained_path(&dir, &dir.join("index.json")).is_none());
-            let err = read_contained_png(&dir, "chararts/evil.png").unwrap_err();
-            assert!(err.starts_with("图片文件缺失"), "{err}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_file(&outside);
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let generation = dir.join("generation");
+        std::fs::create_dir_all(&generation).unwrap();
+        std::fs::write(dir.join("a.png"), PNG_SIGNATURE).unwrap();
+        std::os::unix::fs::symlink(&dir, generation.join("outside")).unwrap();
+        let err =
+            read_contained_png(&generation, &variant("outside/a.png", PNG_SIGNATURE)).unwrap_err();
+        assert!(err.starts_with("图片文件缺失"), "{err}");
+        std::fs::write(dir.join(INDEX_FILE), r#"{"schemaVersion":"akdp-images/v1","baselineVersion":"a","currentVersion":"a","shards":{},"artworks":{}}"#).unwrap();
+        assert!(load_index(&dir).is_some());
+        std::os::unix::fs::symlink(dir.join(INDEX_FILE), generation.join(INDEX_FILE)).unwrap();
+        assert!(load_index(&generation).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

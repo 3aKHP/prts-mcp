@@ -215,6 +215,33 @@ pub fn random_suffix() -> String {
     uuid_nodash()
 }
 
+/// RAII cleanup guard for an unrenamed temporary file so future cancellation
+/// at any `.await` point (including async metadata staging) never leaks large
+/// downloaded archives on disk.
+pub(super) struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp file guard still armed")
+    }
+
+    pub(super) fn disarm(&mut self) -> PathBuf {
+        self.0.take().expect("temp file guard already disarmed")
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

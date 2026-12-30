@@ -132,14 +132,16 @@ mod tests {
         .unwrap();
         let name = "阿米娅(近卫)";
         let id = "char_1001_amiya2#1";
+        let png = b"\x89PNG\r\n\x1a\n";
         let index = json!({
             "schemaVersion": "akdp-images/v1",
             "artworks": { (id): { "preview": {
-                "file": "tiny.png", "w": 1, "h": 1, "bytes": 3, "sha256": "fixture"
+                "file": "tiny.png", "w": 1, "h": 1, "bytes": png.len(),
+                "sha256": crate::storage::digest::hash_bytes(png)
             }}}
         });
         fs::write(generation.join("index.json"), index.to_string()).unwrap();
-        fs::write(generation.join("tiny.png"), [1, 2, 3]).unwrap();
+        fs::write(generation.join("tiny.png"), png).unwrap();
         let mut config = crate::config::RuntimeConfig::from_lookup(|key| match key {
             "LOCAL_IMAGE" | "IMAGES_ENABLED" => Some("true".into()),
             "GAMEDATA_PATH" => Some(root.to_string_lossy().into_owned()),
@@ -163,7 +165,7 @@ mod tests {
             };
             assert!(actual.structured.is_some());
             if args["action"] == "get" {
-                assert_eq!(actual.image.as_ref().unwrap().data, "AQID");
+                assert_eq!(actual.image.as_ref().unwrap().data, "iVBORw0KGgo=");
             }
             let DispatchResult::Outcome(expected) = outcome_to_dispatch(expected) else {
                 panic!("expected tool outcome");

@@ -99,7 +99,11 @@ pub fn apply(path: Option<&Path>, change: Change<'_>, dry_run: bool) -> Result<V
                 if schema::sensitive(key) {
                     return Err("敏感配置请通过环境变量或手工编辑文件设置".into());
                 }
-                doc["runtime"][key] = toml_edit::Item::Value(field.parse(value)?);
+                let table = doc
+                    .as_table_mut()
+                    .entry("runtime")
+                    .or_insert_with(toml_edit::table);
+                table[key] = toml_edit::Item::Value(field.parse(value)?);
             }
             Change::Unset(_) => {
                 if let Some(table) = doc.get_mut("runtime").and_then(|v| v.as_table_mut()) {

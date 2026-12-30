@@ -23,6 +23,25 @@ impl Drop for Fixture {
     }
 }
 #[test]
+fn config_set_creates_missing_runtime_table() {
+    let f = Fixture::new();
+    let path = f.0.join("minimal.toml");
+    fs::write(&path, "schema_version = 1 # kept\n").unwrap();
+    let output = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .args(["config", "set", "runtime.IMAGES_ENABLED", "false"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains("# kept"));
+    assert!(text.contains("[runtime]"));
+    assert!(text.contains("IMAGES_ENABLED = false"));
+}
+
+#[test]
 fn malformed_github_token_fails_before_network_and_is_redacted() {
     let f = Fixture::new();
     for args in [

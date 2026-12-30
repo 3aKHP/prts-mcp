@@ -28,6 +28,7 @@ struct World {
     releases: Vec<Value>,
     files: HashMap<String, Vec<u8>>,
     downloads: Mutex<Vec<String>>,
+    pause_index: Option<tokio::sync::Notify>,
 }
 impl World {
     fn new() -> Self {
@@ -35,6 +36,7 @@ impl World {
             releases: vec![],
             files: HashMap::new(),
             downloads: Mutex::new(vec![]),
+            pause_index: None,
         }
     }
     fn add(&mut self, version: &str, previous: Option<&Value>, data: &[u8]) -> Value {
@@ -96,6 +98,13 @@ impl Transport for World {
             .files
             .get(key)
             .ok_or_else(|| TransportError::Network("missing fixture".into()))?;
+        if key.ends_with("/index.json") {
+            if let Some(ready) = &self.pause_index {
+                std::fs::write(dest, b"{").unwrap();
+                ready.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
         std::fs::write(dest, bytes).unwrap();
         Ok(DownloadStats {
             bytes: bytes.len() as u64,
@@ -614,6 +623,8 @@ async fn unchanged_generation_recovers_expired_orphans_only() {
     world.add("26-01-01", None, b"image");
     sync_images(&root.0, &world, opts()).await;
     let active = active_generation(&root.0).unwrap();
+    assert!(!root.0.join(".index.tmp").exists());
+    std::fs::write(root.0.join(".index.tmp"), b"abandoned").unwrap();
     let rel = root.0.join(".releases");
     for name in ["v2-orphan", "v2-recent", ".v2-abandoned.tmp", "unrelated"] {
         std::fs::create_dir(rel.join(name)).unwrap();
@@ -626,8 +637,49 @@ async fn unchanged_generation_recovers_expired_orphans_only() {
         SyncStatus::UpToDate
     );
     assert!(active.exists());
+    assert!(!root.0.join(".index.tmp").exists());
     assert!(rel.join("v2-recent").exists());
     assert!(rel.join("unrelated").exists());
     assert!(!rel.join("v2-orphan").exists());
     assert!(!rel.join(".v2-abandoned.tmp").exists());
+}
+
+#[tokio::test]
+async fn cancelled_index_download_removes_partial_file() {
+    let root = Temp::new();
+    let mut world = World::new();
+    world.add("001", None, b"image");
+    world.pause_index = Some(tokio::sync::Notify::new());
+    let ready = world.pause_index.as_ref().unwrap().notified();
+    let mut sync = Box::pin(sync_images(&root.0, &world, opts()));
+    tokio::select! {
+        _ = ready => (),
+        result = &mut sync => panic!("unexpected sync completion: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("index download did not start"),
+    }
+    let tmp = root.0.join(".index.tmp");
+    assert!(tmp.is_file());
+    drop(sync);
+    assert!(!tmp.exists());
+}
+
+#[tokio::test]
+async fn predecessor_limit_and_invalid_indexes_leave_no_temporary_file() {
+    let root = Temp::new();
+    let mut w = World::new();
+    let mut prior = w.add("000", None, b"first");
+    for i in 1..=129 {
+        prior = w.add(&format!("{i:03}"), Some(&prior), b"changed");
+    }
+    let result = sync_images(&root.0, &w, opts()).await;
+    assert!(result.error.unwrap().contains("hop limit"));
+    assert_eq!(w.downloads.lock().unwrap().len(), 129);
+    assert!(!root.0.join(".index.tmp").exists());
+    assert!(active_generation(&root.0).is_none());
+
+    w.files
+        .insert("images2-129/index.json".into(), b"{".to_vec());
+    let result = sync_images(&root.0, &w, opts()).await;
+    assert_eq!(result.status, SyncStatus::NoData);
+    assert!(!root.0.join(".index.tmp").exists());
 }

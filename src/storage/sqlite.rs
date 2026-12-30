@@ -155,15 +155,7 @@ impl GameDb {
     fn open_checked_with(path: &Path, quick: bool, immutable: bool) -> Result<Arc<Self>, String> {
         let observed = super::validation::Observation::begin(path)?;
         let quick = quick && !super::validation::contains(path, None);
-        let lease_path = super::database::lease_path(path);
-        let lease = match std::fs::File::open(lease_path) {
-            Ok(file) => {
-                file.try_lock_shared().map_err(err)?;
-                Some(file)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.to_string()),
-        };
+        let lease = super::validation::reader_lease(path)?;
         let connection = reader_with_mode(path, immutable)?;
         let application: i32 = connection
             .pragma_query_value(None, "application_id", |r| r.get(0))

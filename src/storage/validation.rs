@@ -24,6 +24,18 @@ struct Receipt {
     _lease: File,
 }
 
+/// Read-only and packaged databases can lack a lease. Never create one on inspection.
+pub(crate) fn reader_lease(path: &Path) -> Result<Option<File>, String> {
+    match File::open(super::database::lease_path(path)) {
+        Ok(file) => {
+            file.try_lock_shared().map_err(|e| e.to_string())?;
+            Ok(Some(file))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 impl Observation {
     pub(crate) fn begin(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
@@ -35,6 +47,12 @@ impl Observation {
         };
         observed.check()?;
         Ok(observed)
+    }
+
+    pub(crate) fn sha256(&mut self) -> Result<String, String> {
+        use std::io::Seek;
+        self.file.rewind().map_err(|e| e.to_string())?;
+        super::digest::hash_reader(&mut self.file)
     }
 
     pub(crate) fn identity(&self) -> &str {
@@ -87,13 +105,8 @@ pub(crate) fn remember_proof(
     }
     // A receipt pins disk blocks like a reader. Make that pin visible to
     // other processes so shared-volume GC cannot unlink a retained inode.
-    let lease = match File::open(super::database::lease_path(&observed.path)) {
-        Ok(file) => {
-            file.try_lock_shared().map_err(|e| e.to_string())?;
-            file
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.to_string()),
+    let Some(lease) = reader_lease(&observed.path)? else {
+        return Ok(());
     };
     observed.check()?;
     let mut receipts = RECEIPTS

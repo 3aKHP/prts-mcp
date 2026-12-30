@@ -16,12 +16,12 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::activation::safe_extract_zip;
-use super::discovery::{asset_url_with_mirrors, list_releases, list_releases_paginated};
+use super::discovery::{asset_url_with_mirrors, list_releases, list_releases_paginated, published};
 use super::images_meta::{
     active_generation, generation_meta, load_meta, parse_index, save_meta, version_hash,
     ImagesIndex, IMAGES_META,
 };
-use super::primitives::{prune_old_trees, random_suffix};
+use super::primitives::{prune_old_trees, random_suffix, TempFileGuard};
 use super::transport::Transport;
 use super::types::SyncError;
 use super::types::{SyncResult, SyncStatus};
@@ -53,7 +53,7 @@ pub fn enumerate_delta_chain(
     current_version: &str,
 ) -> Option<Vec<(String, Value)>> {
     let mut chain: Vec<(String, Value)> = Vec::new();
-    for release in releases {
+    for release in releases.iter().filter(|r| published(r)) {
         let Some(tag) = release.get("tag_name").and_then(|t| t.as_str()) else {
             continue;
         };
@@ -90,12 +90,16 @@ async fn verify_variant_hashes(
     index: &ImagesIndex,
     shard_keys: &[String],
 ) -> Result<(), String> {
+    let store = crate::storage::DirectoryStore::new(staging);
     let wanted = shard_variant_names(shard_keys);
     let mut targets: Vec<(PathBuf, String)> = Vec::new();
     for entry in index.artworks.values() {
         for (vname, variant) in &entry.variants {
             if wanted.contains(vname) {
-                targets.push((staging.join(&variant.file), variant.sha256.clone()));
+                let path = store
+                    .resolve(&variant.file)
+                    .map_err(|_| "unsafe image variant path")?;
+                targets.push((path, variant.sha256.clone()));
             }
         }
     }
@@ -191,10 +195,7 @@ pub async fn sync_images_with_source(
 fn latest_images_release(releases: &[Value], prefix: &str, exclude: Option<&str>) -> Option<Value> {
     releases
         .iter()
-        .filter(|release| {
-            release["draft"].as_bool() != Some(true)
-                && release["prerelease"].as_bool() != Some(true)
-        })
+        .filter(|release| published(release))
         .filter(|release| {
             release["tag_name"].as_str().is_some_and(|tag| {
                 tag.starts_with(prefix) && exclude.is_none_or(|excluded| !tag.starts_with(excluded))
@@ -212,7 +213,7 @@ async fn sync_images_locked(
     source: &DataSource,
     lease: std::sync::Arc<std::fs::File>,
 ) -> SyncResult {
-    let Some(mut releases) = list_releases(transport, source, 10_000).await else {
+    let Some(releases) = list_releases(transport, source, 10_000).await else {
         return offline_or_no_data(image_dir, "Network unavailable");
     };
 
@@ -250,287 +251,285 @@ async fn sync_images_locked(
         );
     }
 
-    let Some(delta_release) = latest_images_release(&releases, DELTA_PREFIX, Some(BASELINE_PREFIX))
-    else {
+    let Some(delta_release) = v1 else {
         return offline_or_no_data(image_dir, "No images delta release found");
     };
-    let delta_tag = delta_release
-        .get("tag_name")
-        .and_then(|t| t.as_str())
-        .unwrap_or("")
-        .to_string();
-    let Some(tag_version) = images_tag_version(&delta_tag) else {
-        return offline_or_no_data(image_dir, "No images delta release found");
-    };
+    sync_v1(
+        image_dir,
+        transport,
+        source,
+        shard_keys,
+        delta_release,
+        releases,
+    )
+    .await
+}
 
+async fn sync_v1(
+    image_dir: &Path,
+    transport: &dyn Transport,
+    source: &DataSource,
+    shard_keys: &[String],
+    delta_release: Value,
+    releases: Vec<Value>,
+) -> SyncResult {
+    let tag_version = images_tag_version(delta_release["tag_name"].as_str().unwrap_or_default())
+        .expect("filtered delta tag");
     let meta = load_meta(image_dir);
     let gen_dir = active_generation(image_dir);
-    let synced_set: Option<BTreeSet<String>> = meta
-        .as_ref()
-        .and_then(|m| m.get("shardsSynced"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        });
-    let same_shards = synced_set.as_ref().is_some_and(|set| {
-        shard_keys.len() == set.len() && shard_keys.iter().all(|k| set.contains(k))
-    });
-
-    // Tag-level shortcut: same currentVersion + shard set → skip the index
-    // download entirely (baseline cannot change without a new delta tag).
-    if meta
-        .as_ref()
-        .and_then(|m| m.get("currentVersion"))
-        .and_then(|v| v.as_str())
-        == Some(tag_version.as_str())
-        && gen_dir.is_some()
+    let same_shards = same_shards(meta.as_ref(), shard_keys);
+    if gen_dir.is_some()
         && same_shards
+        && meta.as_ref().and_then(|m| m["currentVersion"].as_str()) == Some(&tag_version)
     {
         return SyncResult::new(SyncStatus::UpToDate, Some(tag_version), None);
     }
 
-    // Tag differs (or first sync) → download index.json and rebuild.
-    let mirrors = transport.mirrors();
-    let Some(index_url) = asset_url_with_mirrors(&delta_release, INDEX_FILE, &mirrors) else {
-        return offline_or_no_data(image_dir, "Failed to download index.json");
-    };
     let rel_dir = match releases_dir(image_dir).await {
         Ok(dir) => dir,
         Err(err) => return offline_or_no_data(image_dir, &err.to_string()),
     };
-    let index_tmp = rel_dir.join(format!(".index.{}.tmp", random_suffix()));
-    let index_bytes: Vec<u8> = match transport
-        .download_file(&index_url, &index_tmp, 30_000)
-        .await
-    {
-        Ok(_) => match tokio::fs::read(&index_tmp).await {
-            Ok(bytes) => {
-                let _ = tokio::fs::remove_file(&index_tmp).await;
-                bytes
-            }
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&index_tmp).await;
-                return offline_or_no_data(image_dir, &err.to_string());
-            }
-        },
-        Err(_) => {
-            let _ = tokio::fs::remove_file(&index_tmp).await;
-            return offline_or_no_data(image_dir, "Failed to download index.json");
-        }
-    };
-    let index_data: Value = match serde_json::from_slice(&index_bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            return SyncResult::new(
-                SyncStatus::NoData,
-                None,
-                Some("index.json is unreadable".to_string()),
-            )
-        }
-    };
-    let Some(index) = parse_index(&index_data) else {
-        return SyncResult::new(
-            SyncStatus::NoData,
-            None,
-            Some("index.json schema mismatch".to_string()),
-        );
-    };
-
-    let baseline_version = index.baseline_version.clone();
-    // The index is authoritative for currentVersion; drift vs the discovery
-    // tag would pick the wrong chain endpoint — fail closed (#179).
-    let current_version = index.current_version.clone();
-    if current_version.is_empty() || current_version != tag_version {
+    let (index_bytes, index) =
+        match fetch_index(transport, &delta_release, image_dir, &rel_dir).await {
+            Ok(pair) => pair,
+            Err(result) => return result,
+        };
+    if index.current_version.is_empty() || index.current_version != tag_version {
         return offline_or_no_data(
             image_dir,
             "index.json currentVersion does not match the latest images delta tag",
         );
     }
-
-    // Fast path: prior generation on the same baseline, same shards, and not
-    // ahead of the authoritative index. A rollback rebuilds from baseline.
-    let prior_current = meta
-        .as_ref()
-        .and_then(|m| m.get("currentVersion"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let baseline_unchanged = meta.is_some()
-        && gen_dir.is_some()
-        && meta
-            .as_ref()
-            .and_then(|m| m.get("baselineVersion"))
-            .and_then(|v| v.as_str())
-            == Some(baseline_version.as_str())
-        && same_shards
-        && prior_current
-            .as_ref()
-            .is_some_and(|p| p.as_str() <= current_version.as_str());
-    let apply_after = match (&baseline_unchanged, &prior_current) {
-        (true, Some(prior)) => prior.clone(),
-        _ => baseline_version.clone(),
+    let prior = gen_dir.filter(|_| can_reuse(meta.as_ref(), same_shards, &index));
+    let apply_after = if prior.is_some() {
+        meta.as_ref()
+            .and_then(|m| m["currentVersion"].as_str())
+            .expect("reusable version")
+    } else {
+        &index.baseline_version
     };
-
-    // Delta-chain enumeration must see every images release back to
-    // applyAfter; the newest-100 page may not reach that far (#179).
-    let covers_chain_start = |release: &Value| -> bool {
-        images_tag_version(
-            release
-                .get("tag_name")
-                .and_then(|t| t.as_str())
-                .unwrap_or(""),
-        )
-        .is_some_and(|v| v.as_str() <= apply_after.as_str())
+    let deltas = match plan_deltas(transport, source, releases, &index, apply_after).await {
+        Ok(deltas) => deltas,
+        Err(error) => return offline_or_no_data(image_dir, &error),
     };
-    if !releases.iter().any(|r| {
-        let tag = r.get("tag_name").and_then(|t| t.as_str()).unwrap_or("");
-        images_tag_version(tag).is_some_and(|v| v.as_str() <= apply_after.as_str())
-    }) {
-        match list_releases_paginated(transport, source, covers_chain_start).await {
-            Some(paged) => releases = paged,
-            None => {
-                return offline_or_no_data(
-                    image_dir,
-                    "Release history does not cover the images baseline",
-                )
-            }
-        }
+    let plan = Rebuild {
+        index_bytes,
+        index,
+        prior,
+        deltas,
+    };
+    match plan
+        .run(image_dir, &rel_dir, transport, source, shard_keys)
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => offline_or_no_data(image_dir, &error.to_string()),
     }
+}
 
-    let Some(chain) = enumerate_delta_chain(&releases, &baseline_version, &current_version) else {
-        return offline_or_no_data(image_dir, "images delta chain has duplicate versions");
+pub(super) fn same_shards(meta: Option<&Value>, keys: &[String]) -> bool {
+    meta.and_then(|m| m["shardsSynced"].as_array())
+        .is_some_and(|groups| {
+            groups.len() == keys.len() && keys.iter().all(|key| groups.iter().any(|g| g == key))
+        })
+}
+
+async fn fetch_index(
+    transport: &dyn Transport,
+    release: &Value,
+    root: &Path,
+    rel_dir: &Path,
+) -> Result<(Vec<u8>, ImagesIndex), SyncResult> {
+    let failed = || offline_or_no_data(root, "Failed to download index.json");
+    let url =
+        asset_url_with_mirrors(release, INDEX_FILE, &transport.mirrors()).ok_or_else(failed)?;
+    let tmp = TempFileGuard::new(rel_dir.join(format!(".index.{}.tmp", random_suffix())));
+    transport
+        .download_file(&url, tmp.path(), 30_000)
+        .await
+        .map_err(|_| failed())?;
+    let bytes = tokio::fs::read(tmp.path())
+        .await
+        .map_err(|err| offline_or_no_data(root, &err.to_string()))?;
+    drop(tmp);
+    tokio::task::spawn_blocking(move || {
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|_| "index.json is unreadable")?;
+        let index = parse_index(&value).ok_or("index.json schema mismatch")?;
+        Ok((bytes, index))
+    })
+    .await
+    .map_err(|err| offline_or_no_data(root, &err.to_string()))?
+    .map_err(|error: &str| SyncResult::new(SyncStatus::NoData, None, Some(error.to_owned())))
+}
+
+fn can_reuse(meta: Option<&Value>, same_shards: bool, index: &ImagesIndex) -> bool {
+    same_shards
+        && meta.is_some_and(|m| {
+            m["baselineVersion"] == index.baseline_version
+                && m["currentVersion"]
+                    .as_str()
+                    .is_some_and(|v| v <= index.current_version.as_str())
+        })
+}
+
+/// Resolve every pending URL before spending the baseline transfer budget.
+async fn plan_deltas(
+    transport: &dyn Transport,
+    source: &DataSource,
+    mut releases: Vec<Value>,
+    index: &ImagesIndex,
+    after: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let covers_start = |release: &Value| {
+        published(release)
+            && release["tag_name"]
+                .as_str()
+                .and_then(images_tag_version)
+                .is_some_and(|v| v.as_str() <= after)
     };
-
-    let pending: Vec<(String, Value)> = chain
+    if !releases.iter().any(covers_start) {
+        releases = list_releases_paginated(transport, source, covers_start)
+            .await
+            .ok_or("Release history does not cover the images baseline")?;
+    }
+    let mirrors = transport.mirrors();
+    enumerate_delta_chain(&releases, &index.baseline_version, &index.current_version)
+        .ok_or("images delta chain has duplicate versions")?
         .into_iter()
-        .filter(|(version, _)| version.as_str() > apply_after.as_str())
-        .collect();
-    // Fail fast on a missing delta asset BEFORE the baseline download, so a
-    // broken chain never burns the transfer budget (#179).
-    for (chain_version, chain_release) in &pending {
-        if asset_url_with_mirrors(chain_release, &delta_asset_name(chain_version), &mirrors)
-            .is_none()
-        {
-            return offline_or_no_data(
-                image_dir,
-                &format!(
-                    "images delta asset missing: {}",
-                    delta_asset_name(chain_version)
-                ),
-            );
+        .filter(|(version, _)| version.as_str() > after)
+        .map(|(version, release)| {
+            let file = delta_asset_name(&version);
+            let url = asset_url_with_mirrors(&release, &file, &mirrors)
+                .ok_or_else(|| format!("images delta asset missing: {file}"))?;
+            Ok((file, url))
+        })
+        .collect()
+}
+
+struct Rebuild {
+    index_bytes: Vec<u8>,
+    index: ImagesIndex,
+    prior: Option<PathBuf>,
+    deltas: Vec<(String, String)>,
+}
+
+impl Rebuild {
+    async fn run(
+        self,
+        root: &Path,
+        releases: &Path,
+        transport: &dyn Transport,
+        source: &DataSource,
+        keys: &[String],
+    ) -> Result<SyncResult, SyncError> {
+        let generation = format!(
+            "{}-{}",
+            version_hash(&self.index.current_version),
+            random_suffix()
+        );
+        let staging = releases.join(format!(".{generation}.tmp"));
+        let result = async {
+            self.stage(&staging, transport, source, keys).await?;
+            verify_variant_hashes(&staging, &self.index, keys)
+                .await
+                .map_err(SyncError::Message)?;
+            self.activate(&staging, root, releases, &generation, keys)
+                .await
         }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+        }
+        result
     }
 
-    // --- Rebuild a new generation ---------------------------------------
-    let generation = format!("{}-{}", version_hash(&current_version), random_suffix());
-    let staging = rel_dir.join(format!(".{generation}.tmp"));
-    let activated = rel_dir.join(&generation);
-    let mut staging_exists = false;
-    let result = async {
-        tokio::fs::create_dir_all(&staging).await?;
-        staging_exists = true;
-
-        if baseline_unchanged {
-            let Some(prior) = gen_dir.as_ref() else {
-                unreachable!("baseline_unchanged implies a prior generation");
-            };
-            copy_tree(prior, &staging).await?;
+    async fn stage(
+        &self,
+        staging: &Path,
+        transport: &dyn Transport,
+        source: &DataSource,
+        keys: &[String],
+    ) -> Result<(), SyncError> {
+        tokio::fs::create_dir_all(staging).await?;
+        if let Some(prior) = self.prior.as_ref() {
+            copy_tree(prior, staging).await?;
             let _ = tokio::fs::remove_file(staging.join(INDEX_FILE)).await;
             let _ = tokio::fs::remove_file(staging.join(IMAGES_META)).await;
         } else {
-            let baseline_tag = format!("{BASELINE_PREFIX}{baseline_version}");
-            for shard_key in shard_keys {
-                let Some(shard_file) = index.shards.get(shard_key) else {
-                    continue;
-                };
-                if shard_file.is_empty() {
-                    continue;
-                }
-                let shard_zip = staging.join(format!(".{shard_key}.zip"));
-                transport
-                    .download_file(
-                        &source.download_url(&baseline_tag, shard_file),
-                        &shard_zip,
-                        900_000,
+            let tag = format!("{BASELINE_PREFIX}{}", self.index.baseline_version);
+            for key in keys {
+                if let Some(file) = self.index.shards.get(key).filter(|file| !file.is_empty()) {
+                    fetch_overlay(
+                        staging,
+                        staging.join(format!(".{key}.zip")),
+                        transport,
+                        file,
+                        &source.download_url(&tag, file),
                     )
-                    .await
-                    .map_err(|e| SyncError::Message(format!("{e} downloading {shard_file}")))?;
-                safe_extract_zip(&shard_zip, &staging)?;
-                let _ = tokio::fs::remove_file(&shard_zip).await;
+                    .await?;
+                }
             }
         }
-
-        // Delta overlay in version order; failures propagate so a
-        // half-applied chain never activates.
-        for (chain_version, chain_release) in &pending {
-            let Some(delta_url) =
-                asset_url_with_mirrors(chain_release, &delta_asset_name(chain_version), &mirrors)
-            else {
-                return Err(SyncError::Message(format!(
-                    "images delta asset missing: {}",
-                    delta_asset_name(chain_version)
-                )));
-            };
-            let delta_zip = staging.join(".delta.zip");
-            transport
-                .download_file(&delta_url, &delta_zip, 900_000)
-                .await
-                .map_err(|e| {
-                    SyncError::Message(format!(
-                        "{e} downloading {}",
-                        delta_asset_name(chain_version)
-                    ))
-                })?;
-            safe_extract_zip(&delta_zip, &staging)?;
-            let _ = tokio::fs::remove_file(&delta_zip).await;
+        for (file, url) in &self.deltas {
+            fetch_overlay(staging, staging.join(".delta.zip"), transport, file, url).await?;
         }
+        Ok(())
+    }
 
-        verify_variant_hashes(&staging, &index, shard_keys)
-            .await
-            .map_err(SyncError::Message)?;
-
-        // Authoritative index.json bytes + generation meta.
-        tokio::fs::write(staging.join(INDEX_FILE), &index_bytes).await?;
-        let gen_meta = generation_meta(&baseline_version, &current_version, shard_keys);
-        save_meta(&staging, &gen_meta)?;
-
-        // Atomic activation.
+    async fn activate(
+        self,
+        staging: &Path,
+        root: &Path,
+        releases: &Path,
+        generation: &str,
+        keys: &[String],
+    ) -> Result<SyncResult, SyncError> {
+        let mut meta = generation_meta(
+            &self.index.baseline_version,
+            &self.index.current_version,
+            keys,
+        );
+        tokio::fs::write(staging.join(INDEX_FILE), &self.index_bytes).await?;
+        save_meta(staging, &meta)?;
+        let activated = releases.join(generation);
         let _ = tokio::fs::remove_dir_all(&activated).await;
-        tokio::fs::rename(&staging, &activated).await?;
-        staging_exists = false;
-
-        // Top-level meta points at the active generation.
-        let mut top_meta = gen_meta;
-        top_meta["generation_root"] =
-            Value::String(pathdiff_rel(image_dir, &activated).unwrap_or_else(|| ".".to_string()));
-        save_meta(image_dir, &top_meta)?;
-
-        // pruneGenerations: keep the active tree, 24h retention, skip hidden.
+        tokio::fs::rename(staging, &activated).await?;
+        meta["generation_root"] =
+            Value::String(pathdiff_rel(root, &activated).unwrap_or_else(|| ".".to_string()));
+        save_meta(root, &meta)?;
         prune_old_trees(
-            &rel_dir,
-            &std::collections::HashSet::from([activated.clone()]),
+            releases,
+            &std::collections::HashSet::from([activated]),
             super::images_meta::RETENTION_MS as u128,
             true,
         );
-
         Ok(SyncResult::new(
             SyncStatus::Updated,
-            Some(current_version.clone()),
+            Some(self.index.current_version),
             None,
         ))
     }
-    .await;
+}
 
-    match result {
-        Ok(r) => r,
-        Err(err) => {
-            if staging_exists {
-                let _ = tokio::fs::remove_dir_all(&staging).await;
-            }
-            offline_or_no_data(image_dir, &err.to_string())
-        }
-    }
+async fn fetch_overlay(
+    staging: &Path,
+    zip: PathBuf,
+    transport: &dyn Transport,
+    file: &str,
+    url: &str,
+) -> Result<(), SyncError> {
+    let zip = TempFileGuard::new(zip);
+    transport
+        .download_file(url, zip.path(), 900_000)
+        .await
+        .map_err(|e| SyncError::message(format!("{e} downloading {file}")))?;
+    let staging = staging.to_path_buf();
+    let zip_path = zip.path().to_path_buf();
+    tokio::task::spawn_blocking(move || safe_extract_zip(&zip_path, &staging))
+        .await
+        .map_err(|e| SyncError::message(e.to_string()))??;
+    Ok(())
 }
 
 fn delta_asset_name(version: &str) -> String {
@@ -593,6 +592,33 @@ mod tests {
     }
 
     #[test]
+    fn reuse_requires_matching_baseline_groups_and_no_rollback() {
+        let index = ImagesIndex {
+            current_version: "c".into(),
+            baseline_version: "a".into(),
+            artworks: Default::default(),
+            shards: Default::default(),
+        };
+        let meta = generation_meta("a", "b", &needed_shard_keys(false));
+        assert!(can_reuse(
+            Some(&meta),
+            same_shards(Some(&meta), &needed_shard_keys(false)),
+            &index
+        ));
+        assert!(!can_reuse(
+            Some(&meta),
+            same_shards(Some(&meta), &needed_shard_keys(true)),
+            &index
+        ));
+        for meta in [
+            generation_meta("a", "d", &[]),
+            generation_meta("b", "b", &[]),
+        ] {
+            assert!(!can_reuse(Some(&meta), true, &index));
+        }
+    }
+
+    #[test]
     fn tag_versions_and_shards() {
         assert_eq!(
             images_tag_version("images-baseline-26-01-01-00-00-00_a"),
@@ -634,6 +660,8 @@ mod tests {
             release("images-baseline-26-01-01-00-00-00_a", "t0"),
             release("images-26-06-01-00-00-00_m", "t1"),
             release("images-26-07-01-00-00-00_n", "t2"),
+            json!({"tag_name":"images-26-06-01-00-00-00_m", "draft": true}),
+            json!({"tag_name":"images-26-07-01-00-00-00_n", "prerelease": true}),
             release("images-26-12-01-00-00-00_z", "t3"), // > current: excluded
         ];
         let chain = enumerate_delta_chain(&releases, "26-01-01-00-00-00_a", "26-07-01-00-00-00_n")

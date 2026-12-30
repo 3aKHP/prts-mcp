@@ -1,4 +1,4 @@
-use super::super::{database::lease_path, sqlite::FULL_CHECKS};
+use super::super::{database::lease_path, digest::hash_file, sqlite::FULL_CHECKS};
 use super::*;
 
 struct Fixture {
@@ -59,6 +59,31 @@ impl Drop for Fixture {
 }
 fn checks() -> usize {
     FULL_CHECKS.with(|n| n.get())
+}
+
+#[test]
+fn lease_precedes_hash_and_inspection_authenticates_before_open() {
+    use super::super::database::{ActiveDatabase, DatabaseCandidate};
+    let f = Fixture::new("");
+    std::fs::write(&f.path, vec![0; f.expected.size as usize]).unwrap();
+    let lock = std::fs::File::open(lease_path(&f.path)).unwrap();
+    lock.try_lock().unwrap();
+    let error = f.admit(ValidationMode::Normal).err().unwrap();
+    assert!(!error.contains("SHA-256"), "{error}");
+    drop(lock);
+    let candidate = DatabaseCandidate {
+        path: f.path.clone(),
+        pointer: Some(ActiveDatabase {
+            file_name: "data.sqlite".into(),
+            source_version: "fixture".into(),
+            revision: 1,
+            sha256: f.expected.sha256.clone(),
+        }),
+    };
+    assert!(super::super::inspection::database(&candidate)
+        .err()
+        .unwrap()
+        .contains("SHA-256"));
 }
 
 #[test]
