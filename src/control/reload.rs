@@ -55,8 +55,7 @@ impl Configuration {
         if expected.is_some_and(|revision| revision != applied.revision) {
             return Err("配置 revision 已变化，请重新 diff".into());
         }
-        let mut candidate = self.context.read()?;
-        candidate.config.validate_management()?;
+        let mut candidate = self.context.read_validated()?;
         candidate.config.bundle_root = applied.config.bundle_root.clone();
         let mut changes = Vec::new();
         let before = applied.report["fields"]
@@ -216,6 +215,23 @@ mod tests {
                 assert_eq!(configuration.show()["revision"], 1);
                 assert!(Arc::ptr_eq(&initial.transport, &jobs.snapshot().transport));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn masked_invalid_file_mirror_blocks_diff_and_reload() {
+        let fixture = Fixture::new();
+        fixture.write("");
+        let env = BTreeMap::from([("GITHUB_MIRRORS".into(), "https://valid.example".into())]);
+        let (configuration, jobs) = fixture.load(env, BTreeMap::new());
+        fixture.write(
+            "GITHUB_MIRRORS='http://bad.example/private'\nPRTS_AUTO_SYNC_INTERVAL_SECONDS=120\n",
+        );
+        for expected in [None, Some(1)] {
+            let error = configuration.evaluate(expected).unwrap_err();
+            assert!(error.contains("GITHUB_MIRRORS"));
+            assert!(!error.contains("bad.example") && !error.contains("private"));
+            assert_eq!(jobs.snapshot().revision, 1);
         }
     }
 

@@ -164,12 +164,29 @@ impl Context {
     pub fn set_profile(&mut self, profile: &str) {
         self.profile = profile.to_owned();
     }
+    fn file_values(&self) -> Result<BTreeMap<String, String>, String> {
+        match &self.path {
+            Some(path) => values(&document(path, self.required)?, path),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
     pub fn read(&self) -> Result<Settings, String> {
-        let file = if let Some(path) = &self.path {
-            values(&document(path, self.required)?, path)?
-        } else {
-            BTreeMap::new()
-        };
+        self.resolve(self.file_values()?)
+    }
+
+    /// Validate the same file snapshot we resolve, including masked mirrors.
+    pub(crate) fn read_validated(&self) -> Result<Settings, String> {
+        let file = self.file_values()?;
+        if let Some(raw) = file.get("GITHUB_MIRRORS") {
+            super::schema::validate_file_mirrors(raw)?;
+        }
+        let settings = self.resolve(file)?;
+        settings.config.validate_management()?;
+        Ok(settings)
+    }
+
+    fn resolve(&self, file: BTreeMap<String, String>) -> Result<Settings, String> {
         let lookup = |key: &str| {
             self.overrides
                 .get(key)
@@ -230,6 +247,14 @@ pub fn load(
     automatic: bool,
     overrides: &BTreeMap<String, String>,
 ) -> Result<Settings, String> {
+    load_context(path, automatic, overrides)?.read()
+}
+
+pub(crate) fn load_context(
+    path: Option<&Path>,
+    automatic: bool,
+    overrides: &BTreeMap<String, String>,
+) -> Result<Context, String> {
     let explicit = path.is_some();
     let path = if let Some(path) = path {
         Some(path.to_path_buf())
@@ -251,5 +276,5 @@ pub fn load(
             }
         })
         .transpose()?;
-    Context::capture(path, explicit, overrides.clone()).read()
+    Ok(Context::capture(path, explicit, overrides.clone()))
 }

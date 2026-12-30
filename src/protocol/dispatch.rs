@@ -325,8 +325,7 @@ fn unsupported_version(message: &Value, version: &str) -> Value {
     )
 }
 
-/// A single HTTP request carries its own method and optional name headers.
-/// The stdio and batch paths have no per-message HTTP headers.
+/// HTTP routing headers apply to every message in the request body.
 pub(super) struct ModernHeaders<'a> {
     pub version: Option<&'a str>,
     pub method: Option<&'a str>,
@@ -426,6 +425,10 @@ async fn handle_modern_message(
     let method = jsonrpc::method_of(message).unwrap_or("");
     let params = jsonrpc::params_of(message);
     match method {
+        _ if jsonrpc::is_notification(message) => Dispatched {
+            outcome: WireOutcome::Accepted,
+            status_hint: StatusHint::Ok,
+        },
         "server/discover" => Dispatched {
             outcome: WireOutcome::Response(jsonrpc::response(id, discover_result())),
             status_hint: StatusHint::Ok,
@@ -443,10 +446,6 @@ async fn handle_modern_message(
             status_hint: StatusHint::Ok,
         },
         "tools/call" => handle_tools_call(id, params, channel, app, tools, true).await,
-        _ if jsonrpc::is_notification(message) => Dispatched {
-            outcome: WireOutcome::Accepted,
-            status_hint: StatusHint::Ok,
-        },
         _ => Dispatched {
             outcome: WireOutcome::Response(jsonrpc::error(id, -32601, "Method not found", None)),
             status_hint: StatusHint::NotFound,

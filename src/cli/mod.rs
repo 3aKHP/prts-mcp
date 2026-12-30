@@ -258,6 +258,11 @@ fn execute(cli: &Cli) -> Result<(Option<Value>, i32), error::Failure> {
     }
     if let Command::Config { command } = command {
         match command {
+            ConfigCommand::Validate => {
+                settings::load_context(cli.config.as_deref(), true, &BTreeMap::new())?
+                    .read_validated()?;
+                return Ok((Some(json!({"schema_version":1,"valid":true})), 0));
+            }
             ConfigCommand::Init { force, dry_run } => {
                 return edit::apply(
                     cli.config.as_deref(),
@@ -325,12 +330,6 @@ fn execute(cli: &Cli) -> Result<(Option<Value>, i32), error::Failure> {
         Command::Config {
             command: ConfigCommand::Show { .. },
         } => Ok((Some(loaded.report), 0)),
-        Command::Config {
-            command: ConfigCommand::Validate,
-        } => {
-            loaded.config.validate_management()?;
-            Ok((Some(json!({"schema_version":1,"valid":true})), 0))
-        }
         Command::Data {
             command:
                 DataCommand::Sync {

@@ -163,6 +163,13 @@ fn is_truthy_field(release: &Value, key: &str) -> bool {
 /// tuple. Two releases claiming the same tuple is an upstream integrity
 /// violation — fail closed.
 pub fn latest_data_release(releases: &[Value]) -> Result<Option<Value>, SyncError> {
+    latest_data_release_with_warning(releases, |line| eprintln!("{line}"))
+}
+
+fn latest_data_release_with_warning(
+    releases: &[Value],
+    warn: impl FnOnce(&str),
+) -> Result<Option<Value>, SyncError> {
     let mut best: Option<(DataTagVersion, Value)> = None;
     let mut seen: std::collections::HashSet<(String, u64)> = std::collections::HashSet::new();
     for release in releases {
@@ -179,7 +186,7 @@ pub fn latest_data_release(releases: &[Value]) -> Result<Option<Value>, SyncErro
         if !seen.insert(key) {
             // parse_data_tag also accepts opaque version IDs containing control characters.
             let error = SyncError::DuplicateReleaseIdentity;
-            eprintln!("[sync] {error}; failing closed");
+            warn(&format!("[sync] {error}; failing closed"));
             return Err(error);
         }
         if best.as_ref().is_none_or(|(k, _)| is_newer(k, &parsed)) {
@@ -542,8 +549,15 @@ mod tests {
     #[test]
     fn duplicate_diagnostic_omits_opaque_version_id() {
         let tag = release_entry("datarev-secret\r\nforged-r2");
-        let error = latest_data_release(&[tag.clone(), tag]).unwrap_err();
-        assert_eq!(error.to_string(), "duplicate data release identity");
+        let mut diagnostic = String::new();
+        let error =
+            latest_data_release_with_warning(&[tag.clone(), tag], |line| diagnostic.push_str(line))
+                .unwrap_err();
+        assert!(matches!(error, SyncError::DuplicateReleaseIdentity));
+        assert_eq!(
+            diagnostic,
+            "[sync] duplicate data release identity; failing closed"
+        );
     }
 
     #[test]

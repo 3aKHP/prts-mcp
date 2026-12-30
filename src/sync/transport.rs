@@ -188,6 +188,18 @@ fn timed_out(_: tokio::time::error::Elapsed) -> TransportError {
     TransportError::Network("sync request timeout".into())
 }
 
+/// The same deadline covers the response and its destination. A stalled
+/// destination cannot be fixed by requesting the body from another mirror.
+async fn local_io_until(
+    deadline: Instant,
+    operation: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<(), TransportError> {
+    timeout_at(deadline, operation).await.map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "download file I/O timeout")
+    })??;
+    Ok(())
+}
+
 struct Transfer {
     response: Response,
     deadline: Instant,
@@ -222,12 +234,12 @@ impl Transfer {
                 .ok_or_else(|| {
                     TransportError::Network("download exceeds declared length".into())
                 })?;
-            output.write_all(&chunk).await?;
+            local_io_until(self.deadline, output.write_all(&chunk)).await?;
             if let Some(hash) = &mut hasher {
                 hash.update(&chunk);
             }
         }
-        output.flush().await?;
+        local_io_until(self.deadline, output.flush()).await?;
         Ok((bytes, hasher.map(Sha256::finish)))
     }
 
@@ -257,11 +269,12 @@ impl Transfer {
         let file = std::fs::File::create_new(&part)?;
         let mut guard = PartGuard(Some(part.clone()));
         let mut writer = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
+        let deadline = self.deadline;
         let result = self
             .write_to(&mut writer, limit, compute_hash.then(Sha256::new))
             .await;
         if result.is_ok() {
-            writer.get_ref().sync_all().await?;
+            local_io_until(deadline, writer.get_ref().sync_all()).await?;
         }
         drop(writer);
         // Before retrying a body failure, surface any local cleanup failure.
@@ -665,6 +678,31 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("timeout"));
         assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_write_and_flush_use_the_original_deadline() {
+        // A one-byte pipe with no reader stalls a direct write. A larger
+        // buffer accepts the entire chunk and stalls only during flush.
+        for capacity in [1, 16] {
+            let (writer, _reader) = tokio::io::duplex(1);
+            let output = tokio::io::BufWriter::with_capacity(capacity, writer);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let transfer = Transfer {
+                response: axum::http::Response::new("body").into(),
+                deadline,
+            };
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let error =
+                tokio::time::timeout(Duration::from_secs(3), transfer.write_to(output, 4, None))
+                    .await
+                    .expect("unbounded local I/O")
+                    .unwrap_err();
+            assert!(
+                matches!(error, TransportError::LocalIo(err) if err.kind() == std::io::ErrorKind::TimedOut)
+            );
+            assert_eq!(Instant::now(), deadline);
+        }
     }
 
     #[tokio::test]

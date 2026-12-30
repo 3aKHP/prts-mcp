@@ -241,6 +241,11 @@ pub fn sensitive(key: &str) -> bool {
 pub fn redacted(key: &str) -> bool {
     sensitive(key) || key == "GITHUB_MIRRORS" || key.to_ascii_uppercase().ends_with("PROXY")
 }
+/// Strict for management edits and validation. Startup still filters and warns.
+pub(super) fn validate_file_mirrors(raw: &str) -> Result<(), std::string::String> {
+    super::sync::validate_mirrors(&super::sync::parse_mirrors(raw))
+}
+
 impl Field {
     /// New configuration values are strict; legacy environment parsing is untouched.
     pub fn parse(&self, raw: &str) -> Result<Value, std::string::String> {
@@ -253,7 +258,7 @@ impl Field {
         };
         self.read(&Item::Value(value.clone()))?;
         if self.key == "GITHUB_MIRRORS" {
-            super::sync::validate_mirrors(&super::sync::parse_mirrors(raw))?;
+            validate_file_mirrors(raw)?;
         }
         Ok(value)
     }

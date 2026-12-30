@@ -553,6 +553,49 @@ fn validate_rejects_invalid_management_settings_from_env_and_toml_without_echo()
 }
 
 #[test]
+fn validate_rejects_invalid_file_mirror_even_when_environment_overrides_it() {
+    let f = Fixture::new();
+    let path = f.0.join("mirrors.toml");
+    fs::write(
+        &path,
+        "schema_version=1\n[runtime]\nGITHUB_MIRRORS='http://bad.example/private'\n",
+    )
+    .unwrap();
+    let output = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .env("GITHUB_MIRRORS", "https://valid.example")
+        .args(["config", "validate", "-o", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("private") && !text.contains(".example"));
+    }
+    assert!(String::from_utf8_lossy(&output.stderr).contains("GITHUB_MIRRORS"));
+
+    // Ordinary reads still use startup's warn-and-skip policy.
+    let shown = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .args(["config", "show", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(shown.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    let mirrors = report["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["key"] == "GITHUB_MIRRORS")
+        .unwrap();
+    assert_eq!(mirrors["value"], serde_json::json!([]));
+}
+
+#[test]
 fn show_counts_only_supported_mirrors_and_redacts_inputs() {
     let f = Fixture::new();
     let output = f

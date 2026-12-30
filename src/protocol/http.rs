@@ -708,6 +708,27 @@ async fn mcp_endpoint_inner(
     response
 }
 
+/// Routing fields are single values. Also reject duplicates already joined
+/// by an intermediary instead of silently using the first interpretation.
+fn routing_headers(headers: &HeaderMap) -> Result<dispatch::ModernHeaders<'_>, &'static str> {
+    let single = |name: &'static str| {
+        let mut values = headers.get_all(name).iter();
+        let Some(first) = values.next() else {
+            return Ok(None);
+        };
+        let value = first.to_str().map_err(|_| name)?.trim_matches([' ', '\t']);
+        if values.next().is_some() || value.contains(',') || value.is_empty() {
+            return Err(name);
+        }
+        Ok(Some(value))
+    };
+    Ok(dispatch::ModernHeaders {
+        version: single("mcp-protocol-version")?,
+        method: single("mcp-method")?,
+        name: single("mcp-name")?,
+    })
+}
+
 async fn handle_post(
     shared: Arc<Shared>,
     body: Value,
@@ -721,13 +742,17 @@ async fn handle_post(
     {
         return batch_error("Invalid Request: batch length exceeds limit");
     }
-    let header = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.trim_matches([' ', '\t']))
+    let routing = match routing_headers(&headers) {
+        Ok(routing) => routing,
+        Err(name) => {
+            return transport_error(
+                StatusCode::BAD_REQUEST,
+                -32020,
+                &format!("Bad Request: invalid or ambiguous {name} header"),
+                jsonrpc::request_id(&body),
+            )
+        }
     };
-    let modern_version_header = header("mcp-protocol-version");
 
     // Era classification (wire: era-boundary + supplemental probes).
     let messages = messages_of(&body);
@@ -738,15 +763,19 @@ async fn handle_post(
     // including clients that send MCP-Protocol-Version on every request.
     // Mcp-Method alone does not claim a modern protocol revision.
     if any_envelope {
-        let modern_headers = (!body.is_array()).then(|| dispatch::ModernHeaders {
-            version: modern_version_header,
-            method: header("mcp-method"),
-            name: header("mcp-name"),
-        });
+        // Only batches with no routing headers retain headerless dispatch.
+        let headerless_batch = body.is_array()
+            && routing.version.is_none()
+            && routing.method.is_none()
+            && routing.name.is_none();
+        let modern_headers = (!headerless_batch).then_some(&routing);
         let channel = resolve_channel(&query, &headers, shared.env_channel);
-        return handle_modern(shared, &body, channel, modern_headers.as_ref()).await;
+        return handle_modern(shared, &body, channel, modern_headers).await;
     }
-    if let Some(version) = modern_version_header.filter(|&v| v >= super::MODERN_PROTOCOL_VERSION) {
+    if let Some(version) = routing
+        .version
+        .filter(|&v| v >= super::MODERN_PROTOCOL_VERSION)
+    {
         // A modern revision cannot fall back to legacy. Distinguish a missing
         // metadata object from an object missing specific reserved fields.
         let missing = match body.pointer("/params/_meta").and_then(Value::as_object) {
@@ -1361,9 +1390,7 @@ mod tests {
     #[tokio::test]
     async fn envelope_errors_precede_header_mismatches_and_method_dispatch() {
         let shared = shared();
-        let mut body = modern_list();
-        body["method"] = json!("tools/call");
-        body["params"]["name"] = json!("test");
+        let body = modern_call();
         for (version, method, name, mismatch) in [
             ("2025-03-26", "tools/list", None, "2025-03-26"),
             ("2026-07-28", "tools/list", None, "tools/list"),
@@ -1400,6 +1427,106 @@ mod tests {
                 let error = read_json(response).await;
                 assert_eq!(error["error"]["code"], -32020);
                 assert_eq!(error["error"]["data"]["mismatch"]["header"], mismatch);
+            }
+        }
+    }
+
+    fn modern_call() -> Value {
+        let mut call = modern_list();
+        call["method"] = json!("tools/call");
+        call["params"]["name"] = json!("test");
+        call
+    }
+
+    #[tokio::test]
+    async fn modern_batches_enforce_supplied_routing_headers_on_each_message() {
+        let shared = shared();
+        let mut headers = post_headers();
+        let batch = json!([modern_list()]);
+        assert_eq!(
+            post(&shared, headers.clone(), &batch).await.status(),
+            StatusCode::OK
+        );
+
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let response = post(&shared, headers.clone(), &batch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32020);
+        assert_eq!(error["error"]["data"]["mismatch"]["header"], "(missing)");
+
+        headers.insert("mcp-method", "tools/list".parse().unwrap());
+        let mixed = json!([modern_list(), modern_call()]);
+        let response = post(&shared, headers.clone(), &mixed).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let items = read_json(response).await;
+        assert!(items[0]["result"]["tools"].is_array());
+        assert_eq!(items[1]["error"]["code"], -32020);
+
+        let call = json!([modern_call()]);
+        headers.insert("mcp-method", "tools/call".parse().unwrap());
+        headers.insert("mcp-name", "wrong".parse().unwrap());
+        let response = post(&shared, headers.clone(), &call).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32020);
+
+        headers.insert("mcp-name", "test".parse().unwrap());
+        headers.insert("mcp-protocol-version", "2025-03-26".parse().unwrap());
+        let response = post(&shared, headers, &call).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32020);
+    }
+
+    #[tokio::test]
+    async fn idless_modern_tool_call_never_dispatches() {
+        let mut shared = shared();
+        Arc::get_mut(&mut shared).unwrap().tools = Arc::new(vec![ToolEntry {
+            name: "test",
+            declaration: json!({}),
+            dispatch: |_, _| panic!("notification invoked a tool"),
+        }]);
+        let mut body = modern_call();
+        body.as_object_mut().unwrap().remove("id");
+        let mut headers = post_headers();
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        for field in [
+            None,
+            Some(("mcp-method", "tools/call")),
+            Some(("mcp-name", "test")),
+        ] {
+            if let Some((key, value)) = field {
+                headers.insert(key, value.parse().unwrap());
+            }
+            let response = post(&shared, headers.clone(), &body).await;
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_or_combined_routing_headers_are_rejected_before_dispatch() {
+        let shared = shared();
+        let mut base = post_headers();
+        let fields = [
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/call"),
+            ("mcp-name", "test"),
+        ];
+        for (key, value) in fields {
+            base.insert(key, value.parse().unwrap());
+        }
+        for (key, value) in fields {
+            for extra in [value, "other", "combined"] {
+                let mut headers = base.clone();
+                if extra == "combined" {
+                    headers.insert(key, format!("{value}, other").parse().unwrap());
+                } else {
+                    headers.append(key, extra.parse().unwrap());
+                }
+                let response = post(&shared, headers, &modern_call()).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
+                let body = read_json(response).await;
+                assert_eq!(body["error"]["code"], -32020);
+                assert_eq!(body["id"], 112);
             }
         }
     }
