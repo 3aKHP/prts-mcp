@@ -18,7 +18,12 @@ fn marker_temp(name: &str) -> bool {
         .or_else(|| name.strip_prefix('.')?.strip_prefix(MARKER))
         .and_then(|suffix| suffix.strip_prefix('.')?.strip_suffix(".tmp"))
         .is_some_and(|id| {
-            id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            // Only the lowercase, unhyphenated UUIDv4s used by atomic_write_json.
+            let bytes = id.as_bytes();
+            bytes.len() == 32
+                && bytes[12] == b'4'
+                && matches!(bytes[16], b'8' | b'9' | b'a' | b'b')
+                && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
 }
 
@@ -193,6 +198,26 @@ mod tests {
         assert!(temps.iter().all(|path| !path.exists()));
         assert!(root.join(LOCK).is_file());
         assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn non_v4_marker_temps_block_adoption_and_are_preserved() {
+        let dir = Temp::new();
+        let root = dir.path();
+        let source = DataSource::parse(Some("a/data")).unwrap();
+        for name in [
+            "..prts-data-source.json.00000000000000000000000000000000.tmp",
+            "..prts-data-source.json.00000000000010008000000000000000.tmp",
+            "..prts-data-source.json.0000000000004000c000000000000000.tmp",
+            ".prts-data-source.json.0000000000004000A000000000000000.tmp",
+        ] {
+            let path = root.join(name);
+            fs::write(&path, b"keep").unwrap();
+            assert!(ensure(root, &source).is_err(), "{name}");
+            assert!(!root.join(MARKER).exists());
+            assert_eq!(fs::read(&path).unwrap(), b"keep");
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

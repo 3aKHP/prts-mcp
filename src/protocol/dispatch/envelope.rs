@@ -198,13 +198,10 @@ fn check_string_or_integer(value: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn invalid_message(message: &Value) -> Value {
-    // Only strings and numbers can be echoed on SDK entry errors.
-    let id = message
-        .get("id")
-        .filter(|id| id.is_string() || id.is_number());
+// An invalid ID or a malformed notification has no usable response ID.
+fn invalid_message() -> Value {
     jsonrpc::error(
-        id.cloned().unwrap_or(Value::Null),
+        Value::Null,
         -32600,
         "Bad Request: the request body is not a valid JSON-RPC message",
         None,
@@ -213,7 +210,7 @@ fn invalid_message(message: &Value) -> Value {
 
 pub(crate) fn validate_request_id(message: &Value) -> Result<(), Value> {
     if let Some(id) = message.get("id") {
-        check_string_or_integer(id).map_err(|_| invalid_message(message))?;
+        check_string_or_integer(id).map_err(|_| invalid_message())?;
     }
     Ok(())
 }
@@ -271,13 +268,62 @@ pub(super) fn notification_version<'a>(
     message: &'a Value,
     header: Option<&'a str>,
 ) -> Result<&'a str, Value> {
-    let meta = message.pointer("/params/_meta");
-    if meta.is_some_and(|value| !value.is_object()) {
-        return Err(invalid_message(message));
+    let params = message.get("params");
+    let meta = params.and_then(|params| params.get("_meta"));
+    let token = meta.and_then(|meta| meta.get("progressToken"));
+    if params.is_some_and(|value| !value.is_object())
+        || meta.is_some_and(|value| !value.is_object())
+        || token.is_some_and(|value| check_string_or_integer(value).is_err())
+    {
+        return Err(invalid_message());
     }
     match meta.and_then(|meta| meta.get(VERSION)) {
         Some(value) => version_string(value),
         None => header.ok_or_else(|| Issue::new(VERSION, "missing")),
     }
     .map_err(|issue| issue.response(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exercise decimal parsing, including the rounding boundary below 2^52.
+    #[test]
+    fn integral_decimal_request_id_remains_a_safe_integer() {
+        let raw = r#"{
+            "jsonrpc":"2.0", "id":4503599627370494.0, "method":"tools/list",
+            "params":{"_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{}
+            }}
+        }"#;
+        let message: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            validate_modern_envelope(&message).unwrap(),
+            MODERN_PROTOCOL_VERSION
+        );
+        assert_eq!(message["id"].as_f64(), Some(4503599627370494.0));
+    }
+
+    #[test]
+    fn integral_decimal_progress_token_remains_a_safe_integer() {
+        let raw = r#"{
+            "jsonrpc":"2.0", "id":1, "method":"tools/list",
+            "params":{"_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{},
+                "progressToken":4503599627370494.0
+            }}
+        }"#;
+        let message: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            validate_modern_envelope(&message).unwrap(),
+            MODERN_PROTOCOL_VERSION
+        );
+        assert_eq!(
+            message["params"]["_meta"]["progressToken"].as_f64(),
+            Some(4503599627370494.0)
+        );
+    }
 }

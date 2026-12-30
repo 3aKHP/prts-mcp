@@ -708,8 +708,8 @@ async fn mcp_endpoint_inner(
     response
 }
 
-/// Routing fields are single values. Also reject duplicates already joined
-/// by an intermediary instead of silently using the first interpretation.
+/// All routing headers must be single fields. Mcp-Name may carry a literal
+/// comma in a URI and is compared with the body after decoding.
 fn modern_routing_headers(
     headers: &HeaderMap,
     has_envelope: bool,
@@ -720,7 +720,10 @@ fn modern_routing_headers(
             return Ok(None);
         };
         let value = first.to_str().map_err(|_| name)?.trim_matches([' ', '\t']);
-        if values.next().is_some() || value.contains(',') || value.is_empty() {
+        if values.next().is_some()
+            || value.is_empty()
+            || (name != "mcp-name" && value.contains(','))
+        {
             return Err(name);
         }
         Ok(Some(value))
@@ -756,12 +759,15 @@ async fn handle_post(
         Ok(Some(routing)) => routing,
         Ok(None) => return handle_legacy_post(shared, body, session_header, query, headers).await,
         Err(name) => {
+            if let Err(error) = dispatch::validate_request_id(&body) {
+                return json_response(StatusCode::BAD_REQUEST, error);
+            }
             return transport_error(
                 StatusCode::BAD_REQUEST,
                 -32020,
                 &format!("Bad Request: invalid or ambiguous {name} header"),
                 jsonrpc::request_id(&body),
-            )
+            );
         }
     };
 
@@ -1571,6 +1577,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notification_parameters_are_checked_before_header_fallback() {
+        let shared = shared();
+        let mut headers = post_headers();
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let mut body = json!({"jsonrpc":"2.0","method":"notifications/cancelled"});
+        assert_eq!(
+            post(&shared, headers.clone(), &body).await.status(),
+            StatusCode::ACCEPTED
+        );
+        for params in [
+            json!([]),
+            Value::Null,
+            json!({"_meta":{"progressToken":false}}),
+            json!({"_meta":{"progressToken":null}}),
+            json!({"_meta":{"progressToken":1.5}}),
+            json!({"_meta":{"progressToken":9007199254740992_i64}}),
+            json!({"_meta":{"progressToken":false,"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}),
+        ] {
+            body["params"] = params;
+            let response = post(&shared, headers.clone(), &body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            let error = read_json(response).await;
+            assert_eq!(error["error"]["code"], -32600);
+            assert_eq!(error.get("id"), Some(&Value::Null));
+        }
+        for token in [json!("progress"), json!(-9007199254740991_i64)] {
+            body["params"] = json!({"_meta":{"progressToken":token}});
+            assert_eq!(
+                post(&shared, headers.clone(), &body).await.status(),
+                StatusCode::ACCEPTED
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn modern_http_notifications_check_routing_without_request_metadata() {
         use crate::protocol::{
             ENVELOPE_CLIENT_CAPABILITIES as CAPS, ENVELOPE_CLIENT_INFO as INFO,
@@ -1654,6 +1695,58 @@ mod tests {
         let response = post(&shared, headers, &body).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(read_json(response).await["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn invalid_id_precedes_routing_header_errors() {
+        let shared = shared();
+        for (field, value) in [
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/list"),
+            ("mcp-name", ""),
+        ] {
+            let mut headers = post_headers();
+            headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+            headers.insert("mcp-method", "tools/list".parse().unwrap());
+            headers.append(field, value.parse().unwrap());
+            for id in [
+                json!(true),
+                json!({}),
+                json!([]),
+                json!(1.5),
+                json!(9007199254740992_i64),
+            ] {
+                let mut body = modern_list();
+                body["id"] = id;
+                let response = post(&shared, headers.clone(), &body).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let error = read_json(response).await;
+                assert_eq!(error["error"]["code"], -32600);
+                assert_eq!(error.get("id"), Some(&Value::Null));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn literal_comma_in_resource_uri_is_allowed_only_in_a_single_matching_header() {
+        let shared = shared();
+        let uri = "data:text/plain,hello";
+        let mut body = modern_list();
+        body["method"] = json!("resources/read");
+        body["params"]["uri"] = json!(uri);
+        let mut headers = post_headers();
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        headers.insert("mcp-method", "resources/read".parse().unwrap());
+        headers.insert("mcp-name", uri.parse().unwrap());
+        // resources/read is unsupported, so passing routing reaches method dispatch.
+        let response = post(&shared, headers.clone(), &body).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(read_json(response).await["error"]["code"], -32601);
+
+        headers.append("mcp-name", uri.parse().unwrap());
+        let response = post(&shared, headers, &body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32020);
     }
 
     #[tokio::test]
