@@ -407,11 +407,18 @@ impl JsonStore for DirectoryStore {
     }
 }
 
-type ZipCache = Mutex<Option<(ZipArchive<std::fs::File>, Option<String>)>>;
+enum ZipHandle {
+    Unopened,
+    File(std::fs::File, Option<String>),
+    Archive(ZipArchive<std::fs::File>, Option<String>),
+}
+
+type ZipCache = Mutex<ZipHandle>;
 
 pub struct ZipStore {
     zip_path: PathBuf,
     database: Option<Arc<super::sqlite::GameDb>>,
+    opened_database: Mutex<Option<Arc<super::sqlite::GameDb>>>,
     // Mirrors the TS lazy `_zip: AdmZip | null` — opened on first use and
     // dropped by close(). ZipArchive keeps a file handle, not the archive in
     // memory: entries are read from disk per request.
@@ -455,7 +462,8 @@ impl ZipStore {
         Self {
             zip_path: zip_path.into(),
             database: None,
-            cache: Mutex::new(None),
+            opened_database: Mutex::new(None),
+            cache: Mutex::new(ZipHandle::Unopened),
         }
     }
 
@@ -463,7 +471,8 @@ impl ZipStore {
         Self {
             zip_path: db.path.clone(),
             database: Some(db),
-            cache: Mutex::new(None),
+            opened_database: Mutex::new(None),
+            cache: Mutex::new(ZipHandle::Unopened),
         }
     }
 
@@ -471,8 +480,14 @@ impl ZipStore {
         if let Some(db) = &self.database {
             return Ok(Some(Arc::clone(db)));
         }
+        let mut opened = self.opened_database.lock().expect("ZipStore db lock");
+        if let Some(db) = opened.as_ref() {
+            return Ok(Some(Arc::clone(db)));
+        }
         if super::sqlite::is_database(&self.zip_path) {
-            return super::sqlite::GameDb::open(&self.zip_path).map(Some);
+            let db = super::sqlite::GameDb::open(&self.zip_path)?;
+            *opened = Some(Arc::clone(&db));
+            return Ok(Some(db));
         }
         Ok(None)
     }
@@ -481,25 +496,24 @@ impl ZipStore {
         &self.zip_path
     }
 
-    /// Identity token of the actual opened ZIP file handle (or SQLite database),
-    /// binding caches to the opened archive generation rather than a racy path stat.
+    /// Identity token of the actual opened ZIP file handle (or admitted SQLite
+    /// `GameDb`), without parsing the ZIP central directory until an archive
+    /// read actually occurs.
     pub(crate) fn opened_identity(&self) -> Result<Option<String>, String> {
         if let Some(db) = self.database_handle()? {
-            return Ok(Some(format!(
-                "db:{}:{:p}",
-                db.path.display(),
-                Arc::as_ptr(&db)
-            )));
+            return Ok(Some(format!("db:{}:{}", db.path.display(), db.identity)));
         }
         let mut guard = self.cache.lock().expect("ZipStore lock");
-        if guard.is_none() {
+        if matches!(*guard, ZipHandle::Unopened) {
             let file = std::fs::File::open(&self.zip_path).map_err(|e| e.to_string())?;
             let token = super::identity::file_token(&file)
                 .map(|token| format!("zip:{}:{token}", self.zip_path.display()));
-            let archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
-            *guard = Some((archive, token));
+            *guard = ZipHandle::File(file, token);
         }
-        Ok(guard.as_ref().expect("archive just opened").1.clone())
+        match &*guard {
+            ZipHandle::File(_, token) | ZipHandle::Archive(_, token) => Ok(token.clone()),
+            ZipHandle::Unopened => unreachable!(),
+        }
     }
 
     fn with_archive<T>(
@@ -507,21 +521,35 @@ impl ZipStore {
         run: impl FnOnce(&mut ZipArchive<std::fs::File>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let mut guard = self.cache.lock().expect("ZipStore lock");
-        if guard.is_none() {
-            let file = std::fs::File::open(&self.zip_path).map_err(StoreError::Io)?;
-            let token = super::identity::file_token(&file)
-                .map(|token| format!("zip:{}:{token}", self.zip_path.display()));
-            let archive = ZipArchive::new(file)
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-            *guard = Some((archive, token));
+        match std::mem::replace(&mut *guard, ZipHandle::Unopened) {
+            ZipHandle::Archive(mut archive, token) => {
+                let result = run(&mut archive);
+                *guard = ZipHandle::Archive(archive, token);
+                result
+            }
+            ZipHandle::File(file, token) => {
+                let mut archive = ZipArchive::new(file)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let result = run(&mut archive);
+                *guard = ZipHandle::Archive(archive, token);
+                result
+            }
+            ZipHandle::Unopened => {
+                let file = std::fs::File::open(&self.zip_path).map_err(StoreError::Io)?;
+                let token = super::identity::file_token(&file)
+                    .map(|token| format!("zip:{}:{token}", self.zip_path.display()));
+                let mut archive = ZipArchive::new(file)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let result = run(&mut archive);
+                *guard = ZipHandle::Archive(archive, token);
+                result
+            }
         }
-        let (archive, _) = guard.as_mut().expect("archive just opened");
-        run(archive)
     }
 
     /// TS `close()` drops the cached archive (resource release only).
     pub fn close(&self) {
-        self.cache.lock().expect("ZipStore lock").take();
+        *self.cache.lock().expect("ZipStore lock") = ZipHandle::Unopened;
     }
 }
 

@@ -502,27 +502,31 @@ fn not_found() -> Response {
 
 static DIAGNOSTICS_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
-async fn debug_response_with_permit(
-    permit: tokio::sync::SemaphorePermit<'static>,
-    snapshot: impl FnOnce() -> Value + Send + 'static,
-) -> Response {
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        json_response(StatusCode::OK, snapshot())
-    })
-    .await
-    .unwrap_or_else(|error| {
-        crate::log_err(&format!("Diagnostics worker failed: {error}"));
-        StatusCode::INTERNAL_SERVER_ERROR.into_response()
-    })
+fn diagnostics_timeout() -> Response {
+    json_response(
+        StatusCode::GATEWAY_TIMEOUT,
+        json!({"error": "diagnostics timed out"}),
+    )
 }
 
 async fn debug_response(snapshot: impl FnOnce() -> Value + Send + 'static) -> Response {
-    let permit = DIAGNOSTICS_SLOTS
-        .acquire()
+    tokio::time::timeout(crate::tools::QUERY_TIMEOUT, async move {
+        let permit = DIAGNOSTICS_SLOTS
+            .acquire()
+            .await
+            .expect("diagnostics semaphore remains open");
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            json_response(StatusCode::OK, snapshot())
+        })
         .await
-        .expect("diagnostics semaphore remains open");
-    debug_response_with_permit(permit, snapshot).await
+        .unwrap_or_else(|error| {
+            crate::log_err(&format!("Diagnostics worker failed: {error}"));
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+    })
+    .await
+    .unwrap_or_else(|_| diagnostics_timeout())
 }
 
 async fn debug_cache(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
@@ -540,25 +544,34 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
     if !shared.debug_authorized(&headers) {
         return not_found();
     }
-    let permit = DIAGNOSTICS_SLOTS
-        .acquire()
+    tokio::time::timeout(crate::tools::QUERY_TIMEOUT, async move {
+        let permit = DIAGNOSTICS_SLOTS
+            .acquire()
+            .await
+            .expect("diagnostics semaphore remains open");
+        let observations = shared.sessions.observations().await;
+        let idle_timeout = shared.sessions.idle_timeout_ms();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
+            let view = shared.app.snapshot();
+            let config = shared.app.config();
+            snapshot["data_backend"] = json!({
+                "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
+                "effective": view.effective_backend(),
+                "fallback": config.allow_json_fallback && view.effective_backend() == "json",
+                "fallback_reason": (config.allow_json_fallback && view.database.is_none()).then_some("no_validated_database"),
+            });
+            json_response(StatusCode::OK, snapshot)
+        })
         .await
-        .expect("diagnostics semaphore remains open");
-    let observations = shared.sessions.observations().await;
-    let idle_timeout = shared.sessions.idle_timeout_ms();
-    debug_response_with_permit(permit, move || {
-        let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
-        let view = shared.app.snapshot();
-        let config = shared.app.config();
-        snapshot["data_backend"] = json!({
-            "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
-            "effective": view.effective_backend(),
-            "fallback": config.allow_json_fallback && view.effective_backend() == "json",
-            "fallback_reason": (config.allow_json_fallback && view.database.is_none()).then_some("no_validated_database"),
-        });
-        snapshot
+        .unwrap_or_else(|error| {
+            crate::log_err(&format!("Diagnostics worker failed: {error}"));
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
     })
     .await
+    .unwrap_or_else(|_| diagnostics_timeout())
 }
 
 async fn mcp_endpoint(

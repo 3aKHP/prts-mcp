@@ -53,9 +53,9 @@ static INDEX_CACHE: OnceLock<Mutex<Option<SharedIndex>>> = OnceLock::new();
 
 struct PartialStoryIndex {
     identity: String,
-    /// Some(chapter) = loaded chapter; None = deterministic skip (missing/corrupt JSON).
-    /// Transient I/O failures are never saved so retries re-read them.
-    completed: std::collections::BTreeMap<usize, Option<StorySearchChapter>>,
+    /// Only successfully parsed chapters are checkpointed so transient read
+    /// failures (even if surfaced as missing) are always retried on resume.
+    completed: std::collections::BTreeMap<usize, StorySearchChapter>,
 }
 
 static PARTIAL_INDEX_CACHE: OnceLock<Mutex<Option<PartialStoryIndex>>> = OnceLock::new();
@@ -257,13 +257,10 @@ fn load_index_chapters(
     for (ordinal, result) in results {
         match result {
             Ok(chapter) => {
-                completed_map.insert(ordinal, Some(chapter));
+                completed_map.insert(ordinal, chapter);
             }
             Err(message)
-                if message.contains("not found") || message.contains("JSON parse failure") =>
-            {
-                completed_map.insert(ordinal, None);
-            }
+                if message.contains("not found") || message.contains("JSON parse failure") => {}
             Err(message) => {
                 if first_error.is_none() {
                     first_error = Some(message);
@@ -271,8 +268,8 @@ fn load_index_chapters(
             }
         }
     }
-    // An interrupted build preserves only loaded chapters and deterministic
-    // skips (never transient errors) keyed to the opened archive identity.
+    // An interrupted build preserves only successfully loaded chapters keyed
+    // to the opened archive identity; any error/missing chapter is retried.
     if let Err(error) = cancellation::check() {
         if let Some(key) = identity {
             if !completed_map.is_empty() {
@@ -288,13 +285,7 @@ fn load_index_chapters(
     if let Some(error) = first_error {
         return Err(error);
     }
-    let mut chapters = Vec::with_capacity(completed_map.len());
-    for (_, entry) in completed_map {
-        if let Some(chapter) = entry {
-            chapters.push(chapter);
-        }
-    }
-    Ok(chapters)
+    Ok(completed_map.into_values().collect())
 }
 
 const VALID_LINE_TYPES: [&str; 3] = ["dialog", "narration", "choice"];

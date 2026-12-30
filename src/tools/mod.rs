@@ -232,7 +232,9 @@ async fn blocking_dispatch(
 }
 
 /// Embed a tool declaration and wrap a synchronous dispatcher into the
-/// boxed-future slot.
+/// boxed-future slot. Clones arguments only after acquiring a query slot and
+/// rechecks cancellation after cold snapshot resolution so expired callers do
+/// not start domain work.
 macro_rules! tool {
     ($name:literal, $dispatch:path) => {
         ToolEntry {
@@ -245,11 +247,41 @@ macro_rules! tool {
             )))
             .expect(concat!("embedded declaration parses: ", $name)),
             dispatch: |app, args| {
-                let app = app.clone();
-                let args = args.clone();
-                Box::pin(blocking_dispatch(query_slots($name), move || {
-                    $dispatch(&app, &args)
-                }))
+                Box::pin(async move {
+                    tokio::time::timeout(QUERY_TIMEOUT, async {
+                        let permit = query_slots($name)
+                            .acquire()
+                            .await
+                            .expect("query semaphore remains open");
+                        let token = Arc::new(AtomicBool::new(false));
+                        let _cancel = CancelOnDrop(Arc::clone(&token));
+                        let app = app.clone();
+                        let args = args.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let _scope = crate::text::cancellation::Scope::enter(token);
+                            if let Err(error) = crate::text::cancellation::check() {
+                                return DispatchResult::RpcError(-32603, error);
+                            }
+                            let _view = app.snapshot();
+                            if let Err(error) = crate::text::cancellation::check() {
+                                return DispatchResult::RpcError(-32603, error);
+                            }
+                            $dispatch(&app, &args)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            DispatchResult::RpcError(-32603, format!("Query worker failed: {e}"))
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        DispatchResult::RpcError(
+                            -32000,
+                            format!("Query timed out after {} seconds", QUERY_TIMEOUT.as_secs()),
+                        )
+                    })
+                })
             },
         }
     };

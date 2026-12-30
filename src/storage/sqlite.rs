@@ -19,7 +19,7 @@ static DATABASES: OnceLock<Mutex<SharedDatabases>> = OnceLock::new();
 
 pub struct GameDb {
     pub path: PathBuf,
-    identity: String,
+    pub(crate) identity: String,
     checked: AtomicUsize,
     pub(crate) connection: Mutex<Connection>,
     scans: [Mutex<Connection>; 2],
