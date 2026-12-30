@@ -1,11 +1,11 @@
 {
   "source": "crates.io rquickjs-sys 0.14.0 / quickjs",
-  "description": "QuickJS-NG regexp and Unicode sources with one documented local OOM-cleanup patch in libunicode.c; quickjs.c and the JavaScript VM are excluded.",
+  "description": "QuickJS-NG regexp and Unicode sources with documented local OOM-safety and cancellation patches in libunicode.c and libregexp.c; quickjs.c and the JavaScript VM are excluded.",
   "license": "MIT AND Unicode-3.0",
   "files": {
     "cutils.h": "dffec8bea17f08108da5a91c1178804754698bbbb6202dc100268e78e8c5b770",
     "libregexp-opcode.h": "2a98d646089f3a72f25480116297c5fdb5b28fd9f815447273951f4ade4a115e",
-    "libregexp.c": "af13e996abb1767fe0cdfda123c45b811d53688d403a2ac47142e97bf79f1fae",
+    "libregexp.c": "0112b4e7ce135cc4168ad238bf7a3495b25ecd7956415fa30a75d18654b56044",
     "libregexp.h": "53ff95a038f7001b752c455d195d998e2955f0ae4ed62a002c13eca798db3ceb",
     "libunicode-table.h": "5840a921ac11664b505ee37b1219f518fff2a04972fe848b4bdf1e85c5a0bd83",
     "libunicode.c": "c4724e77ec5f122373d2635b6d481cfb5d96024a38453a54a0830007c4b5f3c9",
@@ -17,6 +17,12 @@
       "upstream_sha256": "d755606498ff707dc3a93826713c749f77b9222d8a6b066621d72a308460bf2d",
       "patched_sha256": "c4724e77ec5f122373d2635b6d481cfb5d96024a38453a54a0830007c4b5f3c9",
       "summary": "Return -1 instead of looping via goto fail in unicode_script OOM cleanup."
+    },
+    {
+      "file": "libregexp.c",
+      "upstream_sha256": "af13e996abb1767fe0cdfda123c45b811d53688d403a2ac47142e97bf79f1fae",
+      "patched_sha256": "0112b4e7ce135cc4168ad238bf7a3495b25ecd7956415fa30a75d18654b56044",
+      "summary": "Check dbuf_error before quantifier/lookbehind bytecode analysis after OOM and poll lre_check_timeout in disjunction/alternative compile loops."
     }
   ],
   "source_crate_checksum": "cee271d0eeba64f0915b846cb7ae02e16faf3dfdffdca91731101d9d30fe3423"

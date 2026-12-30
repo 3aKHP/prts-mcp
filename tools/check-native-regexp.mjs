@@ -22,14 +22,14 @@ const code=`#include <stdint.h>
 #include <stdio.h>
 #include <assert.h>
 #include <string.h>
-uint8_t *prts_re_compile(const char*,size_t,int,int*,char*,int);
+uint8_t *prts_re_compile(const char*,size_t,int,int*,char*,int,int (*)(void*),void*);
 void prts_re_free(void*);
 int prts_re_exec(const uint8_t*,const uint16_t*,int,int,int*,int*,int (*)(void*),void*);
 int prts_re_prefix(const uint8_t*,int,uint32_t*,int,int*,int*);
 ${declarations.join('\n')}
 static void check(const char *p,size_t n,const uint16_t *text,int size,int reject,int expected) {
  char error[256]={0}; int length=0;
- uint8_t *bc=prts_re_compile(p,n,18,&length,error,256);
+ uint8_t *bc=prts_re_compile(p,n,18,&length,error,256,NULL,NULL);
  if ((bc==NULL)!=reject) fprintf(stderr,"compile mismatch: reject=%d error=%s pattern=%s\\n",reject,error,p);
  assert((bc==NULL)==reject);
  if(!bc) return;
@@ -42,6 +42,10 @@ static void check(const char *p,size_t n,const uint16_t *text,int size,int rejec
  if(matched) assert(from>=0&&to>=from&&to<=size);
  prts_re_free(bc);
 }
+static int cancel_after_one(void *opaque) {
+ int *calls = opaque;
+ return (*calls)++ > 0;
+}
 static void check_heap_limit(void) {
  const size_t n=6*1024*1024;
  char *pattern=malloc(n+1), error[256]={0};
@@ -49,10 +53,33 @@ static void check_heap_limit(void) {
  memset(pattern,'a',n);
  pattern[n]=0;
  int length=0,from=-1,to=-1;
- assert(!prts_re_compile(pattern,n,18,&length,error,256));
+ assert(!prts_re_compile(pattern,n,18,&length,error,256,NULL,NULL));
  assert(strcmp(error,"Regular expression heap limit exceeded")==0);
  free(pattern);
- uint8_t *bc=prts_re_compile("^(a)*$",6,18,&length,error,256);
+ /* Exercise quantified range emission crossing the 16 MiB heap cap (no OOB read
+    in re_need_check_adv_and_capture_init on partial instruction emission). */
+ const size_t prefix_len = 5 * 1024 * 1024;
+ const char *suffix = "[a-z]+";
+ const size_t suffix_len = strlen(suffix);
+ for (size_t pad = 0; pad < 64; pad++) {
+  size_t total = prefix_len + pad + suffix_len;
+  char *q = malloc(total + 1);
+  assert(q);
+  memset(q, 'a', prefix_len + pad);
+  memcpy(q + prefix_len + pad, suffix, suffix_len);
+  q[total] = 0;
+  error[0] = 0;
+  uint8_t *qbc = prts_re_compile(q, total, 18, &length, error, 256, NULL, NULL);
+  if (qbc) prts_re_free(qbc);
+  else assert(strcmp(error, "Regular expression heap limit exceeded") == 0);
+  free(q);
+ }
+ /* Exercise compilation cancellation callback in disjunction/alternative loops. */
+ int calls = 0;
+ error[0] = 0;
+ assert(!prts_re_compile("a|b|c|d", 7, 18, &length, error, 256, cancel_after_one, &calls));
+ assert(strcmp(error, "Regular expression compilation cancelled") == 0);
+ uint8_t *bc=prts_re_compile("^(a)*$",6,18,&length,error,256,NULL,NULL);
  assert(bc);
  const int units=1<<20;
  uint16_t *text=malloc(units*sizeof(*text));

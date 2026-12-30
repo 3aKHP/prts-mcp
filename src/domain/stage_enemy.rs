@@ -244,6 +244,7 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
             };
             let mut index: AppearanceIndex = crate::domain::enemy_db::OrderedMap::new();
             for (stage_id, stage) in stages.iter() {
+                crate::text::cancellation::check()?;
                 if stage.get("levelId").and_then(Value::as_str).is_none() {
                     continue;
                 }
@@ -501,4 +502,51 @@ pub fn sqlite_export(view: &DataView) -> Result<Vec<(String, String, i64)>, Stri
                 .map(move |(stage, count)| (enemy.to_owned(), stage.clone(), *count))
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::datasets::Datasets;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn cancelled_enemy_appearance_scan_does_not_publish_partial_index() {
+        let root = std::env::temp_dir().join(format!("prts-enemy-cancel-{}", uuid::Uuid::new_v4()));
+        let excel = root.join("excel");
+        let levels = root.join("levels");
+        std::fs::create_dir_all(&excel).unwrap();
+        std::fs::create_dir_all(&levels).unwrap();
+        std::fs::write(
+            excel.join("stage_table.json"),
+            r#"{"stages":{"s1":{"stageId":"s1","code":"1-1","name":"A","levelId":"obt/main/level_1"}}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(levels.join("zh_CN/gamedata/levels/obt/main")).unwrap();
+        std::fs::write(
+            levels.join("zh_CN/gamedata/levels/obt/main/level_1.json"),
+            r#"{"waves":[{"fragments":[{"actions":[{"actionType":"SPAWN","key":"enemy_1","count":2}]}]}]}"#,
+        )
+        .unwrap();
+        let view = DataView {
+            excel_root: Some(excel),
+            levels_root: Some(levels),
+            story_zip: None,
+            excel_zip: None,
+            levels_zip: None,
+            database: None,
+            datasets: Arc::new(Datasets::default()),
+        };
+        {
+            let token = Arc::new(AtomicBool::new(true));
+            let _scope = crate::text::cancellation::Scope::enter(token);
+            assert!(enemy_appearance_index(&view).is_err());
+        }
+        let built = enemy_appearance_index(&view).expect("uncancelled retry succeeds");
+        assert_eq!(
+            built.get("enemy_1").map(Vec::as_slice),
+            Some(&[("s1".to_string(), 2)][..])
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -500,12 +500,12 @@ fn not_found() -> Response {
     response
 }
 
-async fn debug_response(snapshot: impl FnOnce() -> Value + Send + 'static) -> Response {
-    static DIAGNOSTICS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let permit = DIAGNOSTICS
-        .acquire()
-        .await
-        .expect("diagnostics semaphore remains open");
+static DIAGNOSTICS_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+async fn debug_response_with_permit(
+    permit: tokio::sync::SemaphorePermit<'static>,
+    snapshot: impl FnOnce() -> Value + Send + 'static,
+) -> Response {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         json_response(StatusCode::OK, snapshot())
@@ -515,6 +515,14 @@ async fn debug_response(snapshot: impl FnOnce() -> Value + Send + 'static) -> Re
         crate::log_err(&format!("Diagnostics worker failed: {error}"));
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     })
+}
+
+async fn debug_response(snapshot: impl FnOnce() -> Value + Send + 'static) -> Response {
+    let permit = DIAGNOSTICS_SLOTS
+        .acquire()
+        .await
+        .expect("diagnostics semaphore remains open");
+    debug_response_with_permit(permit, snapshot).await
 }
 
 async fn debug_cache(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
@@ -532,9 +540,13 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
     if !shared.debug_authorized(&headers) {
         return not_found();
     }
+    let permit = DIAGNOSTICS_SLOTS
+        .acquire()
+        .await
+        .expect("diagnostics semaphore remains open");
     let observations = shared.sessions.observations().await;
     let idle_timeout = shared.sessions.idle_timeout_ms();
-    debug_response(move || {
+    debug_response_with_permit(permit, move || {
         let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
         let view = shared.app.snapshot();
         let config = shared.app.config();

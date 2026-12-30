@@ -176,8 +176,7 @@ impl DataState {
         };
         let slot = Arc::clone(&cache.as_ref().expect("snapshot slot installed").view);
         drop(cache);
-        drop(previous);
-        Arc::clone(slot.get_or_init(|| {
+        let resolved = Arc::clone(slot.get_or_init(|| {
             let view = Arc::new(resolve_view(&self.config));
             crate::log_info(&format!(
                 "Data backend preference={:?}, effective={}, JSON fallback permitted={}",
@@ -186,7 +185,11 @@ impl DataState {
                 self.config.allow_json_fallback
             ));
             view
-        }))
+        }));
+        // Keep the previous generation (and its GameDb strong Arc) alive until
+        // resolve_view finishes so unchanged databases stay in the weak registry.
+        drop(previous);
+        resolved
     }
 
     /// Test/refresh hook: force the next snapshot to re-resolve.
@@ -666,6 +669,35 @@ mod tests {
         let state = DataState::new(Arc::new(config_for(&root)));
         assert!(state.snapshot().database.is_none());
         assert!(state.snapshot().story_zip.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_replacement_reuses_unchanged_database_handle() {
+        let root = temp_root("reuse-db");
+        let mut config = config_for(&root);
+        let db_path = config.database_dir.join("ready.sqlite");
+        database(&db_path);
+        config.custom_database = Some(db_path.clone());
+        config.allow_json_fallback = true;
+        let state = DataState::new(Arc::new(config.clone()));
+        let first = state.snapshot();
+        let weak_db = Arc::downgrade(first.database.as_ref().expect("first db"));
+        let first_ptr = Arc::as_ptr(&first);
+        // Drop the caller's strong handle so DataState's `previous` slot is
+        // the only owner keeping the GameDb weak-registry entry alive across swap.
+        drop(first);
+        // Trigger an unrelated signature change (e.g., an active pointer file
+        // while custom_database keeps pointing to ready.sqlite).
+        write(&config.database_dir.join("active"), "unrelated\n");
+        let second = state.snapshot();
+        let second_db = second.database.as_ref().expect("second db");
+        assert_ne!(first_ptr, Arc::as_ptr(&second));
+        let upgraded = weak_db
+            .upgrade()
+            .expect("unchanged GameDb handle reused across snapshot replacement");
+        assert!(Arc::ptr_eq(&upgraded, second_db));
+        drop((state, second, upgraded));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

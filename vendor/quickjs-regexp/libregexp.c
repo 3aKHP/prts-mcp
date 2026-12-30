@@ -2303,6 +2303,8 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
             if (last_atom_start < 0) {
                 return re_parse_error(s, "nothing to repeat");
             }
+            if (dbuf_error(&s->byte_code))
+                goto out_of_memory;
             {
                 bool need_capture_init, add_zero_advance_check;
                 int len, pos;
@@ -2426,6 +2428,8 @@ static int re_parse_alternative(REParseState *s, bool is_backward_dir)
 
     start = s->byte_code.size;
     for(;;) {
+        if (lre_check_timeout(s->opaque))
+            return re_parse_error(s, "Regular expression compilation cancelled");
         p = s->buf_ptr;
         if (p >= s->buf_end)
             break;
@@ -2436,6 +2440,8 @@ static int re_parse_alternative(REParseState *s, bool is_backward_dir)
         if (ret)
             return ret;
         if (is_backward_dir) {
+            if (dbuf_error(&s->byte_code))
+                return re_parse_out_of_memory(s);
             /* reverse the order of the terms (XXX: inefficient, but
                speed is not really critical here) */
             end = s->byte_code.size;
@@ -2463,6 +2469,8 @@ static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
     if (re_parse_alternative(s, is_backward_dir))
         return -1;
     while (*s->buf_ptr == '|') {
+        if (lre_check_timeout(s->opaque))
+            return re_parse_error(s, "Regular expression compilation cancelled");
         s->buf_ptr++;
 
         len = s->byte_code.size - start;

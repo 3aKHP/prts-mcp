@@ -13,6 +13,8 @@ unsafe extern "C" {
         length_out: *mut c_int,
         error: *mut c_char,
         error_length: c_int,
+        cancel: extern "C" fn(*mut std::ffi::c_void) -> c_int,
+        cancel_opaque: *mut std::ffi::c_void,
     ) -> *mut u8;
     fn prts_re_free(ptr: *mut std::ffi::c_void);
     fn prts_re_exec(
@@ -68,6 +70,7 @@ impl JsRegex {
     }
 
     pub(crate) fn compile_flags(pattern: &str, flags: i32) -> Result<Self, String> {
+        super::cancellation::check()?;
         let mut source = pattern.as_bytes().to_vec();
         source.push(0); // The native compiler requires a trailing NUL, with explicit length.
         let mut length = 0;
@@ -82,6 +85,8 @@ impl JsRegex {
                 &mut length,
                 error.as_mut_ptr(),
                 error.len() as i32,
+                super::cancellation::cancelled,
+                std::ptr::null_mut(),
             )
         };
         if ptr.is_null() {
@@ -588,5 +593,12 @@ mod tests {
         let digit = JsRegex::compile("\\d").expect("compile");
         assert!(digit.is_match("第2章").expect("match"));
         assert!(!digit.is_match("２０００").expect("match"));
+    }
+
+    #[test]
+    fn compile_respects_active_cancellation_scope() {
+        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let _scope = super::super::cancellation::Scope::enter(token);
+        assert!(JsRegex::compile("a|b|c|d").is_err());
     }
 }

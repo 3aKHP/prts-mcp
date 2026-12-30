@@ -75,8 +75,9 @@ void *lre_realloc(void *opaque, void *ptr, size_t size) {
     return block + 1;
 }
 uint8_t *prts_re_compile(const char *pattern, size_t length, int flags,
-                        int *length_out, char *error, int error_length) {
-    RegexCall call = { stack_position(), NULL, NULL, 0, REGEX_HEAP_LIMIT, false };
+                        int *length_out, char *error, int error_length,
+                        int (*cancel)(void *), void *cancel_opaque) {
+    RegexCall call = { stack_position(), cancel, cancel_opaque, 0, REGEX_HEAP_LIMIT, false };
     uint8_t *code = lre_compile(length_out, error, error_length, pattern, length, flags, &call);
     if (!code && call.heap_exhausted)
         js__pstrcpy(error, error_length, "Regular expression heap limit exceeded");

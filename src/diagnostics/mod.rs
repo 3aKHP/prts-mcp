@@ -393,9 +393,28 @@ pub struct RuntimeMetrics {
     tool_names: std::collections::HashSet<String>,
 }
 
-pub struct RequestToken {
+pub struct RequestToken<'a> {
+    metrics: &'a RuntimeMetrics,
     started_at: Instant,
     tool_name: Option<String>,
+    finished: bool,
+}
+
+impl Drop for RequestToken<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.metrics
+            .requests_in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+        if let Some(name) = &self.tool_name {
+            self.metrics
+                .tool_counters(name)
+                .in_flight
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl RuntimeMetrics {
@@ -442,7 +461,7 @@ impl RuntimeMetrics {
         self.tool_names.contains(name).then(|| name.to_string())
     }
 
-    pub fn begin_request(&self, body: &Value) -> RequestToken {
+    pub fn begin_request(&self, body: &Value) -> RequestToken<'_> {
         self.requests_in_flight.fetch_add(1, Ordering::Relaxed);
         let tool_name = self.tool_name_of(body);
         if let Some(name) = &tool_name {
@@ -451,12 +470,15 @@ impl RuntimeMetrics {
                 .fetch_add(1, Ordering::Relaxed);
         }
         RequestToken {
+            metrics: self,
             started_at: Instant::now(),
             tool_name,
+            finished: false,
         }
     }
 
-    pub fn finish_request(&self, token: RequestToken, status_code: u16) {
+    pub fn finish_request(&self, mut token: RequestToken<'_>, status_code: u16) {
+        token.finished = true;
         let elapsed_ms = token.started_at.elapsed().as_secs_f64() * 1000.0;
         self.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
         self.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -709,5 +731,29 @@ mod tests {
             .as_object()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn dropped_request_token_releases_in_flight_counters() {
+        let metrics = RuntimeMetrics::new(["search".to_string()]);
+        let body: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{}}}"#,
+        )
+        .unwrap();
+        {
+            let _token = metrics.begin_request(&body);
+            let during = metrics.snapshot("test", None, &[]);
+            assert_eq!(during["requests"]["in_flight"], json!(1));
+            assert_eq!(
+                during["tool_calls"]["by_name"]["search"]["in_flight"],
+                json!(1)
+            );
+        }
+        let after = metrics.snapshot("test", None, &[]);
+        assert_eq!(after["requests"]["in_flight"], json!(0));
+        assert_eq!(
+            after["tool_calls"]["by_name"]["search"]["in_flight"],
+            json!(0)
+        );
     }
 }

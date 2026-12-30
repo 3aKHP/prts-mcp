@@ -121,7 +121,10 @@ fn query_slots(tool: &str) -> &'static Semaphore {
     static STORIES: Semaphore = Semaphore::const_new(2);
     match tool {
         "search" => &SEARCHES,
-        "search_stories" | "find_character_appearances" | "find_speakers_in" => &STORIES,
+        "search_stories"
+        | "find_character_appearances"
+        | "find_speakers_in"
+        | "get_enemy_appearances" => &STORIES,
         _ => &POINTS,
     }
 }
