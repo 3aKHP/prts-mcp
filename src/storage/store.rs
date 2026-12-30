@@ -230,6 +230,9 @@ impl ZipDirectoryBackend {
             let mut archive = self.archive.lock().map_err(|_| {
                 StoreError::Io(std::io::Error::other("ZipDirectoryBackend lock poisoned"))
             })?;
+            crate::text::cancellation::check().map_err(|e| {
+                StoreError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, e))
+            })?;
             let entry = archive
                 .by_index_with_options(
                     index,
@@ -626,6 +629,8 @@ impl ZipStore {
         run: impl FnOnce(&mut ZipArchive<std::fs::File>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let mut guard = self.cache.lock().expect("ZipStore lock");
+        crate::text::cancellation::check()
+            .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, e)))?;
         match std::mem::replace(&mut *guard, ZipHandle::Unopened) {
             ZipHandle::Archive(mut archive, token) => {
                 let result = run(&mut archive);

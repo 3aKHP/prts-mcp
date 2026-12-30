@@ -291,20 +291,23 @@ impl GameDb {
     }
 
     /// Read and decompress one source blob, returning `Ok(None)` strictly when
-    /// the source row is absent, `Err(RawBlobError::Storage(_))` when a source
-    /// row's referenced blob is missing or a SQLite query/lock error occurs,
-    /// and `Err(RawBlobError::CorruptBlob(_))` for permanent decompression or
-    /// size-limit errors.
+    /// the source row is absent, `Err(RawBlobError::Storage(_))` for transient
+    /// SQLite query/lock errors or request cancellation, and
+    /// `Err(RawBlobError::CorruptBlob(_))` for permanent dataset corruption
+    /// (dangling source blob reference, decompression error, or size-limit
+    /// violation).
     pub(crate) fn raw_optional(
         &self,
         namespace: &str,
         path: &str,
     ) -> Result<Option<Vec<u8>>, RawBlobError> {
         use rusqlite::OptionalExtension as _;
-        let row: Option<Option<Vec<u8>>> = self
+        let conn = self
             .connection
             .lock()
-            .map_err(|e| RawBlobError::Storage(err(e)))?
+            .map_err(|e| RawBlobError::Storage(err(e)))?;
+        crate::text::cancellation::check().map_err(RawBlobError::Storage)?;
+        let row: Option<Option<Vec<u8>>> = conn
             .query_row(
                 "SELECT b.body FROM sources s LEFT JOIN source_blobs b ON b.sha256=s.sha256 WHERE s.namespace=?1 AND s.path=?2",
                 params![namespace, path],
@@ -312,12 +315,14 @@ impl GameDb {
             )
             .optional()
             .map_err(|e| RawBlobError::Storage(err(e)))?;
+        drop(conn);
         let Some(body_opt) = row else {
             return Ok(None);
         };
         let Some(body) = body_opt else {
-            return Err(RawBlobError::Storage(format!(
-                "source blob missing: {namespace}/{path}"
+            return Err(RawBlobError::CorruptBlob(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("source blob missing: {namespace}/{path}"),
             )));
         };
         let mut decoded = Vec::new();
