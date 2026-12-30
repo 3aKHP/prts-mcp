@@ -213,9 +213,25 @@ fn invalid_message() -> Value {
     invalid_message_with_id(Value::Null)
 }
 
+/// Match SDK `echoableRequestId`: for a JSON-RPC object with a string `method`,
+/// preserve a string or numeric `id` on `-32600` rejections; otherwise `null`.
+fn echoable_request_id(message: &Value) -> Value {
+    let Some(obj) = message.as_object() else {
+        return Value::Null;
+    };
+    if obj.get("method").and_then(Value::as_str).is_none() {
+        return Value::Null;
+    }
+    match obj.get("id") {
+        Some(id @ (Value::String(_) | Value::Number(_))) => id.clone(),
+        _ => Value::Null,
+    }
+}
+
 pub(crate) fn validate_request_id(message: &Value) -> Result<(), Value> {
     if let Some(id) = message.get("id") {
-        check_string_or_integer(id).map_err(|_| invalid_message())?;
+        check_string_or_integer(id)
+            .map_err(|_| invalid_message_with_id(echoable_request_id(message)))?;
     }
     Ok(())
 }
@@ -276,7 +292,7 @@ pub(crate) fn validate_modern_jsonrpc_shape(message: &Value) -> Result<(), Value
     if obj.get("method").and_then(Value::as_str).is_none() {
         return Err(invalid_message());
     }
-    let id = jsonrpc::request_id(message);
+    let id = echoable_request_id(message);
     let valid_outer = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
         && has_only_jsonrpc_keys(obj, true);
     if !valid_outer {
@@ -286,7 +302,10 @@ pub(crate) fn validate_modern_jsonrpc_shape(message: &Value) -> Result<(), Value
         let Some(params_obj) = params.as_object() else {
             return Err(invalid_message_with_id(id));
         };
-        if let Some(meta_obj) = params_obj.get("_meta").and_then(Value::as_object) {
+        if let Some(meta) = params_obj.get("_meta") {
+            let Some(meta_obj) = meta.as_object() else {
+                return Err(invalid_message_with_id(id));
+            };
             check_meta_fields(id, meta_obj)?;
         }
     }

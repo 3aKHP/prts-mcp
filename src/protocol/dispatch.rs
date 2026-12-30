@@ -278,11 +278,31 @@ pub(super) struct ModernHeaders<'a> {
     pub name: Option<&'a str>,
 }
 
-/// Only notification methods use the lighter HTTP metadata contract.
-/// Missing an id must never exempt tools/call from request validation.
+/// HTTP notifications use the lighter metadata contract (including custom
+/// extension notifications without a `notifications/` prefix). Known MCP
+/// request methods without an `id` must never be treated as notifications.
 pub(super) fn is_http_notification(message: &Value) -> bool {
     jsonrpc::is_notification(message)
-        && jsonrpc::method_of(message).is_some_and(|method| method.starts_with("notifications/"))
+        && jsonrpc::method_of(message).is_some_and(|method| {
+            !matches!(
+                method,
+                "initialize"
+                    | "ping"
+                    | "server/discover"
+                    | "tools/list"
+                    | "tools/call"
+                    | "prompts/list"
+                    | "prompts/get"
+                    | "resources/list"
+                    | "resources/read"
+                    | "resources/templates/list"
+                    | "logging/setLevel"
+                    | "completion/complete"
+                    | "sampling/createMessage"
+                    | "roots/list"
+                    | "elicitation/create"
+            )
+        })
 }
 
 fn header_mismatch(message: &Value, header: &str, body: String) -> Value {
@@ -375,7 +395,14 @@ fn decode_mcp_name(header: &str) -> Option<String> {
         .strip_prefix("=?base64?")
         .and_then(|v| v.strip_suffix("?="))
     {
-        Some(encoded) => String::from_utf8(STANDARD.decode(encoded).ok()?).ok(),
+        Some(encoded) => String::from_utf8(STANDARD.decode(encoded).ok()?)
+            .ok()
+            .map(|decoded| {
+                decoded
+                    .strip_prefix('\u{FEFF}')
+                    .unwrap_or(&decoded)
+                    .to_owned()
+            }),
         None => Some(header.to_owned()),
     }
 }
@@ -747,8 +774,8 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(error["error"]["code"], -32602);
-            assert_eq!(error["error"]["data"]["envelope"]["key"], "_meta");
+            assert_eq!(error["error"]["code"], -32600);
+            assert_eq!(error["id"], 7);
         }
         for version in [
             json!(null),

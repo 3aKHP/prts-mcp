@@ -1407,11 +1407,11 @@ mod tests {
             ENVELOPE_CLIENT_CAPABILITIES as CAPS, ENVELOPE_PROTOCOL_VERSION as VERSION,
         };
         let shared = shared();
-        for (meta, missing) in [
-            (json!(null), json!(["_meta"])),
-            (json!([]), json!(["_meta"])),
-            (json!({}), json!([VERSION, CAPS])),
-            (json!({CAPS:{}}), json!([VERSION])),
+        for (meta, expected_code, missing) in [
+            (json!(null), -32600, Value::Null),
+            (json!([]), -32600, Value::Null),
+            (json!({}), -32602, json!([VERSION, CAPS])),
+            (json!({CAPS:{}}), -32602, json!([VERSION])),
         ] {
             let mut headers = post_headers();
             headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
@@ -1423,9 +1423,26 @@ mod tests {
             .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let error = read_json(response).await;
-            assert_eq!(error["error"]["code"], -32602);
-            assert_eq!(error["error"]["data"]["envelope"]["missing"], missing);
+            assert_eq!(error["error"]["code"], expected_code);
+            if expected_code == -32602 {
+                assert_eq!(error["error"]["data"]["envelope"]["missing"], missing);
+            }
         }
+        // Extension notifications without a `notifications/` prefix are accepted (HTTP 202),
+        // and numeric invalid IDs on single HTTP requests echo the numeric ID per SDK 2.0.0.
+        let mut ext_headers = post_headers();
+        ext_headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let ext = json!({"jsonrpc":"2.0","method":"example/event"});
+        assert_eq!(
+            post(&shared, ext_headers.clone(), &ext).await.status(),
+            StatusCode::ACCEPTED
+        );
+        let float_id = json!({"jsonrpc":"2.0","id":1.5,"method":"tools/list"});
+        let response = post(&shared, ext_headers, &float_id).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["id"], json!(1.5));
     }
 
     #[tokio::test]
@@ -1836,7 +1853,12 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::BAD_REQUEST);
                 let error = read_json(response).await;
                 assert_eq!(error["error"]["code"], -32600);
-                assert_eq!(error.get("id"), Some(&Value::Null));
+                let expected_id = if body["id"].is_number() {
+                    &body["id"]
+                } else {
+                    &Value::Null
+                };
+                assert_eq!(error.get("id"), Some(expected_id));
             }
         }
     }
