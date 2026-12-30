@@ -142,26 +142,30 @@ fn discover_result() -> Value {
     })
 }
 
-/// The SDK-level `Invalid <method> request: [...]` pretty-printed zod issue.
-fn invalid_request_issue(method: &str, expected: &str, path: &[&str], received: &str) -> String {
-    let mut path_arr = Vec::new();
-    for p in path {
-        path_arr.push(json!(p));
-    }
-    let issue = json!({
+/// Pretty-printed Zod issue entry for invalid request parameters.
+fn zod_type_issue(expected: &str, path: &[&str], received: &str) -> Value {
+    let path_arr: Vec<Value> = path.iter().map(|p| json!(p)).collect();
+    json!({
         "expected": expected,
         "code": "invalid_type",
         "path": path_arr,
         "message": format!("Invalid input: expected {expected}, received {received}"),
-    });
-    format!(
-        "Invalid {method} request: {}",
-        serde_json::to_string_pretty(&json!([issue])).unwrap_or_default()
-    )
+    })
 }
 
+/// Ordinary SDK request validation errors (e.g., `tools/list`, `initialize`)
+/// serialize the Zod issue array directly without a method prefix.
+fn format_zod_issues(issues: &[Value]) -> String {
+    serde_json::to_string_pretty(&Value::Array(issues.to_vec())).unwrap_or_default()
+}
+
+/// The SDK-level `Invalid tools/call request: [...]` pretty-printed zod issue
+/// (only `tools/call` adds this prefix).
 fn invalid_tools_call_issue(expected: &str, path: &[&str], received: &str) -> String {
-    invalid_request_issue("tools/call", expected, path, received)
+    format!(
+        "Invalid tools/call request: {}",
+        format_zod_issues(&[zod_type_issue(expected, path, received)])
+    )
 }
 
 fn js_received(value: Option<&Value>) -> &str {
@@ -197,12 +201,11 @@ fn handle_tools_list(
             outcome: WireOutcome::Response(jsonrpc::error(
                 id,
                 -32603,
-                &invalid_request_issue(
-                    "tools/list",
+                &format_zod_issues(&[zod_type_issue(
                     "string",
                     &["params", "cursor"],
                     js_received(Some(cursor)),
-                ),
+                )]),
                 None,
             )),
             status_hint: StatusHint::Ok,
@@ -1868,10 +1871,11 @@ mod tests {
         .unwrap();
         assert_eq!(err["error"]["code"], -32603);
         let msg = err["error"]["message"].as_str().unwrap();
-        assert!(
-            msg.contains("cursor") && msg.contains("string") && msg.contains("number"),
-            "tools/list cursor error must include field-level diagnostics: {msg}"
-        );
+        let issues: Value = serde_json::from_str(msg)
+            .expect("tools/list cursor error must be a JSON-parseable Zod issue array");
+        assert_eq!(issues[0]["path"], json!(["params", "cursor"]));
+        assert_eq!(issues[0]["expected"], "string");
+        assert!(issues[0]["message"].as_str().unwrap().contains("number"));
 
         // Partial envelope on pinned modern stdio (only `clientCapabilities`
         // without `protocolVersion`) reports an invalid incomplete envelope

@@ -327,17 +327,40 @@ fn check_legacy_tasks_capability(tasks: &Value) -> Result<(), Issue> {
     Ok(())
 }
 
-fn legacy_issue_path(legacy_prefix: &str, modern_prefix: &str, key: &str) -> String {
-    if key == modern_prefix {
-        legacy_prefix.to_owned()
-    } else if let Some(rest) = key
+fn legacy_issue_path_segments(
+    legacy_prefix: &[&str],
+    modern_prefix: &str,
+    key: &str,
+) -> Vec<Value> {
+    let mut path: Vec<Value> = legacy_prefix.iter().map(|s| json!(s)).collect();
+    let rest = if key == modern_prefix {
+        ""
+    } else if let Some(stripped) = key
         .strip_prefix(modern_prefix)
         .and_then(|s| s.strip_prefix('.'))
     {
-        format!("{legacy_prefix}.{rest}")
+        stripped
     } else {
-        format!("{legacy_prefix}.{key}")
+        key
+    };
+    if !rest.is_empty() {
+        for segment in rest.split('.') {
+            if let Ok(index) = segment.parse::<usize>() {
+                path.push(json!(index));
+            } else {
+                path.push(json!(segment));
+            }
+        }
     }
+    path
+}
+
+fn legacy_zod_issue(legacy_prefix: &[&str], modern_prefix: &str, issue: Issue) -> Value {
+    json!({
+        "code": "invalid_type",
+        "path": legacy_issue_path_segments(legacy_prefix, modern_prefix, &issue.key),
+        "message": issue.problem,
+    })
 }
 
 /// SDK 2.0.0 `isInitializeRequest` (`InitializeRequestSchema`): validates
@@ -345,86 +368,82 @@ fn legacy_issue_path(legacy_prefix: &str, modern_prefix: &str, key: &str) -> Str
 /// valid `capabilities` (including legacy `tasks`), and valid `clientInfo`.
 /// Applies to both requests and ID-less frames (matching Zod's inner
 /// `InitializeRequestSchema`, used for established-session duplicate-init
-/// preflight).
+/// preflight), returning a JSON-parseable Zod issue array containing all
+/// invalid fields on failure.
 pub(crate) fn validate_legacy_initialize_payload(message: &Value) -> Result<(), String> {
     if jsonrpc::method_of(message) != Some("initialize") {
-        return Err("Invalid initialize request: method must be initialize".into());
+        return Err(super::format_zod_issues(&[json!({
+            "code": "invalid_value",
+            "path": ["method"],
+            "message": "Invalid input: expected \"initialize\"",
+        })]));
     }
     if validate_modern_jsonrpc_shape(message).is_err() {
-        return Err("Invalid initialize request: invalid JSON-RPC message".into());
+        return Err(super::format_zod_issues(&[json!({
+            "code": "custom",
+            "path": [],
+            "message": "Invalid JSON-RPC message",
+        })]));
     }
     let Some(params) = message.get("params").and_then(Value::as_object) else {
-        return Err(super::invalid_request_issue(
-            "initialize",
+        return Err(super::format_zod_issues(&[super::zod_type_issue(
             "object",
             &["params"],
             js_received(message.get("params")),
-        ));
+        )]));
     };
+    let mut issues = Vec::new();
     if !params.get("protocolVersion").is_some_and(Value::is_string) {
-        return Err(super::invalid_request_issue(
-            "initialize",
+        issues.push(super::zod_type_issue(
             "string",
             &["params", "protocolVersion"],
             js_received(params.get("protocolVersion")),
         ));
     }
-    let Some(caps) = params.get("capabilities") else {
-        return Err(super::invalid_request_issue(
-            "initialize",
+    match params.get("capabilities") {
+        None => issues.push(super::zod_type_issue(
             "object",
             &["params", "capabilities"],
             "undefined",
-        ));
-    };
-    if !caps.is_object() {
-        return Err(super::invalid_request_issue(
-            "initialize",
+        )),
+        Some(caps) if !caps.is_object() => issues.push(super::zod_type_issue(
             "object",
             &["params", "capabilities"],
             js_received(Some(caps)),
-        ));
-    }
-    if let Err(issue) = check_capabilities(caps) {
-        let path = legacy_issue_path("params.capabilities", CAPS, &issue.key);
-        return Err(format!(
-            "Invalid initialize request: {path}: {}",
-            issue.problem
-        ));
-    }
-    if let Some(tasks) = caps.get("tasks") {
-        if let Err(issue) = check_legacy_tasks_capability(tasks) {
-            let path = legacy_issue_path("params.capabilities", CAPS, &issue.key);
-            return Err(format!(
-                "Invalid initialize request: {path}: {}",
-                issue.problem
-            ));
+        )),
+        Some(caps) => {
+            if let Err(issue) = check_capabilities(caps) {
+                issues.push(legacy_zod_issue(&["params", "capabilities"], CAPS, issue));
+            }
+            if let Some(tasks) = caps.get("tasks") {
+                if let Err(issue) = check_legacy_tasks_capability(tasks) {
+                    issues.push(legacy_zod_issue(&["params", "capabilities"], CAPS, issue));
+                }
+            }
         }
     }
-    let Some(info) = params.get("clientInfo") else {
-        return Err(super::invalid_request_issue(
-            "initialize",
+    match params.get("clientInfo") {
+        None => issues.push(super::zod_type_issue(
             "object",
             &["params", "clientInfo"],
             "undefined",
-        ));
-    };
-    if !info.is_object() {
-        return Err(super::invalid_request_issue(
-            "initialize",
+        )),
+        Some(info) if !info.is_object() => issues.push(super::zod_type_issue(
             "object",
             &["params", "clientInfo"],
             js_received(Some(info)),
-        ));
+        )),
+        Some(info) => {
+            if let Err(issue) = check_client_info(info) {
+                issues.push(legacy_zod_issue(&["params", "clientInfo"], INFO, issue));
+            }
+        }
     }
-    if let Err(issue) = check_client_info(info) {
-        let path = legacy_issue_path("params.clientInfo", INFO, &issue.key);
-        return Err(format!(
-            "Invalid initialize request: {path}: {}",
-            issue.problem
-        ));
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(super::format_zod_issues(&issues))
     }
-    Ok(())
 }
 
 pub(crate) fn is_legacy_initialize_payload(message: &Value) -> bool {

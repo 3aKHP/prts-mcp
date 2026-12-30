@@ -443,10 +443,10 @@ async fn sync_images_locked(
             None
         };
         unpublished_guard
-            .with_dir_blocking(move |dir| {
+            .with_dir_blocking(move |dir, cancelled| {
                 std::fs::create_dir_all(dir)?;
                 if let Some(prior) = prior_copy {
-                    copy_tree_sync(&prior, dir)?;
+                    copy_tree_sync(&prior, dir, cancelled)?;
                     let _ = std::fs::remove_file(dir.join(INDEX_FILE));
                     let _ = std::fs::remove_file(dir.join(IMAGES_META));
                 }
@@ -583,16 +583,33 @@ fn pathdiff_rel_impl(from: &Path, to: &Path) -> Option<String> {
 }
 
 /// `cp(src, dst, {recursive: true})` — full-tree synchronous copy of the prior
-/// generation into staging inside a guard-coordinated `spawn_blocking` step.
-fn copy_tree_sync(src: &Path, dst: &Path) -> std::io::Result<()> {
+/// generation into staging inside a guard-coordinated `spawn_blocking` step,
+/// checking cooperative cancellation between every entry.
+fn copy_tree_sync(
+    src: &Path,
+    dst: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "staging cancelled",
+        ));
+    }
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "staging cancelled",
+            ));
+        }
         let entry = entry?;
         let file_type = entry.file_type()?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if file_type.is_dir() {
-            copy_tree_sync(&from, &to)?;
+            copy_tree_sync(&from, &to, cancelled)?;
         } else {
             std::fs::copy(&from, &to)?;
         }

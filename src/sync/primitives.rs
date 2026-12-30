@@ -95,22 +95,29 @@ impl StagedJsonFile {
 /// and idempotent early-exit paths should await [`Self::cleanup_now`] to keep
 /// directory removal off Tokio worker threads. Ownership remains in the shared
 /// slot across `.await`: if the task is cancelled or dropped during runtime
-/// shutdown while the blocking task is still queued (or in progress), [`Drop`]
+/// shutdown while a blocking step is queued or in progress, [`Drop`] signals
+/// cooperative cancellation first so long copies stop between entries, then
 /// acquires the slot lock and completes directory removal synchronously before
 /// any enclosing lock/lease is released.
-pub(super) struct UnpublishedDirGuard(std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>);
+pub(super) struct UnpublishedDirGuard {
+    slot: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl UnpublishedDirGuard {
     pub(super) fn new(dir: Option<PathBuf>) -> Self {
-        Self(std::sync::Arc::new(std::sync::Mutex::new(dir)))
+        Self {
+            slot: std::sync::Arc::new(std::sync::Mutex::new(dir)),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
     }
 
     pub(super) fn replace(&mut self, dir: PathBuf) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
     }
 
     pub(super) fn disarm(&mut self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn remove_locked(slot: &std::sync::Mutex<Option<PathBuf>>) {
@@ -122,23 +129,27 @@ impl UnpublishedDirGuard {
 
     pub(super) async fn with_dir_blocking<F, T>(&self, f: F) -> Result<T, SyncError>
     where
-        F: FnOnce(&Path) -> Result<T, SyncError> + Send + 'static,
+        F: FnOnce(&Path, &std::sync::atomic::AtomicBool) -> Result<T, SyncError> + Send + 'static,
         T: Send + 'static,
     {
-        let slot = std::sync::Arc::clone(&self.0);
+        let slot = std::sync::Arc::clone(&self.slot);
+        let cancelled = std::sync::Arc::clone(&self.cancelled);
         tokio::task::spawn_blocking(move || {
             let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(SyncError::message("staging cancelled"));
+            }
             let Some(dir) = guard.as_deref() else {
                 return Err(SyncError::message("staging cancelled"));
             };
-            f(dir)
+            f(dir, &cancelled)
         })
         .await
         .map_err(|err| SyncError::message(format!("staging task failed: {err}")))?
     }
 
     pub(super) async fn cleanup_now(self) {
-        let slot = std::sync::Arc::clone(&self.0);
+        let slot = std::sync::Arc::clone(&self.slot);
         let _ = tokio::task::spawn_blocking(move || {
             Self::remove_locked(&slot);
         })
@@ -148,7 +159,9 @@ impl UnpublishedDirGuard {
 
 impl Drop for UnpublishedDirGuard {
     fn drop(&mut self) {
-        Self::remove_locked(&self.0);
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        Self::remove_locked(&self.slot);
     }
 }
 
@@ -667,7 +680,7 @@ mod tests {
             let guard = UnpublishedDirGuard::new(Some(staged_for_task));
             let _ = queued_tx.send(());
             let _ = guard
-                .with_dir_blocking(|dir| {
+                .with_dir_blocking(|dir, _| {
                     std::fs::create_dir_all(dir)?;
                     Ok(())
                 })
@@ -684,6 +697,58 @@ mod tests {
         assert!(
             !staged.exists(),
             "cancelled with_dir_blocking must not recreate staging dir after Drop"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unpublished_dir_guard_interrupts_running_staging_work_and_cleans_up() {
+        let root = std::env::temp_dir().join(format!("prts-run-cancel-{}", uuid::Uuid::new_v4()));
+        let staged = root.join(".staging.tmp");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (saw_cancel_tx, saw_cancel_rx) = std::sync::mpsc::channel();
+        let staged_for_task = staged.clone();
+        let handle = runtime.spawn(async move {
+            let guard = UnpublishedDirGuard::new(Some(staged_for_task));
+            let _ = guard
+                .with_dir_blocking(move |dir, cancelled| {
+                    std::fs::create_dir_all(dir)?;
+                    std::fs::write(dir.join("partial.bin"), b"part")?;
+                    let _ = entered_tx.send(());
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        if std::time::Instant::now() >= deadline {
+                            let _ = saw_cancel_tx.send(false);
+                            return Ok(());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    let _ = saw_cancel_tx.send(true);
+                    Err(SyncError::message("staging cancelled"))
+                })
+                .await;
+        });
+
+        // Wait until the blocking worker has already created files inside `staged`.
+        entered_rx.recv().unwrap();
+        assert!(staged.exists());
+        handle.abort();
+
+        assert!(saw_cancel_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("running blocking worker must observe cooperative cancellation"));
+        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+        assert!(
+            !staged.exists(),
+            "partial staging dir from interrupted worker must be deleted on Drop"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
