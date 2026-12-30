@@ -169,7 +169,10 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
         Ok(exists) => exists,
         Err(err) if err.is_permanent_entry_error() => false,
         Err(error) if strict => return Err(error.to_string()),
-        Err(_) => false,
+        Err(_) => {
+            crate::text::cancellation::check()?;
+            false
+        }
     };
     if !has_supplement {
         return Ok(merged);
@@ -178,7 +181,10 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
         Ok(raw) => raw,
         Err(err) if err.is_permanent_entry_error() => return Ok(merged),
         Err(error) if strict => return Err(error.to_string()),
-        Err(_) => return Ok(merged),
+        Err(_) => {
+            crate::text::cancellation::check()?;
+            return Ok(merged);
+        }
     };
     let Some(events) = raw.get("events").and_then(Value::as_array) else {
         return Ok(merged);
@@ -489,14 +495,25 @@ fn load_chapter_summaries_uncached(
     let mut summaries = Map::new();
     for path in [STORYINFO, SUMMARIES] {
         crate::text::cancellation::check()?;
-        if !store.exists(path).unwrap_or(false) {
+        let exists = match store.exists(path) {
+            Ok(exists) => exists,
+            Err(error) if strict => return Err(error.to_string()),
+            Err(_) => {
+                crate::text::cancellation::check()?;
+                false
+            }
+        };
+        if !exists {
             continue;
         }
         crate::text::cancellation::check()?;
         let raw = match store.read_json(path) {
             Ok(raw) => raw,
             Err(error) if strict => return Err(error.to_string()),
-            Err(_) => continue,
+            Err(_) => {
+                crate::text::cancellation::check()?;
+                continue;
+            }
         };
         let Some(obj) = raw.as_object() else {
             continue;

@@ -138,19 +138,39 @@ fn zone_table(view: &DataView) -> Result<Arc<Option<Map<String, Value>>>, String
     view.datasets.get_or_load_optional(
         "stage:zone_table",
         || {
+            crate::text::cancellation::check()?;
             let Some(store) = view.excel_store() else {
                 return Ok(None);
             };
-            if !store.exists(ZONE_FILE).unwrap_or(false) {
+            let exists = match store.exists(ZONE_FILE) {
+                Ok(exists) => exists,
+                Err(error) => {
+                    crate::text::cancellation::check()?;
+                    if !error.is_permanent_entry_error() {
+                        return Err(error.to_string());
+                    }
+                    false
+                }
+            };
+            if !exists {
                 return Ok(None);
             }
-            // Malformed zone JSON is a loaded-null, not an error.
-            let zones = store.read_json(ZONE_FILE).ok().and_then(|mut raw| {
-                match raw.get_mut("zones").map(Value::take) {
+            crate::text::cancellation::check()?;
+            // Malformed zone JSON is a loaded-null, not an error; cancellation
+            // or transient storage errors must fail without caching None.
+            let zones = match store.read_json(ZONE_FILE) {
+                Ok(mut raw) => match raw.get_mut("zones").map(Value::take) {
                     Some(Value::Object(zones)) => Some(zones),
                     _ => None,
+                },
+                Err(error) => {
+                    crate::text::cancellation::check()?;
+                    if !error.is_permanent_entry_error() {
+                        return Err(error.to_string());
+                    }
+                    None
                 }
-            });
+            };
             Ok(zones)
         },
         |zones| zones.len() as u64,
@@ -818,6 +838,38 @@ mod cache_tests {
         drop(table);
         drop(stages);
         assert!(weak.upgrade().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_zone_table_load_does_not_cache_loaded_null() {
+        use std::sync::atomic::AtomicBool;
+        let root = std::env::temp_dir().join(format!("prts-zone-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(ZONE_FILE),
+            r#"{"zones":{"main_0":{"zoneNameFirst":"序章","zoneNameSecond":"黑暗时代"}}}"#,
+        )
+        .unwrap();
+        let view = DataView {
+            excel_root: Some(root.clone()),
+            levels_root: None,
+            story_zip: None,
+            excel_zip: None,
+            levels_zip: None,
+            datasets: Arc::new(crate::domain::datasets::Datasets::new()),
+            database: None,
+        };
+        let token = Arc::new(AtomicBool::new(true));
+        let _scope = crate::text::cancellation::Scope::enter(token);
+        assert!(zone_table(&view).is_err());
+        drop(_scope);
+
+        let zones = zone_table(&view).expect("uncancelled retry must load zones");
+        assert_eq!(
+            zone_display("main_0", zones.as_ref().as_ref()),
+            "序章-黑暗时代"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }
