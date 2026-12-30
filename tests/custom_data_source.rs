@@ -1,12 +1,15 @@
-//! Exercise configured JSON sources through forced one-shot syncs.
+//! Exercise configured JSON sources through background workers and one-shot syncs.
 use async_trait::async_trait;
 use prts_mcp_rust::{
     config::RuntimeConfig,
     storage::write_zip_entries,
     sync::{
         control::Control,
-        datasets, once, source_guard,
+        datasets,
+        jobs::Coordinator,
+        once, source_guard,
         transport::{DownloadStats, Transport, TransportError},
+        workers,
     },
 };
 use serde_json::{json, Value};
@@ -14,7 +17,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 struct Temp(PathBuf);
@@ -139,11 +143,30 @@ async fn json_pair_and_story_are_isolated_even_with_identical_version_ids() {
         let default_app = prts_mcp_rust::app::App::try_with_config(default_config).unwrap();
         assert!(default_app.data.snapshot().excel_root.is_none());
         source_guard::prepare(&config).unwrap();
-        let fixture = fixture(&temp.0.join("fixtures"), slug);
-        let report = once::run(&config, "game", &fixture, Control::background())
-            .await
-            .unwrap();
-        assert!(report.ok);
+        let fixture = Arc::new(fixture(&temp.0.join("fixtures"), slug));
+        let owner = Coordinator::new(Arc::new(config.clone()), fixture.clone());
+        workers::start(owner.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let list = owner.list();
+            let jobs = list["jobs"].as_array().unwrap();
+            let game_done = jobs
+                .iter()
+                .any(|j| j["target"] == "game" && j["status"] == "succeeded");
+            let story_done = jobs
+                .iter()
+                .any(|j| j["target"] == "story" && j["status"] == "succeeded");
+            if game_done && story_done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background workers did not finish for {slug}: {list}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        owner.stop();
+        owner.drain().await;
         assert!(config
             .gamedata_path
             .parent()
