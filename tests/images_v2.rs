@@ -764,3 +764,108 @@ async fn matching_digest_cannot_reuse_non_png_from_old_generation() {
         .any(|url| url.ends_with("002.zip")));
     assert_eq!(active_generation(&root.0).unwrap(), active);
 }
+
+#[tokio::test]
+async fn superseded_non_png_is_verified_but_only_final_delta_is_materialized() {
+    let root = Temp::new();
+    let mut world = World::new();
+    let base = world.add_raw("001", None, b"not a PNG");
+    world.add("002", Some(&base), b"replacement");
+    let result = sync_images(&root.0, &world, opts()).await;
+    assert_eq!(result.status, SyncStatus::Updated, "{result:?}");
+    let active = active_generation(&root.0).unwrap();
+    assert_eq!(
+        std::fs::read(active.join("a.png")).unwrap(),
+        png(b"replacement")
+    );
+    assert!(world
+        .downloads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|key| key == "images2-baseline-001/001.zip"));
+}
+
+#[tokio::test]
+async fn wrong_digest_in_superseded_member_still_blocks_activation() {
+    let root = Temp::new();
+    let mut world = World::new();
+    let mut base = world.add_raw("001", None, b"not a PNG");
+    base["baselineParts"][0]["members"]["a.png"]["sha256"] = json!(hash(b"different"));
+    world.files.insert(
+        "images2-001/index.json".into(),
+        serde_json::to_vec(&base).unwrap(),
+    );
+    world.add("002", Some(&base), b"replacement");
+    let result = sync_images(&root.0, &world, opts()).await;
+    assert_eq!(result.status, SyncStatus::NoData);
+    assert_eq!(result.error.as_deref(), Some("member digest mismatch"));
+    assert!(active_generation(&root.0).is_none());
+}
+
+#[tokio::test]
+async fn oversized_active_v2_index_forces_rebuild_without_reuse() {
+    let root = Temp::new();
+    let mut world = World::new();
+    let index = world.add("002", None, b"image");
+    sync_images(&root.0, &world, opts()).await;
+    let before = active_generation(&root.0).unwrap();
+    std::fs::write(before.join("index.json"), artwork::oversized_index(&index)).unwrap();
+    world.downloads.lock().unwrap().clear();
+
+    let result = sync_images(&root.0, &world, opts()).await;
+    assert_eq!(result.status, SyncStatus::Updated, "{result:?}");
+    let repaired = active_generation(&root.0).unwrap();
+    assert_ne!(repaired, before);
+    assert_eq!(
+        std::fs::read(repaired.join("index.json")).unwrap(),
+        serde_json::to_vec(&index).unwrap()
+    );
+    assert!(world
+        .downloads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|key| key.ends_with(".zip")));
+}
+
+#[tokio::test]
+async fn oversized_active_v2_index_cannot_lower_same_source_version_floor() {
+    let root = Temp::new();
+    let mut current = World::new();
+    let index = current.add("002", None, b"new");
+    sync_images(&root.0, &current, opts()).await;
+    let before = active_generation(&root.0).unwrap();
+    let pointer = root.0.join(".images_meta.json");
+    let meta = std::fs::read(&pointer).unwrap();
+    std::fs::write(before.join("index.json"), artwork::oversized_index(&index)).unwrap();
+
+    let mut stale = World::new();
+    stale.add("001", None, b"old");
+    let result = sync_images(&root.0, &stale, opts()).await;
+    assert_eq!(
+        result.error.as_deref(),
+        Some("refusing image version downgrade")
+    );
+    assert_eq!(std::fs::read(pointer).unwrap(), meta);
+    assert_eq!(std::fs::read(before.join("a.png")).unwrap(), png(b"new"));
+}
+
+#[tokio::test]
+async fn unreadable_prior_index_prevents_reuse_of_matching_png() {
+    let root = Temp::new();
+    let mut world = World::new();
+    world.add("001", None, b"same");
+    sync_images(&root.0, &world, opts()).await;
+    let before = active_generation(&root.0).unwrap();
+    std::fs::write(before.join("index.json"), b"{").unwrap();
+    world.downloads.lock().unwrap().clear();
+
+    world.add("002", None, b"same");
+    let result = sync_images(&root.0, &world, opts()).await;
+    assert_eq!(result.status, SyncStatus::Updated, "{result:?}");
+    assert_eq!(
+        *world.downloads.lock().unwrap(),
+        ["images2-002/index.json", "images2-baseline-002/002.zip"]
+    );
+}

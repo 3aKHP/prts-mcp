@@ -324,7 +324,11 @@ pub fn get_artwork_local(
     }
     let image_bytes = match read_contained_png(gen_dir, variant_meta) {
         Ok(bytes) => bytes,
-        Err(message) => return ArtworkOutcome::Message(message),
+        Err(_) => {
+            return ArtworkOutcome::Message(
+                "本地立绘文件缺失或校验失败。请重新同步立绘数据后重试。".to_owned(),
+            )
+        }
     };
     if let Err(error) = crate::text::cancellation::check() {
         return ArtworkOutcome::Cancelled(error);
@@ -369,7 +373,6 @@ fn format_number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use crate::contracts::images::INDEX_FILE;
     use crate::storage::images::{MAX_ARTWORK_PNG_BYTES, PNG_SIGNATURE};
 
@@ -425,6 +428,44 @@ mod tests {
         meta.bytes = (MAX_ARTWORK_PNG_BYTES + 1) as f64;
         assert!(read_contained_png(&dir, &meta).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_local_png_returns_chinese_recovery_message() {
+        let mut config = RuntimeConfig::from_lookup(|_| None);
+        config.images_path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let generation = config.images_path.join("active");
+        std::fs::create_dir_all(&generation).unwrap();
+        std::fs::write(
+            config.images_path.join(".images_meta.json"),
+            r#"{"generation_root":"active"}"#,
+        )
+        .unwrap();
+        let id = "char_1001_amiya2#1";
+        let valid = [PNG_SIGNATURE.as_slice(), b"good"].concat();
+        let index = json!({
+            "schemaVersion":"akdp-images/v1",
+            "artworks":{(id):{"large":{"file":"a.png","w":1,"h":1,"bytes":valid.len(),
+                "sha256":crate::storage::digest::hash_bytes(&valid)}}}
+        });
+        std::fs::write(generation.join(INDEX_FILE), index.to_string()).unwrap();
+        for bytes in [
+            b"wrong header".to_vec(),
+            [PNG_SIGNATURE.as_slice(), b"edit"].concat(),
+            valid[..4].to_vec(),
+        ] {
+            std::fs::write(generation.join("a.png"), bytes).unwrap();
+            let ArtworkOutcome::Message(message) =
+                get_artwork_local(&DataView::unavailable(), "阿米娅(近卫)", id, None, &config)
+            else {
+                panic!("corrupt local image must return a message");
+            };
+            assert_eq!(
+                message,
+                "本地立绘文件缺失或校验失败。请重新同步立绘数据后重试。"
+            );
+        }
+        std::fs::remove_dir_all(config.images_path).unwrap();
     }
 
     #[cfg(unix)]

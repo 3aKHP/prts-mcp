@@ -146,6 +146,14 @@ pub(crate) fn contained_path(root: &Path, path: &Path) -> Option<PathBuf> {
     path.starts_with(root).then_some(path)
 }
 
+/// Keep the pointer resolvable for inspection and cleanup, but never use an
+/// oversized index as evidence that a sync can be skipped or built incrementally.
+pub(crate) fn active_generation_for_sync(image_dir: &Path) -> Option<PathBuf> {
+    let generation = active_generation(image_dir)?;
+    let size = generation.join(INDEX_FILE).metadata().ok()?.len();
+    (size <= MAX_ARTWORK_INDEX_BYTES).then_some(generation)
+}
+
 /// `activeGeneration`: `generation_root` containment + the generation must be
 /// a directory carrying index.json.
 pub fn active_generation(image_dir: &Path) -> Option<PathBuf> {

@@ -814,3 +814,23 @@ async fn invalid_artwork_cannot_replace_v1_generation() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn oversized_active_v1_index_forces_rebuild_at_unchanged_tag() {
+    let (world, index) = build_world();
+    let dir = temp_images_dir("oversized-active");
+    let transport = FakeTransport { world };
+    sync_images(&dir, &transport, opts(false)).await;
+    let before = active_generation(&dir).unwrap();
+    std::fs::write(before.join("index.json"), artwork::oversized_index(&index)).unwrap();
+
+    let result = sync_images(&dir, &transport, opts(false)).await;
+    assert_eq!(result.status.as_str(), "updated", "{result:?}");
+    let repaired = active_generation(&dir).unwrap();
+    assert_ne!(repaired, before);
+    assert_eq!(
+        std::fs::read(repaired.join("index.json")).unwrap(),
+        serde_json::to_vec(&index).unwrap()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -10,7 +10,9 @@
 
 use crate::contracts::images::INDEX_FILE;
 use crate::storage::generation::RELEASES_DIR;
-use crate::storage::images::{read_index_bytes, verify_variant, MAX_ARTWORK_INDEX_BYTES};
+use crate::storage::images::{
+    active_generation_for_sync, read_index_bytes, verify_variant, MAX_ARTWORK_INDEX_BYTES,
+};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -269,7 +271,7 @@ async fn sync_v1(
     let tag_version = images_tag_version(delta_release["tag_name"].as_str().unwrap_or_default())
         .expect("filtered delta tag");
     let meta = load_meta(image_dir);
-    let gen_dir = active_generation(image_dir);
+    let gen_dir = active_generation_for_sync(image_dir);
     let same_shards = same_shards(meta.as_ref(), shard_keys);
     if gen_dir.is_some()
         && same_shards

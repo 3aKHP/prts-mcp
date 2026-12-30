@@ -100,8 +100,7 @@ pub(super) fn extract(
     archive: &Path,
     part: &Part,
     stage: &Path,
-    expected: &BTreeMap<String, (u64, String)>,
-    preserved: &BTreeSet<String>,
+    outputs: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, (u64, String)>, String> {
     let mut written = BTreeMap::new();
     let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).map_err(|e| e.to_string())?)
@@ -114,7 +113,7 @@ pub(super) fn extract(
         if !seen.insert(name.clone()) {
             return Err("duplicate ZIP member".into());
         }
-        if preserved.contains(&name) || !expected.contains_key(&name) {
+        if !outputs.contains(&name) {
             check_digest(entry, member.bytes, &member.sha256)?;
         } else {
             let output = std::fs::File::create(stage.join(&name)).map_err(|e| e.to_string())?;
@@ -217,13 +216,13 @@ mod tests {
         for selected in [true, false] {
             let stage = root.join(if selected { "selected" } else { "discarded" });
             std::fs::create_dir(&stage).unwrap();
-            let expected = if selected {
-                BTreeMap::from([("a.png".into(), (70_000, "0".repeat(64)))])
+            let outputs = if selected {
+                BTreeSet::from(["a.png".to_owned()])
             } else {
-                BTreeMap::new()
+                BTreeSet::new()
             };
             assert_eq!(
-                extract(&archive, &part, &stage, &expected, &BTreeSet::new()).unwrap_err(),
+                extract(&archive, &part, &stage, &outputs).unwrap_err(),
                 "member exceeds declared length"
             );
             assert!(

@@ -4,7 +4,8 @@ use crate::config::DataSource;
 use crate::contracts::images::INDEX_FILE;
 use crate::storage::generation::RELEASES_DIR;
 use crate::storage::images::{
-    generation_index, read_index_bytes, MAX_ARTWORK_INDEX_BYTES, MAX_ARTWORK_PNG_BYTES,
+    active_generation_for_sync, generation_index, read_index_bytes, MAX_ARTWORK_INDEX_BYTES,
+    MAX_ARTWORK_PNG_BYTES,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +22,12 @@ use super::types::{SyncResult, SyncStatus};
 
 const MAX_CHAIN_HOPS: usize = 128;
 type Files = BTreeMap<String, (u64, String)>;
-type Work = Vec<(String, Part)>;
+
+struct PlannedPart {
+    tag: String,
+    part: Part,
+    outputs: BTreeSet<String>,
+}
 
 struct Session<'a> {
     root: &'a Path,
@@ -110,13 +116,15 @@ pub(super) async fn run_selected(
         .is_some_and(|m| m["sourceRepo"] == source.slug());
     let same_groups = super::images_sync::same_shards(meta.as_ref(), &session.keys);
     let version = latest.strip_prefix("images2-").ok_or("invalid image tag")?;
-    if active.is_some()
-        && same_source
-        && same_groups
-        && meta.as_ref().is_some_and(|m| {
-            m["schemaVersion"] == super::images_v2::SCHEMA && m["currentVersion"] == version
-        })
-    {
+    // The pointer's version floor survives loss of the generation index.
+    let local_version = meta
+        .as_ref()
+        .filter(|m| same_source && m["schemaVersion"] == super::images_v2::SCHEMA)
+        .and_then(|m| m["currentVersion"].as_str());
+    if local_version.is_some_and(|current| current > version) {
+        return Err("refusing image version downgrade".into());
+    }
+    if active.is_some() && same_groups && local_version == Some(version) {
         return Ok(SyncResult::new(
             SyncStatus::UpToDate,
             Some(version.into()),
@@ -125,8 +133,7 @@ pub(super) async fn run_selected(
     }
 
     let (index_bytes, index, target) = session.read_index(latest).await?;
-    let path = active.clone();
-    let prior = blocking(&session.lease, move || Ok(prior_index(path.as_deref()))).await?;
+    let (active, prior) = blocking(&session.lease, move || Ok(reuse_source(active))).await?;
     let from = incremental_from(prior, &index, same_source, same_groups)?;
     let mut chain = Chain::new(&index);
     if let Some(stop) = from.as_deref() {
@@ -151,9 +158,23 @@ pub(super) async fn run_selected(
     result
 }
 
-fn prior_index(active: Option<&Path>) -> Option<Index> {
-    let value = generation_index(active?).ok()?;
-    super::images_v2::parse(&value).ok().map(|(index, _)| index)
+/// Valid v1 generations can supply verified files but never a v2 chain anchor.
+fn reuse_source(active: Option<PathBuf>) -> (Option<PathBuf>, Option<Index>) {
+    let Some(value) = active
+        .as_deref()
+        .and_then(|path| generation_index(path).ok())
+    else {
+        return (None, None);
+    };
+    if value["schemaVersion"] == images_meta::SCHEMA_VERSION
+        && images_meta::parse_index(&value).is_some()
+    {
+        return (active, None);
+    }
+    match super::images_v2::parse(&value) {
+        Ok((prior, _)) => (active, Some(prior)),
+        Err(_) => (None, None),
+    }
 }
 
 fn incremental_from(
@@ -190,7 +211,13 @@ impl Stage {
             .all(|name| self.preserved.contains(name) || produced.contains(name))
     }
 
-    fn plan(&self, chain: Chain, index: &Index, incremental: bool, keys: &[String]) -> Work {
+    fn plan(
+        &self,
+        chain: Chain,
+        index: &Index,
+        incremental: bool,
+        keys: &[String],
+    ) -> Vec<PlannedPart> {
         let mut work = Vec::new();
         let mut add = |tag: String, parts: Vec<Part>| {
             for part in parts {
@@ -199,7 +226,11 @@ impl Stage {
                         self.expected.contains_key(name) && !self.preserved.contains(name)
                     })
                 {
-                    work.push((tag.clone(), part));
+                    work.push(PlannedPart {
+                        tag: tag.clone(),
+                        part,
+                        outputs: BTreeSet::new(),
+                    });
                 }
             }
         };
@@ -211,6 +242,22 @@ impl Stage {
         }
         for (version, parts) in chain.deltas.into_iter().rev() {
             add(format!("images2-{version}"), parts);
+        }
+        // Claim each target once, newest part first. Superseded members still
+        // participate in archive verification but must never be staged as PNGs.
+        let mut pending: BTreeSet<_> = self
+            .expected
+            .keys()
+            .filter(|name| !self.preserved.contains(*name))
+            .collect();
+        for planned in work.iter_mut().rev() {
+            planned.outputs = planned
+                .part
+                .members
+                .keys()
+                .filter(|name| pending.remove(*name))
+                .cloned()
+                .collect();
         }
         work
     }
@@ -238,7 +285,7 @@ impl Session<'_> {
             cleanup_staging(&root.join(RELEASES_DIR))?;
             cleanup_old(&root);
             Ok((
-                images_meta::active_generation(&root),
+                active_generation_for_sync(&root),
                 images_meta::load_meta(&root),
             ))
         })
@@ -312,23 +359,20 @@ impl Session<'_> {
         .await
     }
 
-    async fn fetch_and_verify(&self, stage: &Arc<Stage>, work: Work) -> Result<(), String> {
+    async fn fetch_and_verify(
+        &self,
+        stage: &Arc<Stage>,
+        work: Vec<PlannedPart>,
+    ) -> Result<(), String> {
         let cache = self.root.join(".v2-cache");
-        let wanted = work.iter().map(|(_, part)| part.sha256.clone()).collect();
+        let wanted = work.iter().map(|item| item.part.sha256.clone()).collect();
         blocking(&self.lease, move || prune_cache(&cache, &wanted)).await?;
-        // Later deltas overwrite earlier members. Verify the last write for each target.
         let mut written = Files::new();
-        for (tag, part) in work {
+        for PlannedPart { tag, part, outputs } in work {
             let archive = self.fetch_part(&tag, &part).await?;
             let stage = stage.clone();
             let extracted = blocking(&self.lease, move || {
-                extract(
-                    &archive,
-                    &part,
-                    &stage.path,
-                    &stage.expected,
-                    &stage.preserved,
-                )
+                extract(&archive, &part, &stage.path, &outputs)
             })
             .await?;
             written.extend(extracted);
