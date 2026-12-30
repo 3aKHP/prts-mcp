@@ -383,6 +383,9 @@ fn resolve_enemy_id(view: &DataView, name: &str) -> Result<Option<String>, Strin
 /// the precomputed SQLite index instead of scanning level files. Propagates
 /// SQLite metadata read failures instead of silently misclassifying them.
 pub(crate) fn enemy_appearances_use_sqlite_index(view: &DataView) -> Result<bool, String> {
+    if view.levels_root.is_none() {
+        return Ok(false);
+    }
     let Some(db) = view.database() else {
         return Ok(false);
     };

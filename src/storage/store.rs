@@ -651,10 +651,10 @@ impl ZipStore {
             return false;
         }
         let Ok(Some(opened)) = self.opened_identity() else {
-            return false;
+            return true;
         };
         let Some(current_token) = super::identity::path_token(&self.zip_path) else {
-            return false;
+            return true;
         };
         let prefix = if opened.starts_with("db:") {
             "db"
