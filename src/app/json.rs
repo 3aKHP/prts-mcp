@@ -136,17 +136,14 @@ fn resolve_view_with_legacy_story(config: &RuntimeConfig, legacy_story: &Path) -
     }
 }
 
-/// The signature covers the pair file, both extract_meta files, eligible story
-/// archives (configured, legacy Docker cache, and bundled), and bundled archives.
+/// The signature covers the pair file, both extract_meta files, and bundled archives.
 pub(super) fn activation_signature(config: &RuntimeConfig) -> String {
     let pair = gamedata_pair_path_for_read(&config.gamedata_path, &config.levels_path);
     let mut signature = format!(
-        "{};{};{};{};{}",
+        "{};{};{}",
         path_token(&pair),
         path_token(&extract_meta_path(&config.gamedata_path)),
         path_token(&extract_meta_path(&config.levels_path)),
-        path_token(&config.storyjson_zip),
-        path_token(Path::new("/data/storyjson/zh_CN.zip")),
     );
     if let Some(bundle_root) = &config.bundle_root {
         let roots = BundleRoots::of(bundle_root);
@@ -154,8 +151,6 @@ pub(super) fn activation_signature(config: &RuntimeConfig) -> String {
         signature.push_str(&path_token(&roots.excel_zip));
         signature.push(';');
         signature.push_str(&path_token(&roots.levels_zip));
-        signature.push(';');
-        signature.push_str(&path_token(&roots.storyjson_zip));
     }
     signature
 }
