@@ -236,8 +236,9 @@ pub fn render_stage_enemies(data: &Value) -> String {
 
 #[derive(Default)]
 struct PartialAppearanceBuild {
-    next_stage: usize,
-    index: AppearanceIndex,
+    /// Only stages whose level read completed cleanly are checkpointed so
+    /// transient I/O errors are retried on resume without duplicating entries.
+    completed: std::collections::BTreeMap<usize, Vec<(String, i64)>>,
 }
 
 fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, String> {
@@ -257,16 +258,23 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                 );
             let mut state = progress.lock().expect("enemy appearance progress lock");
             let entries: Vec<(&String, &Value)> = stages.iter().collect();
-            while state.next_stage < entries.len() {
+            for (ordinal, (_stage_id, stage)) in entries.iter().enumerate() {
+                if state.completed.contains_key(&ordinal) {
+                    continue;
+                }
                 crate::text::cancellation::check()?;
-                let (stage_id, stage) = entries[state.next_stage];
-                state.next_stage += 1;
                 let Some(level_id) = stage.get("levelId").and_then(Value::as_str) else {
+                    state.completed.insert(ordinal, Vec::new());
                     continue;
                 };
                 let path = level_path(level_id);
-                if !store.exists(&path).unwrap_or(false) {
-                    continue;
+                match store.exists(&path) {
+                    Ok(false) => {
+                        state.completed.insert(ordinal, Vec::new());
+                        continue;
+                    }
+                    Err(_) => continue,
+                    Ok(true) => {}
                 }
                 // Reverse lookup only counts wave actions. Map tiles, routes,
                 // and enemy attribute overrides are used by other tools, not
@@ -277,19 +285,29 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     continue;
                 };
                 if !level.is_object() {
+                    state.completed.insert(ordinal, Vec::new());
                     continue;
                 }
-                for (enemy_id, count) in spawn_counts(&level).iter() {
-                    if let Some(entry) = state.index.get_mut(enemy_id) {
-                        entry.push((stage_id.clone(), *count));
-                    } else {
-                        state
-                            .index
-                            .insert(enemy_id, vec![(stage_id.clone(), *count)]);
+                let counts: Vec<(String, i64)> = spawn_counts(&level)
+                    .iter()
+                    .map(|(enemy_id, count)| (enemy_id.to_owned(), *count))
+                    .collect();
+                state.completed.insert(ordinal, counts);
+            }
+            let completed = std::mem::take(&mut state.completed);
+            let mut index = AppearanceIndex::new();
+            for (ordinal, (stage_id, _)) in entries.iter().enumerate() {
+                if let Some(counts) = completed.get(&ordinal) {
+                    for (enemy_id, count) in counts {
+                        if let Some(entry) = index.get_mut(enemy_id) {
+                            entry.push(((*stage_id).clone(), *count));
+                        } else {
+                            index.insert(enemy_id, vec![((*stage_id).clone(), *count)]);
+                        }
                     }
                 }
             }
-            Ok(std::mem::take(&mut state.index))
+            Ok(index)
         },
         |index| index.len() as u64,
     )
@@ -575,8 +593,7 @@ mod tests {
                     "stage_enemy:enemy_appearance_progress",
                 );
             let mut state = progress.lock().unwrap();
-            state.next_stage = 1;
-            state.index.insert("enemy_1", vec![("s1".to_string(), 2)]);
+            state.completed.insert(0, vec![("enemy_1".to_string(), 2)]);
         }
         {
             let token = Arc::new(AtomicBool::new(true));

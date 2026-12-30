@@ -442,13 +442,22 @@ impl ZipStore {
     }
 
     pub(crate) fn uses_database(&self) -> bool {
-        self.database.is_some()
+        if self.database.is_some()
             || self
                 .opened_database
                 .lock()
                 .expect("ZipStore db lock")
                 .is_some()
-            || super::sqlite::is_database(&self.zip_path)
+        {
+            return true;
+        }
+        if !matches!(
+            *self.cache.lock().expect("ZipStore lock"),
+            ZipHandle::Unopened
+        ) {
+            return false;
+        }
+        super::sqlite::is_database(&self.zip_path)
     }
 
     /// SQLite metadata belongs to its admitted generation. ZIP behavior remains
@@ -489,6 +498,12 @@ impl ZipStore {
         let mut opened = self.opened_database.lock().expect("ZipStore db lock");
         if let Some(db) = opened.as_ref() {
             return Ok(Some(Arc::clone(db)));
+        }
+        if !matches!(
+            *self.cache.lock().expect("ZipStore lock"),
+            ZipHandle::Unopened
+        ) {
+            return Ok(None);
         }
         if super::sqlite::is_database(&self.zip_path) {
             let db = super::sqlite::GameDb::open(&self.zip_path)?;
@@ -573,7 +588,11 @@ impl JsonStore for ZipStore {
                 .exists("story", &inner)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e)));
         }
-        if !self.zip_path.is_file() {
+        let pinned_zip = !matches!(
+            *self.cache.lock().expect("ZipStore lock"),
+            ZipHandle::Unopened
+        );
+        if !pinned_zip && !self.zip_path.is_file() {
             return Ok(false);
         }
         self.with_archive(|archive| Ok(archive.by_name(&inner).is_ok()))
@@ -1086,6 +1105,24 @@ mod tests {
         drop(still_pinned);
         drop(lazy);
         drop(pinned);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_store_stays_bound_to_opened_archive_after_unlink() {
+        let dir = std::env::temp_dir().join(format!("prts-zip-pin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("story.zip");
+        write_zip_entries(&zip_path, &[("zh_CN/a.json", br#"{"ok":1}"#)]).unwrap();
+        let store = ZipStore::new(&zip_path);
+        assert!(store.opened_identity().unwrap().is_some());
+        std::fs::remove_file(&zip_path).unwrap();
+        assert!(!store.uses_database());
+        assert!(store.exists("zh_CN/a.json").unwrap());
+        assert_eq!(store.read_json("zh_CN/a.json").unwrap()["ok"], 1);
+        store.close();
+        assert!(!store.exists("zh_CN/a.json").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
