@@ -9,8 +9,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::reader::py_repr;
-use super::search::story_search_index_with_datasets;
-use crate::domain::datasets::Datasets;
+use super::search::story_search_index;
 use crate::domain::view::DataView;
 use crate::storage::ZipStore;
 
@@ -60,21 +59,11 @@ pub(crate) fn build_character_appearances_for_view(
     let store = view
         .story_store()
         .ok_or_else(|| "剧情数据不可用。".to_string())?;
-    build_character_appearances_inner(&store, Some(&view.datasets), name, scope, max_events)
+    build_character_appearances_from_store(&store, name, scope, max_events)
 }
 
 pub(crate) fn build_character_appearances_from_store(
     store: &ZipStore,
-    name: &str,
-    scope: Option<&str>,
-    max_events: i64,
-) -> Result<Value, String> {
-    build_character_appearances_inner(store, None, name, scope, max_events)
-}
-
-fn build_character_appearances_inner(
-    store: &ZipStore,
-    datasets: Option<&Datasets>,
     name: &str,
     scope: Option<&str>,
     max_events: i64,
@@ -94,7 +83,7 @@ fn build_character_appearances_inner(
             return super::sqlite_search::appearances(&db, name, scope, max_events);
         }
     }
-    let index = story_search_index_with_datasets(zip_path, store, datasets)?;
+    let index = story_search_index(zip_path, store)?;
     if let Some(scope) = scope {
         if !index.event_ids.contains(scope) {
             return Err(format!(
@@ -200,19 +189,11 @@ pub(crate) fn build_speakers_in_event_for_view(
     let store = view
         .story_store()
         .ok_or_else(|| "剧情数据不可用。".to_string())?;
-    build_speakers_in_event_inner(&store, Some(&view.datasets), event_id)
+    build_speakers_in_event_from_store(&store, event_id)
 }
 
 pub(crate) fn build_speakers_in_event_from_store(
     store: &ZipStore,
-    event_id: &str,
-) -> Result<Value, String> {
-    build_speakers_in_event_inner(store, None, event_id)
-}
-
-fn build_speakers_in_event_inner(
-    store: &ZipStore,
-    datasets: Option<&Datasets>,
     event_id: &str,
 ) -> Result<Value, String> {
     let zip_path = store.zip_path();
@@ -221,7 +202,7 @@ fn build_speakers_in_event_inner(
             return super::sqlite_search::speakers(&db, event_id);
         }
     }
-    let index = story_search_index_with_datasets(zip_path, store, datasets)?;
+    let index = story_search_index(zip_path, store)?;
     if !index.event_ids.contains(event_id) {
         return Err(format!(
             "未找到匹配的活动：{}。",

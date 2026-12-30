@@ -23,67 +23,15 @@ pub enum StoreError {
 }
 
 impl StoreError {
-    /// True when the error indicates a permanently absent, unsafe-path, or
-    /// malformed/corrupt archive or blob entry (missing file/entry, bad JSON,
-    /// unsupported zip compression, corrupt/truncated compressed stream, bad
-    /// CRC, or decompressed entry exceeding the safety limit) rather than a
-    /// transient storage I/O error.
-    pub(crate) fn is_permanent_entry_error(&self) -> bool {
-        match self {
+    /// True when the entry is absent, has an unsafe path, or contains invalid JSON/UTF-8.
+    pub(crate) fn is_missing_or_malformed(&self) -> bool {
+        matches!(
+            self,
             Self::UnsafePath(_)
-            | Self::NotFound(_)
-            | Self::ZipEntryNotFound(_)
-            | Self::BadJson { .. } => true,
-            Self::Io(io_err) => {
-                is_filesystem_loop(io_err)
-                    || matches!(
-                        io_err.kind(),
-                        std::io::ErrorKind::InvalidData
-                            | std::io::ErrorKind::InvalidInput
-                            | std::io::ErrorKind::InvalidFilename
-                            | std::io::ErrorKind::NotADirectory
-                            | std::io::ErrorKind::IsADirectory
-                            | std::io::ErrorKind::UnexpectedEof
-                    )
-            }
-        }
-    }
-}
-
-fn is_filesystem_loop(io_err: &std::io::Error) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        io_err.raw_os_error() == Some(40)
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        io_err.raw_os_error() == Some(62)
-    }
-    #[cfg(windows)]
-    {
-        // ERROR_CANT_RESOLVE_FILENAME (1921) for cyclic symlinks / junctions.
-        io_err.raw_os_error() == Some(1921)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        windows
-    )))]
-    {
-        let _ = io_err;
-        false
+                | Self::NotFound(_)
+                | Self::ZipEntryNotFound(_)
+                | Self::BadJson { .. }
+        )
     }
 }
 
@@ -386,16 +334,10 @@ impl DirectoryStore {
                 namespace,
             } => {
                 let normalized = normalize_path(path)?;
-                let bytes = match database.raw_optional(namespace, &normalized) {
-                    Ok(Some(bytes)) => bytes,
-                    Ok(None) => return Err(StoreError::NotFound(path.to_string())),
-                    Err(super::sqlite::RawBlobError::CorruptBlob(io_err)) => {
-                        return Err(StoreError::Io(io_err));
-                    }
-                    Err(super::sqlite::RawBlobError::Storage(e)) => {
-                        return Err(StoreError::Io(std::io::Error::other(e)));
-                    }
-                };
+                let bytes = database
+                    .raw_optional(namespace, &normalized)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
+                    .ok_or_else(|| StoreError::NotFound(path.to_string()))?;
                 String::from_utf8(bytes).map_err(|e| StoreError::BadJson {
                     path: path.to_string(),
                     message: e.to_string(),
@@ -741,16 +683,10 @@ impl JsonStore for ZipStore {
             .database_handle()
             .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
         {
-            let bytes = match db.raw_optional("story", &inner) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => return Err(StoreError::ZipEntryNotFound(path.to_string())),
-                Err(super::sqlite::RawBlobError::CorruptBlob(io_err)) => {
-                    return Err(StoreError::Io(io_err));
-                }
-                Err(super::sqlite::RawBlobError::Storage(e)) => {
-                    return Err(StoreError::Io(std::io::Error::other(e)));
-                }
-            };
+            let bytes = db
+                .raw_optional("story", &inner)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
+                .ok_or_else(|| StoreError::ZipEntryNotFound(path.to_string()))?;
             return serde_json::from_slice(&bytes).map_err(|e| StoreError::BadJson {
                 path: path.into(),
                 message: e.to_string(),
@@ -813,34 +749,6 @@ mod tests {
             store.exists("../escape.json"),
             Err(StoreError::UnsafePath(_))
         ));
-    }
-
-    #[test]
-    fn filesystem_loop_os_error_is_classified_as_permanent() {
-        #[cfg(target_os = "linux")]
-        let code = 40;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        ))]
-        let code = 62;
-        #[cfg(windows)]
-        let code = 1921;
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly",
-            windows
-        ))]
-        assert!(StoreError::Io(std::io::Error::from_raw_os_error(code)).is_permanent_entry_error());
     }
 
     #[test]

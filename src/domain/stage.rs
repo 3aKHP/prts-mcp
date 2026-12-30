@@ -146,7 +146,7 @@ fn zone_table(view: &DataView) -> Result<Arc<Option<Map<String, Value>>>, String
                 Ok(exists) => exists,
                 Err(error) => {
                     crate::text::cancellation::check()?;
-                    if !error.is_permanent_entry_error() {
+                    if !error.is_missing_or_malformed() {
                         return Err(error.to_string());
                     }
                     false
@@ -165,7 +165,7 @@ fn zone_table(view: &DataView) -> Result<Arc<Option<Map<String, Value>>>, String
                 },
                 Err(error) => {
                     crate::text::cancellation::check()?;
-                    if !error.is_permanent_entry_error() {
+                    if !error.is_missing_or_malformed() {
                         return Err(error.to_string());
                     }
                     None
