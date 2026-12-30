@@ -210,19 +210,6 @@ pub async fn download_release_asset(
     result
 }
 
-fn js_display(value: Option<&Value>) -> String {
-    // String(value) in the TS mismatch message: numbers print bare, a
-    // missing field prints "undefined".
-    match value {
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Bool(b)) => b.to_string(),
-        Some(Value::Null) => "null".to_string(),
-        None => "undefined".to_string(),
-        Some(other) => other.to_string(),
-    }
-}
-
 async fn verify_release_manifest(
     transport: &dyn Transport,
     spec: &ReleaseSpec,
@@ -243,41 +230,38 @@ async fn verify_release_manifest(
     };
     let response = match transport.fetch_json(&manifest_url, timeout_ms).await {
         Ok(value) => value,
-        Err(TransportError::AssetNotFound(url)) => {
-            // Direct URL confirmed 404 → release predates the manifest asset.
-            // datarev releases must always carry one — fail closed (#100).
-            if !tag.starts_with("datarev-") {
-                return Ok(());
-            }
-            return Err(SyncError::Message(format!(
-                "manifest unavailable for {tag}: HTTP 404: {url}"
-            )));
+        // A direct 404 is allowed only for legacy releases predating manifests.
+        Err(TransportError::AssetNotFound(_)) if !tag.starts_with("datarev-") => return Ok(()),
+        Err(TransportError::AssetNotFound(_)) => {
+            return Err(SyncError::message("manifest unavailable: HTTP 404"))
         }
-        Err(err) => {
-            return Err(SyncError::Message(format!(
-                "manifest unavailable for {tag}: {err}"
+        Err(TransportError::Http(status)) => {
+            return Err(SyncError::message(format!(
+                "manifest unavailable: HTTP {status}"
             )))
         }
+        Err(TransportError::InvalidJson(_)) => {
+            return Err(SyncError::message("manifest is invalid JSON"))
+        }
+        Err(_) => return Err(SyncError::message("manifest unavailable: transfer failed")),
     };
     if !response.is_object() {
-        return Err(SyncError::Message(format!(
-            "manifest for {tag} is invalid: manifest root must be an object"
-        )));
+        return Err(SyncError::message("manifest root must be an object"));
     }
     if response.get("contractVersion").and_then(|v| v.as_str())
         != Some(super::types::DATA_CONTRACT_VERSION)
     {
-        return Err(SyncError::Message(format!(
-            "manifest for {tag} has unsupported contractVersion"
-        )));
+        return Err(SyncError::message(
+            "manifest has unsupported contractVersion",
+        ));
     }
     if let Some(parsed) = super::discovery::parse_data_tag(tag) {
         if let Some(source) = response.get("source") {
             if source.get("versionId").and_then(|v| v.as_str()) != Some(parsed.version_id.as_str())
             {
-                return Err(SyncError::Message(format!(
-                    "manifest source version does not match release tag {tag}"
-                )));
+                return Err(SyncError::message(
+                    "manifest source version does not match release tag",
+                ));
             }
         }
         if parsed.revision > 1 {
@@ -287,8 +271,7 @@ async fn verify_release_manifest(
                 != Some(parsed.revision as f64)
             {
                 return Err(SyncError::Message(format!(
-                    "manifest for {tag} declares publicationRevision {}, expected {}",
-                    js_display(response.get("publicationRevision")),
+                    "manifest publicationRevision mismatch, expected {}",
                     parsed.revision
                 )));
             }
@@ -301,20 +284,16 @@ async fn verify_release_manifest(
     let sha = expected
         .and_then(|e| e.get("sha256"))
         .and_then(|v| v.as_str());
-    if size.is_none() || sha.is_none() {
-        return Err(SyncError::Message(format!(
-            "manifest for {tag} has no valid entry for {}",
+    let (Some(size), Some(sha)) = (size, sha) else {
+        return Err(SyncError::message(format!(
+            "manifest has no valid entry for {}",
             spec.asset_name
         )));
-    }
-    if size.unwrap() != stats.bytes as f64 || sha.unwrap() != stats.sha256 {
-        return Err(SyncError::Message(format!(
-            "manifest mismatch for {}: expected {}/{}, got {}/{}",
-            spec.asset_name,
-            size.map(|v| v as u64).unwrap_or_default(),
-            sha.unwrap_or_default(),
-            stats.bytes,
-            stats.sha256
+    };
+    if size != stats.bytes as f64 || sha != stats.sha256 {
+        return Err(SyncError::message(format!(
+            "manifest mismatch for {}: size or SHA-256 differs",
+            spec.asset_name
         )));
     }
     // The zip was hashed while streaming; no re-read is needed here.
@@ -1386,6 +1365,58 @@ mod tests {
             );
             let result = sync_release(&transport, &spec, true).await;
             assert_eq!(result.status.as_str(), expect, "{tag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_errors_redact_release_and_response_values() {
+        let (_, spec) = temp_spec_bare("manifest-redaction");
+        let injected = "secret\r\nforged";
+        let tag = format!("datarev-{injected}-r2");
+        let url = format!("https://github.com/{tag}/manifest.json");
+        let contract = crate::sync::types::DATA_CONTRACT_VERSION;
+        for (response, expected) in [
+            (Err(TransportError::AssetNotFound(url.clone())), "HTTP 404"),
+            (Err(TransportError::Network(url)), "transfer failed"),
+            (Ok(Value::Null), "manifest root"),
+            (
+                Ok(json!({"contractVersion": injected})),
+                "unsupported contractVersion",
+            ),
+            (
+                Ok(json!({"contractVersion": contract, "source": {"versionId": "other"}})),
+                "source version",
+            ),
+            (
+                Ok(json!({"contractVersion": contract, "publicationRevision": injected})),
+                "publicationRevision",
+            ),
+            (
+                Ok(json!({"contractVersion": contract, "publicationRevision": 2})),
+                "no valid entry",
+            ),
+            (
+                Ok(
+                    json!({"contractVersion": contract, "publicationRevision": 2, "assets": {"zh_CN.zip": {"size": 1, "sha256": injected}}}),
+                ),
+                "manifest mismatch",
+            ),
+        ] {
+            let transport = FakeTransport::new(vec![]);
+            transport.push_json("manifest.json", response);
+            let stats = DownloadStats {
+                bytes: 1,
+                sha256: "abc".into(),
+            };
+            let error = verify_release_manifest(&transport, &spec, &tag, stats, 100)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            for needle in ["secret", "forged", "github.com", "datarev-"] {
+                assert!(!error.contains(needle), "{error}");
+            }
+            assert!(!error.contains(['\r', '\n']));
         }
     }
 

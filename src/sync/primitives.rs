@@ -2,6 +2,7 @@
 //! plus the ISO-8601 helpers the cache freshness check needs.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,12 +40,18 @@ pub fn atomic_write_json(path: &Path, data: &Value) -> Result<(), SyncError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(
-        &tmp,
-        serde_json::to_string_pretty(data).map_err(|e| SyncError::Message(e.to_string()))?,
-    )?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(data).map_err(|e| SyncError::message(e.to_string()))?;
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(SyncError::Io)
 }
 
 /// Delete non-kept entries older than the retention window (best-effort).
@@ -228,6 +235,20 @@ mod tests {
         assert_eq!(parse_iso_ms("not a date"), None);
         assert_eq!(parse_iso_ms("2026-13-01T00:00:00Z"), None);
         assert_eq!(parse_iso_ms(""), None);
+    }
+
+    #[test]
+    fn atomic_write_json_removes_temp_after_rename_failure() {
+        let dir = std::env::temp_dir().join(format!("prts-atomic-{}", uuid_nodash()));
+        let path = dir.join("meta.json");
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(matches!(
+            atomic_write_json(&path, &Value::Null),
+            Err(SyncError::Io(_))
+        ));
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

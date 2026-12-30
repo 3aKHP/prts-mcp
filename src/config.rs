@@ -327,6 +327,22 @@ pub(crate) fn environment_string(key: &str, value: std::ffi::OsString) -> Option
 }
 
 impl RuntimeConfig {
+    /// Management validation rejects the whole candidate. Legacy startup
+    /// keeps its warn-and-skip policy for individual unsupported mirrors.
+    pub(crate) fn validate_management(&self) -> Result<(), String> {
+        if !schema::valid_name(&self.instance_name) {
+            return Err("配置值无效: PRTS_INSTANCE_NAME".into());
+        }
+        if self
+            .control_endpoint
+            .as_deref()
+            .is_some_and(|path| !schema::valid_endpoint(path))
+        {
+            return Err("配置值无效: PRTS_CONTROL_ENDPOINT".into());
+        }
+        sync::validate_mirrors(&self.github_mirrors)
+    }
+
     pub fn from_env() -> Self {
         let mut config = Self::try_from_lookup_with_home(
             |name| environment_string(name, std::env::var_os(name)?),
