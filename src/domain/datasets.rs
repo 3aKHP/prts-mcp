@@ -110,17 +110,15 @@ impl Datasets {
         let value = match load() {
             Ok(value) => value,
             Err(err) => {
-                crate::diagnostics::record_load_failed(name);
+                // Only clear global loaded/count diagnostics on genuine load
+                // failures; a cancelled older-generation loader must not clobber
+                // a newer generation's already-published slot metrics.
+                if crate::text::cancellation::check().is_ok() {
+                    crate::diagnostics::record_load_failed(name);
+                }
                 return Err(err);
             }
         };
-        // Never publish a derived value built while cancelled: optional inner
-        // dataset lookups (such as operator names in mode providers) may have
-        // returned a cancellation error that the provider downgraded with `.ok()`.
-        // Avoid calling `record_load_failed` here so a cancelled older
-        // generation cannot clear a newer generation's already-published slot
-        // metrics in `/debug/cache`.
-        crate::text::cancellation::check()?;
         let count = count_of(&value);
         let value = Arc::new(value);
         {
@@ -132,6 +130,7 @@ impl Datasets {
             crate::diagnostics::record_loaded(name, count);
         }
         slot.ready.notify_all();
+        crate::text::cancellation::check()?;
         Ok(value)
     }
 
@@ -317,24 +316,22 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_outer_load_does_not_publish_incomplete_projection() {
+    fn completed_raw_load_is_cached_for_fresh_callers_even_when_initiator_expires() {
         let ds = Datasets::new();
         let token = Arc::new(AtomicBool::new(false));
         let err = {
             let _scope = crate::text::cancellation::Scope::enter(Arc::clone(&token));
-            ds.get_or_load("mode_projection", || {
+            ds.get_or_load("raw_table", || {
                 token.store(true, Ordering::Release);
-                // Simulate an optional dependency lookup that suppressed
-                // cancellation via `.ok()` and returned partial data.
-                let _missing = ds
-                    .get_or_load::<Vec<i64>>("character_table", || Ok(vec![1]))
-                    .ok();
-                Ok(vec![0i64])
+                Ok(vec![1i64, 2, 3])
             })
         }
-        .expect_err("cancelled load must not publish incomplete value");
+        .expect_err("expired initiator still observes cancellation");
         assert!(!err.is_empty());
-        assert!(!ds.is_loaded("mode_projection"));
-        assert!(!ds.is_loaded("character_table"));
+        assert!(ds.is_loaded("raw_table"));
+        let cached = ds
+            .get_or_load("raw_table", || Ok(vec![99i64]))
+            .expect("fresh caller reuses completed raw load");
+        assert_eq!(*cached, vec![1, 2, 3]);
     }
 }

@@ -207,7 +207,14 @@ fn load_mount(
     let mount_id = provider.mount_id();
     let mounted = view.datasets.get_or_load_counted(
         &format!("modes:{mount_id}"),
-        || provider.load(view),
+        || {
+            let mount = provider.load(view)?;
+            // Reject cancelled mode mounts before cache publication so an
+            // optional inner lookup (e.g. operator name lookup downgraded via
+            // `.ok()`) can never publish an incomplete projection.
+            crate::text::cancellation::check()?;
+            Ok(mount)
+        },
         |mount| {
             mount
                 .as_ref()

@@ -886,8 +886,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    static STORY_INDEX_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn cancelled_story_index_waiter_exits_while_builder_runs() {
+        let _test_guard = STORY_INDEX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;
         let dir =
@@ -950,6 +955,9 @@ mod tests {
 
     #[test]
     fn lazy_sqlite_story_store_caches_repeated_index_lookups() {
+        let _test_guard = STORY_INDEX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir =
             std::env::temp_dir().join(format!("prts-lazy-sqlite-idx-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();

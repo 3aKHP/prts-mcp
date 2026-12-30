@@ -164,16 +164,20 @@ pub(super) fn snapshot_for_tool(
     app.snapshot_cancellable()
 }
 
-/// Keep `DataView` destruction (parsed dataset caches, DB/ZIP handles) off the
-/// async transport executor if a queued request times out or disconnects while
-/// holding the last `Arc<DataView>` of an older generation.
-struct OffloadDrop<T: Send + 'static>(Option<T>);
+/// Keep final `DataView` destruction (parsed dataset caches, DB/ZIP handles)
+/// off the async transport executor if a queued request times out or
+/// disconnects while holding the last `Arc<DataView>` of an older generation.
+/// Non-final owners simply decrement the reference count without enqueueing
+/// any blocking-pool work.
+struct OffloadDrop<T: Send + Sync + 'static>(Option<Arc<T>>);
 
-impl<T: Send + 'static> Drop for OffloadDrop<T> {
+impl<T: Send + Sync + 'static> Drop for OffloadDrop<T> {
     fn drop(&mut self) {
-        if let Some(value) = self.0.take() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                drop(handle.spawn_blocking(move || drop(value)));
+        if let Some(arc) = self.0.take() {
+            if let Some(inner) = Arc::into_inner(arc) {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    drop(handle.spawn_blocking(move || drop(inner)));
+                }
             }
         }
     }
