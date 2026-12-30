@@ -9,7 +9,8 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -45,13 +46,38 @@ impl StorySearchIndex {
     }
 }
 
+const STORY_INDEX_WAIT_POLL: Duration = Duration::from_millis(20);
+
 #[derive(Default)]
 struct SharedIndex {
     current: Option<(String, Arc<StorySearchIndex>)>,
     builds: u64,
+    building: bool,
 }
 
-static INDEX_CACHE: OnceLock<Mutex<SharedIndex>> = OnceLock::new();
+#[derive(Default)]
+struct SharedIndexCache {
+    state: Mutex<SharedIndex>,
+    ready: Condvar,
+}
+
+struct StoryBuildGuard<'a> {
+    cache: &'a SharedIndexCache,
+    done: bool,
+}
+
+impl Drop for StoryBuildGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Ok(mut state) = self.cache.state.lock() {
+                state.building = false;
+            }
+            self.cache.ready.notify_all();
+        }
+    }
+}
+
+static INDEX_CACHE: OnceLock<SharedIndexCache> = OnceLock::new();
 
 type JobManifestEntry = (String, String, String, String);
 
@@ -69,8 +95,8 @@ struct PartialStoryIndex {
 
 type PartialStoryIndexSlot = Mutex<Option<PartialStoryIndex>>;
 
-fn cache() -> &'static Mutex<SharedIndex> {
-    INDEX_CACHE.get_or_init(|| Mutex::new(SharedIndex::default()))
+fn cache() -> &'static SharedIndexCache {
+    INDEX_CACHE.get_or_init(SharedIndexCache::default)
 }
 
 /// `zip:{path}:{size}:{mtime_ns}` — the TS ZipStore descriptor.
@@ -98,7 +124,7 @@ pub fn zip_descriptor(zip_path: &Path) -> Option<String> {
 
 /// Total index builds since process start (diagnostics/bench evidence).
 pub fn index_build_count() -> u64 {
-    cache().lock().expect("story index lock").builds
+    cache().state.lock().expect("story index lock").builds
 }
 
 /// The shared index: cached by opened archive identity, rebuilt once per archive generation.
@@ -119,24 +145,40 @@ pub(crate) fn story_search_index_with_datasets(
 ) -> Result<Arc<StorySearchIndex>, String> {
     const SLOT: &str = "story_search:story_search_index";
     const PARTIAL_SLOT: &str = "story_search:partial_index";
-    let mut guard = cache().lock().expect("story index lock");
+    let cache = cache();
     cancellation::check()?;
     let identity = store.opened_identity()?;
-    if let Some((descriptor, index)) = guard.current.as_ref() {
-        if identity.is_some() && Some(descriptor) == identity.as_ref() {
-            crate::diagnostics::record_hit(SLOT);
-            crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
-            return Ok(Arc::clone(index));
+    {
+        let mut guard = cache.state.lock().expect("story index lock");
+        loop {
+            cancellation::check()?;
+            if let Some((descriptor, index)) = guard.current.as_ref() {
+                if identity.is_some() && Some(descriptor) == identity.as_ref() {
+                    crate::diagnostics::record_hit(SLOT);
+                    crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
+                    return Ok(Arc::clone(index));
+                }
+            }
+            if !guard.building {
+                guard.building = true;
+                // Evict any obsolete generation's index before starting a potentially
+                // interrupted rebuild so we never retain both an old complete index and a
+                // new partial checkpoint simultaneously, and mark the slot unloaded until
+                // the rebuild succeeds.
+                if guard.current.take().is_some() {
+                    crate::diagnostics::record_load_failed(SLOT);
+                }
+                crate::diagnostics::record_miss(SLOT);
+                break;
+            }
+            let (next, _) = cache
+                .ready
+                .wait_timeout(guard, STORY_INDEX_WAIT_POLL)
+                .expect("story index lock");
+            guard = next;
         }
     }
-    // Evict any obsolete generation's index before starting a potentially
-    // interrupted rebuild so we never retain both an old complete index and a
-    // new partial checkpoint simultaneously, and mark the slot unloaded until
-    // the rebuild succeeds.
-    if guard.current.take().is_some() {
-        crate::diagnostics::record_load_failed(SLOT);
-    }
-    crate::diagnostics::record_miss(SLOT);
+    let mut build_guard = StoryBuildGuard { cache, done: false };
     let identity_key = identity.unwrap_or_default();
     let partial_slot =
         datasets.map(|ds| ds.get_or_init_state::<PartialStoryIndexSlot>(PARTIAL_SLOT));
@@ -145,9 +187,15 @@ pub(crate) fn story_search_index_with_datasets(
         (!identity_key.is_empty()).then_some(identity_key.as_str()),
         partial_slot.as_deref(),
     )?);
-    guard.builds += 1;
-    crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
-    guard.current = Some((identity_key, Arc::clone(&index)));
+    {
+        let mut guard = cache.state.lock().expect("story index lock");
+        guard.builds += 1;
+        crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
+        guard.current = Some((identity_key, Arc::clone(&index)));
+        guard.building = false;
+        build_guard.done = true;
+    }
+    cache.ready.notify_all();
     Ok(index)
 }
 
@@ -801,6 +849,59 @@ mod tests {
             weak_slot.upgrade().is_none(),
             "partial index state must be released when owning Datasets generation drops"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_story_index_waiter_exits_while_builder_runs() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir =
+            std::env::temp_dir().join(format!("prts-story-waiter-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("story.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("story_review_table.json", opts).unwrap();
+            std::io::Write::write_all(&mut zip, br#"{}"#).unwrap();
+            zip.finish().unwrap();
+        }
+        let store = Arc::new(ZipStore::new(&zip_path));
+
+        // Hold the single-flight building flag to simulate an active cold build
+        // without depending on real ZIP build timing.
+        let cache = cache();
+        {
+            let mut state = cache.state.lock().unwrap();
+            while state.building {
+                state = cache.ready.wait(state).unwrap();
+            }
+            state.current = None;
+            state.building = true;
+        }
+        let _reset = StoryBuildGuard { cache, done: false };
+
+        let token = Arc::new(AtomicBool::new(false));
+        let w_path = zip_path.clone();
+        let w_store = Arc::clone(&store);
+        let w_token = Arc::clone(&token);
+        let waiter = std::thread::spawn(move || {
+            let _scope = cancellation::Scope::enter(w_token);
+            story_search_index_with_datasets(&w_path, &w_store, None)
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        token.store(true, Ordering::Release);
+
+        let Err(err) = waiter.join().unwrap() else {
+            panic!("cancelled waiter must not block until builder finishes");
+        };
+        assert!(!err.is_empty());
+        assert!(
+            cache.state.lock().unwrap().building,
+            "builder flag must still be active when waiter exits"
+        );
+        drop(_reset);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

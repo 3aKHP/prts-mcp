@@ -580,9 +580,10 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         };
-        // Sample session observations right after cold backend resolution, then
-        // build the synchronous RSS/cache metrics projection off the async pool.
-        let observations = shared.sessions.observations().await;
+        // Capture live session observations, timestamp, and cumulative session
+        // counters together under the session-table lock right after cold
+        // backend resolution so blocking-pool queueing cannot drift them apart.
+        let session_snapshot = shared.sessions.snapshot_for_metrics().await;
         let idle_timeout = shared.sessions.idle_timeout_ms();
         let app = shared.app.clone();
         tokio::task::spawn_blocking(move || {
@@ -591,7 +592,8 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
             if crate::text::cancellation::check().is_err() {
                 return diagnostics_timeout();
             }
-            let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
+            let mut snapshot =
+                metrics.snapshot_with_sessions(crate::SERVER_VERSION, idle_timeout, &session_snapshot);
             let config = app.config();
             snapshot["data_backend"] = json!({
                 "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },

@@ -417,6 +417,17 @@ impl Drop for RequestToken<'_> {
     }
 }
 
+/// Point-in-time session observations paired with the wall-clock timestamp and
+/// cumulative session counters captured under the same session-table lock.
+#[derive(Clone, Debug)]
+pub struct SessionSnapshot {
+    pub observations: Vec<(u64, u64)>,
+    pub observed_at_ms: u64,
+    pub initialized_total: u64,
+    pub closed_total: u64,
+    pub evicted_total: u64,
+}
+
 impl RuntimeMetrics {
     pub fn new(tool_names: impl IntoIterator<Item = String>) -> Self {
         Self {
@@ -519,6 +530,14 @@ impl RuntimeMetrics {
         self.sessions_evicted.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn session_totals(&self) -> (u64, u64, u64) {
+        (
+            self.sessions_initialized.load(Ordering::Relaxed),
+            self.sessions_closed.load(Ordering::Relaxed),
+            self.sessions_evicted.load(Ordering::Relaxed),
+        )
+    }
+
     /// The `/debug/metrics` snapshot (D-002: `prts-mcp.rust.metrics/v1` —
     /// V8 heap fields dropped, real Linux RSS measurements retained,
     /// `runtime: "rust"` added).
@@ -528,15 +547,41 @@ impl RuntimeMetrics {
         idle_timeout_ms: Option<f64>,
         sessions: &[(u64, u64)],
     ) -> Value {
-        let now_ms = std::time::SystemTime::now()
+        let observed_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        let (initialized_total, closed_total, evicted_total) = self.session_totals();
+        self.snapshot_with_sessions(
+            server_version,
+            idle_timeout_ms,
+            &SessionSnapshot {
+                observations: sessions.to_vec(),
+                observed_at_ms,
+                initialized_total,
+                closed_total,
+                evicted_total,
+            },
+        )
+    }
+
+    /// Project `/debug/metrics` using a pre-captured, internally consistent
+    /// `SessionSnapshot` so blocking-pool queue delay never drifts active
+    /// counts, idle ages, and cumulative session counters apart.
+    pub fn snapshot_with_sessions(
+        &self,
+        server_version: &str,
+        idle_timeout_ms: Option<f64>,
+        sessions: &SessionSnapshot,
+    ) -> Value {
+        let now_ms = sessions.observed_at_ms;
         let rss = self.observe_rss();
         let mut ages = sessions
+            .observations
             .iter()
             .map(|(created, _)| now_ms.saturating_sub(*created));
         let mut idles = sessions
+            .observations
             .iter()
             .map(|(_, last)| now_ms.saturating_sub(*last));
         let oldest_age_ms = ages
@@ -594,12 +639,12 @@ impl RuntimeMetrics {
             },
             "sessions": {
                 "idle_timeout_ms": idle_timeout_ms,
-                "active": sessions.len(),
+                "active": sessions.observations.len(),
                 "oldest_age_ms": oldest_age_ms,
                 "max_idle_age_ms": max_idle_age_ms,
-                "initialized_total": self.sessions_initialized.load(Ordering::Relaxed),
-                "closed_total": self.sessions_closed.load(Ordering::Relaxed),
-                "evicted_total": self.sessions_evicted.load(Ordering::Relaxed),
+                "initialized_total": sessions.initialized_total,
+                "closed_total": sessions.closed_total,
+                "evicted_total": sessions.evicted_total,
             },
             "cache": cache_snapshot(),
         })

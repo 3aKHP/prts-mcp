@@ -12,12 +12,38 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+const SINGLE_FLIGHT_POLL: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
+struct SlotState {
+    value: Option<Arc<dyn Any + Send + Sync>>,
+    loading: bool,
+}
 
 #[derive(Default)]
 struct DatasetSlot {
-    value: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
+    state: Mutex<SlotState>,
+    ready: Condvar,
     loaded: AtomicBool,
+}
+
+struct LoadGuard<'a> {
+    slot: &'a DatasetSlot,
+    done: bool,
+}
+
+impl Drop for LoadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Ok(mut state) = self.slot.state.lock() {
+                state.loading = false;
+            }
+            self.slot.ready.notify_all();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -55,13 +81,31 @@ impl Datasets {
             let mut slots = self.slots.lock().expect("datasets lock");
             Arc::clone(slots.entry(name.to_string()).or_default())
         };
-        let mut cached = slot.value.lock().expect("dataset slot lock");
-        if let Some(hit) = cached.as_ref() {
-            if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
-                crate::diagnostics::record_hit(name);
-                return Ok(typed);
+        let mut state = slot.state.lock().expect("dataset slot lock");
+        loop {
+            if let Some(hit) = state.value.as_ref() {
+                if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
+                    crate::diagnostics::record_hit(name);
+                    return Ok(typed);
+                }
             }
+            if !state.loading {
+                state.loading = true;
+                break;
+            }
+            crate::text::cancellation::check()?;
+            let (next, _) = slot
+                .ready
+                .wait_timeout(state, SINGLE_FLIGHT_POLL)
+                .expect("dataset slot lock");
+            state = next;
         }
+        drop(state);
+
+        let mut guard = LoadGuard {
+            slot: &slot,
+            done: false,
+        };
         crate::diagnostics::record_miss(name);
         let value = match load() {
             Ok(value) => value,
@@ -72,9 +116,15 @@ impl Datasets {
         };
         let count = count_of(&value);
         let value = Arc::new(value);
-        crate::diagnostics::record_loaded(name, count);
-        *cached = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
-        slot.loaded.store(true, Ordering::Release);
+        {
+            let mut state = slot.state.lock().expect("dataset slot lock");
+            state.value = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
+            state.loading = false;
+            slot.loaded.store(true, Ordering::Release);
+            guard.done = true;
+            crate::diagnostics::record_loaded(name, count);
+        }
+        slot.ready.notify_all();
         Ok(value)
     }
 
@@ -87,14 +137,14 @@ impl Datasets {
             let mut slots = self.slots.lock().expect("datasets lock");
             Arc::clone(slots.entry(name.to_string()).or_default())
         };
-        let mut cached = slot.value.lock().expect("dataset slot lock");
-        if let Some(hit) = cached.as_ref() {
+        let mut state = slot.state.lock().expect("dataset slot lock");
+        if let Some(hit) = state.value.as_ref() {
             if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
                 return typed;
             }
         }
         let value = Arc::new(T::default());
-        *cached = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
+        state.value = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
         slot.loaded.store(true, Ordering::Release);
         value
     }
@@ -198,5 +248,50 @@ mod tests {
         assert_eq!(loads.load(Ordering::SeqCst), 1);
         assert!(values.iter().all(|value| Arc::ptr_eq(value, &values[0])));
         assert_eq!(ds.len(), 2);
+    }
+
+    #[test]
+    fn cancelled_cold_load_waiter_exits_while_builder_runs() {
+        let ds = Arc::new(Datasets::new());
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+
+        let b_ds = Arc::clone(&ds);
+        let b_entered = Arc::clone(&entered);
+        let b_release = Arc::clone(&release);
+        let builder = std::thread::spawn(move || {
+            b_ds.get_or_load("slow", || {
+                b_entered.store(true, Ordering::Release);
+                while !b_release.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(vec![42i64])
+            })
+            .unwrap()
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let token = Arc::new(AtomicBool::new(false));
+        let w_ds = Arc::clone(&ds);
+        let w_token = Arc::clone(&token);
+        let waiter = std::thread::spawn(move || {
+            let _scope = crate::text::cancellation::Scope::enter(w_token);
+            w_ds.get_or_load("slow", || Ok(vec![99i64]))
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        token.store(true, Ordering::Release);
+
+        // Waiter must exit promptly while the builder is still blocked.
+        let waiter_err = waiter
+            .join()
+            .unwrap()
+            .expect_err("cancelled waiter must fail");
+        assert!(!waiter_err.is_empty());
+        assert!(!release.load(Ordering::Acquire));
+
+        release.store(true, Ordering::Release);
+        assert_eq!(*builder.join().unwrap(), vec![42]);
     }
 }
