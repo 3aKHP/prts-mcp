@@ -14,7 +14,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::app::DataView;
+use crate::domain::view::DataView;
 use crate::text::sanitizer::strip_html_tags;
 
 use super::tree::ModeEntry;

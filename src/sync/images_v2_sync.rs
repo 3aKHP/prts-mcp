@@ -1,6 +1,8 @@
 //! v2 image synchronization with verified reuse and atomic generation activation.
 use super::{images_meta, transport::Transport};
 use crate::config::DataSource;
+use crate::contracts::images::INDEX_FILE;
+use crate::storage::generation::RELEASES_DIR;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -24,7 +26,7 @@ async fn read_index(
 ) -> Result<(Value, Index, ImagesIndex), String> {
     flat(tag)?;
     let tmp = root.join(".index.tmp");
-    fetch(t, &source.download_url(tag, "index.json"), &tmp).await?;
+    fetch(t, &source.download_url(tag, INDEX_FILE), &tmp).await?;
     let value: Value = serde_json::from_slice(&std::fs::read(&tmp).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let (index, view) = super::images_v2::parse(&value)?;
@@ -89,7 +91,7 @@ pub(super) async fn run_selected(
     super::source_guard::ensure_async(root, source).await?;
     let cleanup_root = root.to_owned();
     blocking(&lease, move || {
-        cleanup_staging(&cleanup_root.join(".releases"))?;
+        cleanup_staging(&cleanup_root.join(RELEASES_DIR))?;
         cleanup_old(&cleanup_root);
         Ok(())
     })
@@ -137,7 +139,7 @@ pub(super) async fn run_selected(
     let expected = Arc::new(expected);
     let prior = active
         .as_ref()
-        .and_then(|path| std::fs::read(path.join("index.json")).ok())
+        .and_then(|path| std::fs::read(path.join(INDEX_FILE)).ok())
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|value| super::images_v2::parse(&value).ok())
         .map(|(prior, _)| prior);
@@ -161,7 +163,7 @@ pub(super) async fn run_selected(
     if let Some(stop) = incremental_from.as_deref() {
         chain.walk(t, source, root, &index, Some(stop)).await?;
     }
-    let rel = root.join(".releases");
+    let rel = root.join(RELEASES_DIR);
     std::fs::create_dir_all(&rel).map_err(|e| e.to_string())?;
     let name = format!("v2-{}", super::primitives::random_suffix());
     let stage = rel.join(format!(".{name}.tmp"));
@@ -317,11 +319,8 @@ pub(super) async fn run_selected(
         let source = source.clone();
         let candidate = Arc::clone(&candidate);
         blocking(&lease, move || {
-            std::fs::write(
-                stage.join("index.json"),
-                serde_json::to_vec(&value).unwrap(),
-            )
-            .map_err(|e| e.to_string())?;
+            std::fs::write(stage.join(INDEX_FILE), serde_json::to_vec(&value).unwrap())
+                .map_err(|e| e.to_string())?;
             let mut meta = images_meta::generation_meta(
                 &index.baseline_version,
                 &index.current_version,
@@ -333,7 +332,7 @@ pub(super) async fn run_selected(
             std::fs::rename(&stage, rel.join(&name)).map_err(|e| e.to_string())?;
             candidate.lock().unwrap().0 = Some(rel.join(&name));
             let mut meta = meta;
-            meta["generation_root"] = json!(format!(".releases/{name}"));
+            meta["generation_root"] = json!(format!("{RELEASES_DIR}/{name}"));
             images_meta::save_meta(&root, &meta).map_err(|e| e.to_string())?;
             candidate.lock().unwrap().0 = None;
             // Keep failed-transfer cache for resume, release it only after activation.

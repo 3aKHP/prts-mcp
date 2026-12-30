@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::app::DataView;
 use crate::domain::stage::stages_map;
+use crate::domain::view::DataView;
 
 use super::super::{ModeEntryDetail, ModeLink, ModeLinkTarget, ModeNodeSummary};
 use super::categories::Mode;

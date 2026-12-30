@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::app::DataView;
 use crate::domain::operator::{character_for, resolve_char_id};
+use crate::domain::view::DataView;
 
 use super::super::{ModeEntryDetail, ModeLink, ModeLinkTarget, ModeNodeSummary};
 use super::categories::{append_field, yes_no, Bond};

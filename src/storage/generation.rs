@@ -6,6 +6,14 @@
 
 use std::path::{Path, PathBuf};
 
+pub(crate) const RELEASES_DIR: &str = ".releases";
+pub(crate) const GAMEDATA_PAIR_META: &str = ".gamedata_pair.json";
+pub(crate) const EXTRACT_META: &str = "extract_meta.json";
+
+pub(crate) fn extract_meta_path(root: &Path) -> PathBuf {
+    root.join("archives").join(EXTRACT_META)
+}
+
 /// `excelPath()`: `<root>/zh_CN/gamedata/excel`.
 pub fn excel_path_of(root: &Path) -> PathBuf {
     root.join("zh_CN").join("gamedata").join("excel")
@@ -21,10 +29,10 @@ pub fn gamedata_pair_path_for_read(gamedata_root: &Path, levels_root: &Path) -> 
     if gamedata_parent != levels_parent {
         return gamedata_parent.join(".gamedata_pair.invalid");
     }
-    gamedata_parent.join(".gamedata_pair.json")
+    gamedata_parent.join(GAMEDATA_PAIR_META)
 }
 
-fn parent_of(root: &Path) -> PathBuf {
+pub(crate) fn parent_of(root: &Path) -> PathBuf {
     let resolved = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
     resolved.parent().map(Path::to_path_buf).unwrap_or(resolved)
 }
@@ -32,7 +40,7 @@ fn parent_of(root: &Path) -> PathBuf {
 /// TS `activatedRoot`: resolve `archives/extract_meta.json → data_root` under
 /// `root`, with realpath containment. Any failure falls back to `root`.
 pub fn activated_root(root: &Path) -> PathBuf {
-    let meta_path = root.join("archives").join("extract_meta.json");
+    let meta_path = extract_meta_path(root);
     let Ok(text) = std::fs::read_to_string(&meta_path) else {
         return root.to_path_buf();
     };
@@ -78,7 +86,7 @@ pub fn activated_pair(gamedata_root: &Path, levels_root: &Path) -> Option<(PathB
 /// realpath(resolve(base, rel)) + containment: `rel` must stay inside the
 /// realpath of `base` and resolve to an existing path. Mirrors the
 /// `realpathSync` + `relative` checks in TS config/activation readers.
-fn resolve_inside(base: &Path, rel: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_inside(base: &Path, rel: &str) -> Option<PathBuf> {
     let base_real = std::fs::canonicalize(base).ok()?;
     let target_real = std::fs::canonicalize(base_real.join(rel)).ok()?;
     if !target_real.starts_with(&base_real) {

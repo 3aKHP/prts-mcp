@@ -19,5 +19,6 @@ pub mod skill;
 pub mod stage;
 pub mod stage_enemy;
 pub mod story;
+pub mod view;
 
 mod skill_data;

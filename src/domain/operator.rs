@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
-use crate::app::DataView;
 use crate::domain::messages;
+use crate::domain::view::DataView;
 use crate::storage::projection::Projection;
 use crate::storage::{DirectoryStore, JsonStore};
 use crate::text::sanitizer::strip_wikitext;

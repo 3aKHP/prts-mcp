@@ -7,9 +7,9 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::enemy_cache::EnemyDatabase;
-use crate::app::DataView;
 use crate::domain::enemy_db::DATABASE_PROJECTION;
 use crate::domain::messages;
+use crate::domain::view::DataView;
 use crate::storage::JsonStore;
 use crate::text::js_compat::compare_ids;
 

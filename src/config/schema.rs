@@ -1,5 +1,29 @@
 //! One schema for file parsing, editing, templates and configuration reports.
+use std::path;
 use toml_edit::{Item, Value};
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn valid_endpoint(path: &path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        path.to_str().is_some_and(|s| {
+            s.starts_with(r"\\.\pipe\prts-mcp-")
+                && !s[r"\\.\pipe\prts-mcp-".len()..].is_empty()
+                && !s[r"\\.\pipe\prts-mcp-".len()..].contains(['\\', '/', '\0'])
+        })
+    }
+    #[cfg(unix)]
+    {
+        path.is_absolute()
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -271,12 +295,9 @@ impl Field {
             crate::config::DataSource::parse(Some(&raw))?;
         }
         match self.key {
-            "PRTS_INSTANCE_NAME" if !crate::control::instances::valid_name(&raw) => {
-                return Err(invalid())
-            }
+            "PRTS_INSTANCE_NAME" if !valid_name(&raw) => return Err(invalid()),
             "PRTS_CONTROL_ENDPOINT"
-                if !raw.is_empty()
-                    && !crate::control::instances::valid_endpoint(std::path::Path::new(&raw)) =>
+                if !raw.is_empty() && !valid_endpoint(path::Path::new(&raw)) =>
             {
                 return Err(invalid())
             }

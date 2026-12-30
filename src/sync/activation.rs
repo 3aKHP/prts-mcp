@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use super::primitives::{atomic_write_json, mtime_ms, now_ms, prune_old_trees, random_suffix};
 use super::types::{ReleaseArchiveSpec, SyncError};
+use crate::storage::generation::{resolve_inside, EXTRACT_META, RELEASES_DIR};
 
 pub const ACTIVATION_LOCK_TIMEOUT_MS: u64 = 120_000;
 pub const ACTIVATION_LOCK_STALE_MS: u64 = 30 * 60_000;
@@ -211,7 +212,7 @@ pub fn archive_missing_files(spec: &ReleaseArchiveSpec, root: &Path) -> Vec<Stri
 }
 
 pub fn extract_meta_path(spec: &ReleaseArchiveSpec) -> PathBuf {
-    spec.archives_dir().join("extract_meta.json")
+    spec.archives_dir().join(EXTRACT_META)
 }
 
 pub struct ExtractMeta {
@@ -232,11 +233,7 @@ pub fn load_extract_meta(spec: &ReleaseArchiveSpec) -> Option<ExtractMeta> {
     if data_root.is_empty() {
         return None;
     }
-    let base = std::fs::canonicalize(&spec.local_root).ok()?;
-    let target = std::fs::canonicalize(base.join(data_root)).ok()?;
-    if !target.starts_with(&base) {
-        return None;
-    }
+    let target = resolve_inside(&spec.local_root, data_root)?;
     if !target.is_dir() {
         return None;
     }
@@ -266,14 +263,7 @@ pub fn save_extract_meta(
 fn pathdiff_lite(from: &Path, to: &Path) -> String {
     let from_abs = std::path::absolute(from).unwrap_or_else(|_| from.to_path_buf());
     let to_abs = std::path::absolute(to).unwrap_or_else(|_| to.to_path_buf());
-    if let Ok(rel) = to_abs.strip_prefix(&from_abs) {
-        let text = rel.to_string_lossy().replace('\\', "/");
-        if text.is_empty() {
-            return ".".to_string();
-        }
-        return text;
-    }
-    to_abs.to_string_lossy().replace('\\', "/")
+    super::primitives::relative_path(&from_abs, &to_abs)
 }
 
 /// Lexical containment used by the extract path: normalize `root.join(name)`
@@ -358,7 +348,7 @@ pub fn safe_extract_zip(zip_path: &Path, local_root: &Path) -> Result<(), SyncEr
 /// `releasesPath`: the `.releases` tree under `local_root` — rejects symlinks
 /// and anything that escapes the root.
 pub fn releases_path(spec: &ReleaseArchiveSpec) -> Result<PathBuf, SyncError> {
-    let releases = spec.local_root.join(".releases");
+    let releases = spec.local_root.join(RELEASES_DIR);
     match std::fs::symlink_metadata(&releases) {
         Ok(info) => {
             if info.file_type().is_symlink() {
@@ -395,8 +385,7 @@ pub fn stage_release_tree(
 ) -> Result<StagedTree, SyncError> {
     let releases = releases_path(spec)?;
     let release_key = {
-        use sha2::Digest;
-        let digest = format!("{:x}", sha2::Sha256::digest(commit_sha.as_bytes()));
+        let digest = crate::storage::digest::hash_bytes(commit_sha.as_bytes());
         digest[..16].to_string()
     };
     let generation = format!("{release_key}-{}", random_suffix());

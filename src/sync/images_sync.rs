@@ -8,6 +8,8 @@
 //! are fixed-width so lexicographic order is chronological (created_at is
 //! never trusted for chain order).
 
+use crate::contracts::images::INDEX_FILE;
+use crate::storage::generation::RELEASES_DIR;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -33,25 +35,7 @@ const DELTA_PREFIX: &str = "images-";
 const BASELINE_PREFIX: &str = "images-baseline-";
 const DELTA_ASSET_PREFIX: &str = "images-delta-";
 
-pub const DEFAULT_SHARD_KEYS: [&str; 4] = [
-    "chararts-large",
-    "chararts-preview",
-    "skinpack-large",
-    "skinpack-preview",
-];
-pub const ORIGINAL_SHARD_KEYS: [&str; 2] = ["chararts-original", "skinpack-original"];
-
-pub fn needed_shard_keys(include_original: bool) -> Vec<String> {
-    if include_original {
-        DEFAULT_SHARD_KEYS
-            .iter()
-            .chain(ORIGINAL_SHARD_KEYS.iter())
-            .map(|s| s.to_string())
-            .collect()
-    } else {
-        DEFAULT_SHARD_KEYS.iter().map(|s| s.to_string()).collect()
-    }
-}
+pub use crate::contracts::images::{needed_shard_keys, DEFAULT_SHARD_KEYS, ORIGINAL_SHARD_KEYS};
 
 fn images_tag_version(tag: &str) -> Option<String> {
     if let Some(rest) = tag.strip_prefix(BASELINE_PREFIX) {
@@ -150,7 +134,7 @@ fn offline_or_no_data(image_dir: &Path, error: &str) -> SyncResult {
 }
 
 async fn releases_dir(image_dir: &Path) -> Result<PathBuf, SyncError> {
-    let dir = image_dir.join(".releases");
+    let dir = image_dir.join(RELEASES_DIR);
     tokio::fs::create_dir_all(&dir).await?;
     Ok(dir)
 }
@@ -309,7 +293,7 @@ async fn sync_images_locked(
 
     // Tag differs (or first sync) → download index.json and rebuild.
     let mirrors = transport.mirrors();
-    let Some(index_url) = asset_url_with_mirrors(&delta_release, "index.json", &mirrors) else {
+    let Some(index_url) = asset_url_with_mirrors(&delta_release, INDEX_FILE, &mirrors) else {
         return offline_or_no_data(image_dir, "Failed to download index.json");
     };
     let rel_dir = match releases_dir(image_dir).await {
@@ -452,7 +436,7 @@ async fn sync_images_locked(
                 unreachable!("baseline_unchanged implies a prior generation");
             };
             copy_tree(prior, &staging).await?;
-            let _ = tokio::fs::remove_file(staging.join("index.json")).await;
+            let _ = tokio::fs::remove_file(staging.join(INDEX_FILE)).await;
             let _ = tokio::fs::remove_file(staging.join(IMAGES_META)).await;
         } else {
             let baseline_tag = format!("{BASELINE_PREFIX}{baseline_version}");
@@ -507,7 +491,7 @@ async fn sync_images_locked(
             .map_err(SyncError::Message)?;
 
         // Authoritative index.json bytes + generation meta.
-        tokio::fs::write(staging.join("index.json"), &index_bytes).await?;
+        tokio::fs::write(staging.join(INDEX_FILE), &index_bytes).await?;
         let gen_meta = generation_meta(&baseline_version, &current_version, shard_keys);
         save_meta(&staging, &gen_meta)?;
 

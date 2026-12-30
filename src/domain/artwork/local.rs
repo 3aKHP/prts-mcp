@@ -7,12 +7,13 @@ use serde_json::{json, Map, Value};
 use super::format::{
     artwork_list_item, build_artwork_label, normalized_artwork_form_name, render_list, CharSkins,
 };
-use crate::app::DataView;
 use crate::config::RuntimeConfig;
+use crate::contracts::images::{parse_index, ArtworkEntry, ImagesIndex, INDEX_FILE, VARIANT_ORDER};
 use crate::domain::operator;
+use crate::domain::view::DataView;
+use crate::storage::images::{active_generation, contained_path};
 use crate::storage::projection::Projection;
 use crate::storage::JsonStore;
-use crate::sync::images_meta::{active_generation, parse_index, ImagesIndex, VARIANT_ORDER};
 
 /// Forms that deliberately share the base character's display name.
 pub const ARTWORK_FORM_CHAR_IDS: [(&str, &str); 2] = [
@@ -116,7 +117,7 @@ pub fn get_char_skins(view: &DataView) -> std::sync::Arc<CharSkins> {
 fn verified_generation(config: &RuntimeConfig) -> Result<Option<PathBuf>, String> {
     let root = &config.images_path;
     let verify = || {
-        crate::sync::source_guard::verify(root, &config.data_source).map_err(|error| {
+        crate::storage::source_guard::verify(root, &config.data_source).map_err(|error| {
             crate::log_warn(&error);
             "本地立绘数据源与配置不一致，请使用独立数据目录。".to_string()
         })
@@ -131,20 +132,14 @@ fn verified_generation(config: &RuntimeConfig) -> Result<Option<PathBuf>, String
     Ok(contained_path(root, &generation))
 }
 
-fn contained_path(root: &Path, path: &Path) -> Option<PathBuf> {
-    let root = root.canonicalize().ok()?;
-    let path = path.canonicalize().ok()?;
-    path.starts_with(root).then_some(path)
-}
-
 fn load_index(gen_dir: &Path) -> Option<ImagesIndex> {
-    let index = contained_path(gen_dir, &gen_dir.join("index.json"))?;
+    let index = contained_path(gen_dir, &gen_dir.join(INDEX_FILE))?;
     let raw = std::fs::read_to_string(index).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
     parse_index(&value)
 }
 
-fn available_variants(entry: &crate::sync::images_meta::ArtworkEntry) -> Vec<&str> {
+fn available_variants(entry: &ArtworkEntry) -> Vec<&str> {
     let mut out = Vec::new();
     for v in VARIANT_ORDER {
         if entry.variants.contains_key(v) {
@@ -198,7 +193,7 @@ pub fn list_artworks_local(
         return ArtworkOutcome::Message(data_not_ready_message());
     };
 
-    let mut matched: Vec<(&String, &crate::sync::images_meta::ArtworkEntry)> = index
+    let mut matched: Vec<(&String, &ArtworkEntry)> = index
         .artworks
         .iter()
         .filter(|(sid, _)| char_id_of(sid) == char_id)

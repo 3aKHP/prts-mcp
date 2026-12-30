@@ -76,7 +76,11 @@ pub async fn sync_with_source(
         Prepared::Ready(updated) => return Ok(updated),
         Prepared::Download => (),
     };
-    let stage = io::Staging(root.join(format!(".stage-{}", uuid::Uuid::new_v4().simple())));
+    let stage = io::Staging(root.join(format!(
+        "{}{}",
+        io::STAGE_PREFIX,
+        uuid::Uuid::new_v4().simple()
+    )));
     std::fs::create_dir(&stage.0).map_err(|e| e.to_string())?;
     let compressed = stage.0.join("data.sqlite.gz");
     let url = discovery::asset_url_with_mirrors(&release, &manifest.asset, &mirrors)
@@ -124,7 +128,7 @@ fn prepare(
         Ok(pointer) => (pointer, false),
         Err(error) => {
             crate::log_warn(&format!("Repairing invalid SQLite pointer: {error}"));
-            let previous = std::fs::read_to_string(root.join("previous"))
+            let previous = std::fs::read_to_string(root.join(database::PREVIOUS))
                 .ok()
                 .and_then(|text| database::ActiveDatabase::parse(&text).ok());
             (previous, true)

@@ -2,12 +2,12 @@
 //!
 //! P2 splits the TS `config.ts ↔ activation.ts` cycle by construction:
 //! `RuntimeConfig` (startup, static) lives in config.rs; the dynamic
-//! generation-pointer resolution lives here as `DataState`/`DataView`. A
+//! generation-pointer resolution lives here in `DataState`. A
 //! tool call takes one `Arc<DataView>` snapshot and reads that generation
 //! for the whole call; sync publishes new pointers and later calls take the
 //! new snapshot while in-flight calls keep reading the retained old tree.
 
-use std::path::PathBuf;
+pub use crate::domain::view::DataView;
 use std::sync::{Arc, RwLock};
 
 use crate::config::{DataBackend, RuntimeConfig};
@@ -19,115 +19,14 @@ use crate::protocol::http::{self, Shared};
 use crate::protocol::session::SessionTable;
 use crate::protocol::stdio;
 
+use crate::storage::database;
 use crate::sync::jobs::Coordinator;
 use crate::sync::transport::ReqwestTransport;
 use crate::tools::{registry_for, AppHandle};
 
-/// The dynamic data view: what each dataset should actually read right now.
-/// `datasets` is the per-generation parsed-table cache (TS datasetAccess
-/// slots keyed by activation generation): swapping the view swaps the cache,
-/// releasing the old generation's parsed tables with the last reference.
-#[derive(Clone)]
-pub struct DataView {
-    pub excel_root: Option<PathBuf>,
-    pub levels_root: Option<PathBuf>,
-    pub story_zip: Option<PathBuf>,
-    pub(crate) excel_zip: Option<Arc<crate::storage::ZipDirectoryBackend>>,
-    pub(crate) levels_zip: Option<Arc<crate::storage::ZipDirectoryBackend>>,
-    pub datasets: Arc<crate::domain::datasets::Datasets>,
-    pub database: Option<Arc<crate::storage::sqlite::GameDb>>,
-}
-
-impl DataView {
-    fn unavailable() -> Self {
-        Self {
-            excel_root: None,
-            levels_root: None,
-            story_zip: None,
-            excel_zip: None,
-            levels_zip: None,
-            datasets: Arc::new(crate::domain::datasets::Datasets::new()),
-            database: None,
-        }
-    }
-
-    pub fn from_database(
-        db: Arc<crate::storage::sqlite::GameDb>,
-        excel: PathBuf,
-        levels: PathBuf,
-    ) -> Result<Self, String> {
-        let has = |key| db.metadata(key).map(|value| value.as_deref() == Some("1"));
-        Ok(Self {
-            excel_root: has("excel_available")?.then_some(excel),
-            levels_root: has("levels_available")?.then_some(levels),
-            story_zip: has("story_available")?.then(|| db.path.clone()),
-            excel_zip: None,
-            levels_zip: None,
-            datasets: Arc::new(crate::domain::datasets::Datasets::new()),
-            database: Some(db),
-        })
-    }
-
-    pub fn effective_backend(&self) -> &'static str {
-        if self.database.is_some() {
-            "sqlite"
-        } else if self.excel_root.is_some()
-            || self.levels_root.is_some()
-            || self.story_zip.is_some()
-        {
-            "json"
-        } else {
-            "unavailable"
-        }
-    }
-
-    pub fn database(&self) -> Option<Arc<crate::storage::sqlite::GameDb>> {
-        self.database.clone()
-    }
-
-    pub fn story_store(&self) -> Option<crate::storage::ZipStore> {
-        Some(match &self.database {
-            Some(db) => crate::storage::ZipStore::from_database(Arc::clone(db)),
-            None => crate::storage::ZipStore::new(self.story_zip.as_ref()?),
-        })
-    }
-
-    pub fn excel_store(&self) -> Option<crate::storage::DirectoryStore> {
-        let root = self.excel_root.clone()?;
-        Some(match (&self.database, &self.excel_zip) {
-            (Some(db), _) => {
-                crate::storage::DirectoryStore::database(root, Arc::clone(db), "excel")
-            }
-            (None, Some(zip)) => crate::storage::DirectoryStore::from_zip_backend(
-                root,
-                Arc::clone(zip),
-                "zh_CN/gamedata/excel/",
-            ),
-            (None, None) => crate::storage::DirectoryStore::new(root),
-        })
-    }
-
-    pub fn levels_store(&self) -> Option<crate::storage::DirectoryStore> {
-        let root = self.levels_root.as_ref()?;
-        Some(match (&self.database, &self.levels_zip) {
-            (Some(db), _) => crate::storage::DirectoryStore::database(
-                root.join("zh_CN/gamedata/levels"),
-                Arc::clone(db),
-                "levels",
-            ),
-            (None, Some(zip)) => crate::storage::DirectoryStore::from_zip_backend(
-                root.clone(),
-                Arc::clone(zip),
-                "zh_CN/gamedata/levels/",
-            ),
-            (None, None) => crate::storage::DirectoryStore::new(root.join("zh_CN/gamedata/levels")),
-        })
-    }
-}
-
 /// Resolve only database files: explicit path, active/previous cache, bundle.
 fn resolve_database_view(config: &RuntimeConfig) -> DataView {
-    let paths = crate::storage::database::candidates(
+    let paths = database::candidates(
         config.custom_database.as_deref(),
         &config.database_dir,
         config.bundle_root.as_deref(),
@@ -143,9 +42,9 @@ fn resolve_database_view(config: &RuntimeConfig) -> DataView {
             }
             continue;
         }
-        match crate::storage::database::open_ready(&candidate, config.validation_mode).and_then(
-            |db| DataView::from_database(db, config.excel_path.clone(), config.levels_path.clone()),
-        ) {
+        match database::open_ready(&candidate, config.validation_mode).and_then(|db| {
+            DataView::from_database(db, config.excel_path.clone(), config.levels_path.clone())
+        }) {
             Ok(view) => {
                 if config.custom_database.is_none()
                     && view.excel_root.is_none()
@@ -173,10 +72,10 @@ fn path_token(path: &std::path::Path) -> String {
 
 fn database_signature(config: &RuntimeConfig) -> String {
     let mut tokens = vec![
-        path_token(&config.database_dir.join("active")),
-        path_token(&config.database_dir.join("previous")),
+        path_token(&config.database_dir.join(database::ACTIVE)),
+        path_token(&config.database_dir.join(database::PREVIOUS)),
     ];
-    for path in crate::storage::database::candidates(
+    for path in database::candidates(
         config.custom_database.as_deref(),
         &config.database_dir,
         config.bundle_root.as_deref(),
@@ -299,7 +198,7 @@ pub enum HttpProfile {
 }
 
 pub struct App {
-    pub(crate) startup_context: Option<crate::cli::settings::Context>,
+    pub(crate) startup_context: Option<crate::config::settings::Context>,
     pub(crate) startup_report: Option<serde_json::Value>,
     pub config: Arc<RuntimeConfig>,
     pub data: Arc<DataState>,
@@ -347,7 +246,7 @@ impl App {
             let env = std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                 .collect();
-            crate::cli::report::configuration(
+            crate::config::report::configuration(
                 &self.config,
                 transport,
                 None,
@@ -367,7 +266,7 @@ impl App {
             crate::control::server::State::new(name, transport, report, self.data.clone());
         let context = self.startup_context.clone().unwrap_or_else(|| {
             let mut context =
-                crate::cli::settings::Context::capture(None, false, Default::default());
+                crate::config::settings::Context::capture(None, false, Default::default());
             context.set_profile(if transport == "stdio" {
                 "prts-mcp-ts-stdio"
             } else {
@@ -571,6 +470,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("prts-view-{name}-{}", std::process::id()));

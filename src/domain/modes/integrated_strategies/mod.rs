@@ -14,8 +14,8 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::app::DataView;
 use crate::domain::story::reader::story_zip_path;
+use crate::domain::view::DataView;
 use crate::storage::{JsonStore, ZipStore};
 use crate::text::sanitizer::strip_html_tags;
 

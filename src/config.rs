@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 pub mod data_source;
 pub mod network;
+pub(crate) mod report;
+pub(crate) mod schema;
+pub mod settings;
 pub mod sync;
 pub use data_source::DataSource;
 

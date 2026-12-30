@@ -5,13 +5,16 @@ pub mod database;
 pub(crate) mod frozen;
 pub mod generation;
 pub(crate) mod identity;
+pub(crate) mod images;
 pub(crate) mod inspection;
 pub(crate) mod json_view;
 mod objects;
 pub(crate) mod projection;
+pub(crate) mod source_guard;
 pub mod sqlite;
 mod store;
 pub(crate) mod validation;
+pub(crate) mod zip_validation;
 
 pub use generation::{activated_pair, activated_root, excel_path_of, gamedata_pair_path_for_read};
 pub use store::{

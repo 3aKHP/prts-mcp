@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::app::DataView;
 use crate::domain::messages;
 use crate::domain::operator::{character_table, charword_table, handbook_table, name_to_char_id};
+use crate::domain::view::DataView;
 use crate::text::sanitizer::strip_wikitext;
 
 struct OperatorSearchRecord {
