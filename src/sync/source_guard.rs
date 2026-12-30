@@ -67,9 +67,14 @@ pub fn ensure(root: &Path, source: &DataSource) -> Result<(), String> {
                 "custom source requires an empty directory or a matching source marker".into(),
             );
         }
-        // Never delete files in a directory we refused to adopt.
+        // Never delete files in a directory we refused to adopt; fail adoption
+        // if a recognized stale temp marker cannot be removed.
         for path in stale_markers {
-            let _ = fs::remove_file(path);
+            if let Err(err) = fs::remove_file(&path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("failed to remove stale source marker: {err}"));
+                }
+            }
         }
         atomic_write_json(
             &root.join(MARKER),

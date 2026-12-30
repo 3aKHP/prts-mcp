@@ -299,7 +299,7 @@ impl App {
     fn sync_coordinator(&self) -> std::io::Result<Arc<Coordinator>> {
         let transport = Arc::new(
             ReqwestTransport::with_network(
-                self.config.github_mirrors.clone(),
+                self.config.github_mirrors_raw.clone(),
                 self.config.github_token.clone(),
                 &self.config.network,
             )

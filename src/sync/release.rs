@@ -268,7 +268,14 @@ async fn prepare_zip_backup_async(local_zip: &Path) -> Result<Option<TempFileGua
             let dst = backup_path;
             let worker_state = std::sync::Arc::clone(&state);
             let copied = tokio::task::spawn_blocking(move || {
-                if let Err(err) = std::fs::copy(&src, &dst) {
+                let copy_result = (|| -> std::io::Result<()> {
+                    let mut src_file = std::fs::File::open(&src)?;
+                    let mut dst_file = std::fs::File::create(&dst)?;
+                    std::io::copy(&mut src_file, &mut dst_file)?;
+                    dst_file.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(err) = copy_result {
                     let _ = std::fs::remove_file(&dst);
                     return Err(SyncError::Io(err));
                 }

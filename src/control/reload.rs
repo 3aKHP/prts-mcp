@@ -118,7 +118,7 @@ impl Configuration {
         let mut report = json!({"schema_version":1,"revision":applied.revision,"restart_required":restart,"changes":changes,"applied":false});
         if expected.is_some() {
             let transport = ReqwestTransport::with_network(
-                candidate.config.github_mirrors.clone(),
+                candidate.config.github_mirrors_raw.clone(),
                 candidate.config.github_token.clone(),
                 &candidate.config.network,
             )?;
@@ -168,7 +168,7 @@ mod tests {
             let jobs = Coordinator::new(
                 config.clone(),
                 Arc::new(ReqwestTransport::new(
-                    config.github_mirrors.clone(),
+                    config.github_mirrors_raw.clone(),
                     config.github_token.clone(),
                 )),
             );

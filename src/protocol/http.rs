@@ -770,7 +770,8 @@ fn modern_routing_headers(
         };
         let value = first.to_str().map_err(|_| name)?.trim_matches([' ', '\t']);
         if values.next().is_some()
-            || (name != "mcp-name" && (value.is_empty() || value.contains(',')))
+            || (name == "mcp-protocol-version" && (value.is_empty() || value.contains(',')))
+            || (name == "mcp-method" && value.contains(','))
         {
             return Err(name);
         }
@@ -1914,6 +1915,29 @@ mod tests {
         let unsupported = post(&shared, post_headers(), &body).await;
         assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
         assert_eq!(read_json(unsupported).await["error"]["code"], -32022);
+
+        // Pre-2026 notifications preserve -32022 even when Mcp-Method is empty
+        // or disagrees, and supported modern requests with an empty Mcp-Method
+        // preserve structured error.data.mismatch matching SDK 2.0.0.
+        let mut legacy_notif_headers = post_headers();
+        legacy_notif_headers.insert("mcp-protocol-version", "2025-06-18".parse().unwrap());
+        legacy_notif_headers.insert("mcp-method", "".parse().unwrap());
+        body["params"]["_meta"][VERSION] = json!("2025-06-18");
+        let empty_method_legacy = post(&shared, legacy_notif_headers, &body).await;
+        assert_eq!(empty_method_legacy.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            read_json(empty_method_legacy).await["error"]["code"],
+            -32022
+        );
+
+        let mut empty_method_modern = post_headers();
+        empty_method_modern.insert("mcp-protocol-version", MODERN.parse().unwrap());
+        empty_method_modern.insert("mcp-method", "".parse().unwrap());
+        let modern_req_resp = post(&shared, empty_method_modern, &modern_list()).await;
+        assert_eq!(modern_req_resp.status(), StatusCode::BAD_REQUEST);
+        let modern_req_err = read_json(modern_req_resp).await;
+        assert_eq!(modern_req_err["error"]["code"], -32020);
+        assert_eq!(modern_req_err["error"]["data"]["mismatch"]["header"], "");
 
         // Pre-2026 notifications preserve -32022 even when Mcp-Method disagrees.
         let mut legacy_notif_headers = post_headers();

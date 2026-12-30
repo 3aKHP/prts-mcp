@@ -10,7 +10,7 @@ pub async fn sync(
 ) -> Result<(Value, i32), Failure> {
     crate::sync::once::validate(cfg, target)?;
     let transport = ReqwestTransport::with_network(
-        cfg.github_mirrors.clone(),
+        cfg.github_mirrors_raw.clone(),
         cfg.github_token.clone(),
         &cfg.network,
     )
@@ -53,7 +53,7 @@ pub async fn sync(
 pub async fn network(cfg: &RuntimeConfig) -> Result<Vec<Value>, String> {
     use crate::wiki::client::{ReqwestWikiTransport, WikiTransport};
     let t = ReqwestTransport::with_network(
-        cfg.github_mirrors.clone(),
+        cfg.github_mirrors_raw.clone(),
         cfg.github_token.clone(),
         &cfg.network,
     )?;
