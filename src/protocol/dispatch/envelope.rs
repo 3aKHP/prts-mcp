@@ -288,6 +288,28 @@ pub(crate) fn validate_jsonrpc_message_union(message: &Value) -> Result<(), Valu
     validate_modern_jsonrpc_shape(message)
 }
 
+/// SDK 2.0.0 `isInitializeRequest` (`InitializeRequestSchema`): requires
+/// `method == "initialize"`, a valid request `id`, and `params` containing
+/// string `protocolVersion`, valid `capabilities`, and valid `clientInfo`.
+pub(crate) fn is_valid_legacy_initialize(message: &Value) -> bool {
+    if jsonrpc::is_notification(message) || jsonrpc::method_of(message) != Some("initialize") {
+        return false;
+    }
+    if validate_modern_jsonrpc_shape(message).is_err() {
+        return false;
+    }
+    let Some(params) = message.get("params").and_then(Value::as_object) else {
+        return false;
+    };
+    params.get("protocolVersion").is_some_and(Value::is_string)
+        && params
+            .get("capabilities")
+            .is_some_and(|c| check_capabilities(c).is_ok())
+        && params
+            .get("clientInfo")
+            .is_some_and(|i| check_client_info(i).is_ok())
+}
+
 /// Top-level JSON-RPC object keys allowed by the pinned SDK's strict
 /// `JSONRPCRequestSchema` / `JSONRPCNotificationSchema` (extensions belong
 /// inside `params._meta`, not at the top level).

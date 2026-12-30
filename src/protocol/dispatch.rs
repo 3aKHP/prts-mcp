@@ -5,7 +5,8 @@ mod envelope;
 
 use envelope::validate_modern_envelope;
 pub(super) use envelope::{
-    is_valid_jsonrpc_response, validate_jsonrpc_message_union, validate_modern_jsonrpc_shape,
+    is_valid_jsonrpc_response, is_valid_legacy_initialize, validate_jsonrpc_message_union,
+    validate_modern_jsonrpc_shape,
 };
 use serde_json::{json, Value};
 
@@ -22,6 +23,10 @@ use crate::tools::{AppHandle, DispatchResult, ToolEntry};
 pub struct ConnectionState {
     pub legacy_initialized: bool,
     pub modern_established: bool,
+    /// True once a non-discovery modern request pins the stdio connection to
+    /// the modern codec; `server/discover` probes stay in the probe phase so
+    /// subsequent invalid/unsupported envelopes still surface `-32602`/`-32022`.
+    pub modern_pinned: bool,
 }
 
 /// What a processed message yields for the transport layer.
@@ -521,10 +526,12 @@ pub async fn handle_stdio_message(
     // stays pinned to the legacy codec and must not apply modern-only envelope
     // validation to subsequent messages carrying `_meta` protocol claims.
     if !state.legacy_initialized && jsonrpc::has_modern_envelope(message) {
-        // On an already pinned modern stdio connection, SDK 2.0.0 resolves the
-        // method before validating optional `_meta` fields so unsupported
-        // methods (such as `ping`) still return `-32601` instead of `-32602`.
-        if state.modern_established
+        // Once a non-discovery modern request has pinned the stdio connection,
+        // SDK 2.0.0 resolves the method before validating optional `_meta`
+        // fields so unsupported methods (such as `ping`) return `-32601`
+        // instead of `-32602`. During the `server/discover` probe phase, full
+        // envelope validation still runs first.
+        if state.modern_pinned
             && !jsonrpc::is_notification(message)
             && !matches!(
                 jsonrpc::method_of(message),
@@ -542,6 +549,9 @@ pub async fn handle_stdio_message(
             return (!jsonrpc::is_notification(message)).then_some(error);
         }
         state.modern_established = true;
+        if jsonrpc::method_of(message) != Some("server/discover") {
+            state.modern_pinned = true;
+        }
         let dispatched = handle_modern_message(message, channel, app, tools).await;
         return match dispatched.outcome {
             WireOutcome::Response(v) => Some(v),
@@ -955,6 +965,7 @@ mod tests {
         let mut state = ConnectionState {
             legacy_initialized: true,
             modern_established: false,
+            modern_pinned: false,
         };
         let malformed = json!({"jsonrpc":"2.0","method":"initialize","params":[]});
         let dispatched =
@@ -1044,5 +1055,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply["error"]["code"], -32601);
+
+        // Discovery alone keeps stdio in the probe phase: invalid or
+        // unsupported envelopes on a subsequent `ping` still return `-32602`
+        // and `-32022` instead of `-32601`.
+        let mut probe_state = ConnectionState::default();
+        let mut discover = request(json!({
+            ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+            ENVELOPE_CLIENT_CAPABILITIES: {}
+        }));
+        discover["method"] = json!("server/discover");
+        let discovered = handle_stdio_message(
+            &mut probe_state,
+            &discover,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(discovered.get("result").is_some());
+        assert!(probe_state.modern_established);
+        assert!(!probe_state.modern_pinned);
+
+        let mut missing_caps_ping = request(json!({
+            ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION
+        }));
+        missing_caps_ping["method"] = json!("ping");
+        let reply = handle_stdio_message(
+            &mut probe_state,
+            &missing_caps_ping,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+
+        let mut bad_rev_ping = request(json!({
+            ENVELOPE_PROTOCOL_VERSION: "1999-01-01",
+            ENVELOPE_CLIENT_CAPABILITIES: {}
+        }));
+        bad_rev_ping["method"] = json!("ping");
+        let reply = handle_stdio_message(
+            &mut probe_state,
+            &bad_rev_ping,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["error"]["code"], -32022);
     }
 }

@@ -1013,11 +1013,10 @@ async fn handle_legacy_post(
             return json_response(StatusCode::BAD_REQUEST, error);
         }
     }
-    // Only an initialize request carrying a valid `id` may open a fresh
-    // session; ID-less notifications or invalid-ID frames must never create
-    // orphan sessions.
-    let is_init =
-        jsonrpc::method_of(&body) == Some("initialize") && !jsonrpc::is_notification(&body);
+    // Only a schema-valid legacy `initialize` request (with valid `id` and
+    // `params.{protocolVersion,capabilities,clientInfo}`) may open a fresh
+    // session; partial/malformed initialize frames must never allocate sessions.
+    let is_init = dispatch::is_valid_legacy_initialize(&body);
     if let Some(session_id) = session_header {
         if let Some((state, channel)) = shared.sessions.touch(&session_id).await {
             // SDK 2.0.0 legacy session `validateProtocolVersion`: reject a
@@ -1185,7 +1184,7 @@ mod tests {
             ),
             (
                 post_headers(),
-                r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
                 StatusCode::OK,
             ),
         ] {
@@ -1426,7 +1425,16 @@ mod tests {
             let response = post(
                 &shared,
                 headers,
-                &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "t", "version": "1"}
+                    }
+                }),
             )
             .await;
             if allowed {
@@ -1714,7 +1722,16 @@ mod tests {
     #[tokio::test]
     async fn legacy_requests_ignore_modern_method_and_name_headers() {
         let shared = shared();
-        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}});
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"}
+            }
+        });
         for version in [None, Some("2025-03-26")] {
             let mut headers = post_headers();
             if let Some(version) = version {
@@ -2216,6 +2233,8 @@ mod tests {
             "method": "initialize",
             "params": {
                 "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"},
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2025-03-26"
                 }
@@ -2224,6 +2243,24 @@ mod tests {
         let response = post(&shared, headers, &init_with_legacy_meta).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().contains_key("mcp-session-id"));
+
+        // An `initialize` carrying only a partial modern `_meta` claim and
+        // missing legacy handshake fields must NOT allocate a session.
+        let before = shared.sessions.observations().await.len();
+        let partial_meta_init = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "initialize",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }
+        });
+        let response = post(&shared, post_headers(), &partial_meta_init).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32000);
+        assert_eq!(shared.sessions.observations().await.len(), before);
     }
 
     #[tokio::test]
