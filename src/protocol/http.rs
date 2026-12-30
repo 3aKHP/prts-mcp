@@ -781,7 +781,10 @@ async fn handle_post(
         .filter(|_| !any_envelope && !notifications_only)
     {
         for message in messages {
-            if let Err(error) = dispatch::validate_modern_jsonrpc_shape(message) {
+            if let Err(mut error) = dispatch::validate_modern_jsonrpc_shape(message) {
+                if body.is_array() {
+                    error["id"] = Value::Null;
+                }
                 return json_response(StatusCode::BAD_REQUEST, error);
             }
         }
@@ -1698,11 +1701,21 @@ mod tests {
         });
         let mut single_modern = post_headers();
         single_modern.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
-        let response = post(&shared, single_modern, &bad_meta).await;
+        let response = post(&shared, single_modern.clone(), &bad_meta).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let error = read_json(response).await;
         assert_eq!(error["error"]["code"], -32600);
         assert_eq!(error["id"], 7);
+
+        let batch_bad_meta = json!([
+            bad_meta,
+            {"jsonrpc":"2.0","id":9,"method":"tools/list"}
+        ]);
+        let response = post(&shared, single_modern, &batch_bad_meta).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["id"], Value::Null);
     }
 
     #[tokio::test]

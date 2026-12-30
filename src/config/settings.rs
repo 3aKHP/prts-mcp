@@ -153,7 +153,7 @@ impl Context {
                 Some(value) => {
                     env.insert(k, value);
                 }
-                None if matches!(k.as_str(), "GITHUB_MIRRORS" | "PRTS_INSTANCE_NAME") => {
+                None if is_strict_management_env_key(&k) => {
                     non_utf8_management_env.push(k);
                 }
                 None => {}
@@ -186,6 +186,12 @@ impl Context {
 
     pub fn read(&self) -> Result<Settings, String> {
         self.resolve(self.file_values()?)
+    }
+
+    pub(crate) fn has_non_utf8_mirrors_env(&self) -> bool {
+        self.non_utf8_management_env
+            .iter()
+            .any(|k| is_mirrors_env_key(k))
     }
 
     /// Validate the same file snapshot we resolve, including masked mirrors.
@@ -293,4 +299,20 @@ pub(crate) fn load_context(
         })
         .transpose()?;
     Ok(Context::capture(path, explicit, overrides.clone()))
+}
+
+fn env_key_matches(actual: &str, canonical: &str) -> bool {
+    if cfg!(windows) {
+        actual.eq_ignore_ascii_case(canonical)
+    } else {
+        actual == canonical
+    }
+}
+
+fn is_mirrors_env_key(key: &str) -> bool {
+    env_key_matches(key, "GITHUB_MIRRORS")
+}
+
+fn is_strict_management_env_key(key: &str) -> bool {
+    is_mirrors_env_key(key) || env_key_matches(key, "PRTS_INSTANCE_NAME")
 }
