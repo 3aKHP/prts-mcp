@@ -1,12 +1,15 @@
 //! Shared message router: one code path serves HTTP (both eras) and stdio,
 //! parameterized by per-connection/session state and the resolved channel.
 
+mod envelope;
+
+use envelope::validate_modern_envelope;
 use serde_json::{json, Value};
 
 use super::jsonrpc;
 use super::{
-    ENVELOPE_CLIENT_CAPABILITIES, ENVELOPE_CLIENT_INFO, ENVELOPE_PROTOCOL_VERSION,
-    LEGACY_FALLBACK_VERSION, LEGACY_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSION,
+    ENVELOPE_CLIENT_CAPABILITIES, ENVELOPE_PROTOCOL_VERSION, LEGACY_FALLBACK_VERSION,
+    LEGACY_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSION,
 };
 use crate::tools::output::OutputChannel;
 use crate::tools::{AppHandle, DispatchResult, ToolEntry};
@@ -258,64 +261,6 @@ async fn handle_legacy_message(
 pub(super) const REQUIRED_META: [&str; 2] =
     [ENVELOPE_PROTOCOL_VERSION, ENVELOPE_CLIENT_CAPABILITIES];
 
-/// Missing keys take precedence over type errors, regardless of insertion
-/// order. clientInfo is optional in the frozen 2026 request schema.
-fn validate_modern_envelope(message: &Value) -> Result<&str, Value> {
-    let invalid = |key: &str, problem: &str| {
-        jsonrpc::error(
-            jsonrpc::request_id(message),
-            -32602,
-            &format!("Invalid _meta envelope for protocol revision {MODERN_PROTOCOL_VERSION}: {key}: {problem}"),
-            Some(json!({ "envelope": { "key": key, "problem": problem } })),
-        )
-    };
-    let wrong_type = |key: &str, expected: &str, value: Option<&Value>| {
-        invalid(
-            key,
-            &format!(
-                "Invalid input: expected {expected}, received {}",
-                js_received(value)
-            ),
-        )
-    };
-    let meta = message.pointer("/params/_meta");
-    let Some(meta) = meta.and_then(Value::as_object) else {
-        return Err(wrong_type("_meta", "object", meta));
-    };
-    for key in REQUIRED_META {
-        if !meta.contains_key(key) {
-            return Err(invalid(key, "missing"));
-        }
-    }
-    let version = meta.get(ENVELOPE_PROTOCOL_VERSION);
-    let Some(version) = version.and_then(Value::as_str) else {
-        return Err(wrong_type(ENVELOPE_PROTOCOL_VERSION, "string", version));
-    };
-    if let Some(info) = meta.get(ENVELOPE_CLIENT_INFO) {
-        if !info.is_object() {
-            return Err(wrong_type(ENVELOPE_CLIENT_INFO, "object", Some(info)));
-        }
-        for key in ["name", "version"] {
-            if !info.get(key).is_some_and(Value::is_string) {
-                return Err(wrong_type(
-                    &format!("{ENVELOPE_CLIENT_INFO}.{key}"),
-                    "string",
-                    info.get(key),
-                ));
-            }
-        }
-    }
-    let capabilities = &meta[ENVELOPE_CLIENT_CAPABILITIES];
-    if !capabilities.is_object() {
-        return Err(wrong_type(
-            ENVELOPE_CLIENT_CAPABILITIES,
-            "object",
-            Some(capabilities),
-        ));
-    }
-    Ok(version)
-}
-
 fn unsupported_version(message: &Value, version: &str) -> Value {
     jsonrpc::error(
         jsonrpc::request_id(message),
@@ -332,20 +277,29 @@ pub(super) struct ModernHeaders<'a> {
     pub name: Option<&'a str>,
 }
 
-fn validate_modern_request(
+/// Only notification methods use the lighter HTTP metadata contract.
+/// Missing an id must never exempt tools/call from request validation.
+pub(super) fn is_http_notification(message: &Value) -> bool {
+    jsonrpc::is_notification(message)
+        && jsonrpc::method_of(message).is_some_and(|method| method.starts_with("notifications/"))
+}
+
+fn header_mismatch(message: &Value, header: &str, body: String) -> Value {
+    jsonrpc::error(
+        jsonrpc::request_id(message),
+        -32020,
+        &format!("Bad Request: the request headers and body disagree: {body}"),
+        Some(json!({"mismatch": {"header":header,"body":body}})),
+    )
+}
+
+fn validate_modern_routing(
     message: &Value,
+    version: &str,
     headers: Option<&ModernHeaders<'_>>,
 ) -> Result<(), Value> {
-    let version = validate_modern_envelope(message)?;
     let method = jsonrpc::method_of(message).unwrap_or("");
-    let mismatch = |header: &str, body: String| {
-        jsonrpc::error(
-            jsonrpc::request_id(message),
-            -32020,
-            &format!("Bad Request: the request headers and body disagree: {body}"),
-            Some(json!({"mismatch": {"header":header,"body":body}})),
-        )
-    };
+    let mismatch = |header: &str, body: String| header_mismatch(message, header, body);
     if let Some(header) = headers.and_then(|h| h.version).filter(|&v| v != version) {
         return Err(mismatch(header, format!("the body envelope names protocol version {version} but the MCP-Protocol-Version header names {header}")));
     }
@@ -358,9 +312,20 @@ fn validate_modern_request(
     if version != MODERN_PROTOCOL_VERSION {
         return Err(unsupported_version(message, version));
     }
+    Ok(())
+}
+
+fn validate_modern_request(
+    message: &Value,
+    headers: Option<&ModernHeaders<'_>>,
+) -> Result<(), Value> {
+    let version = validate_modern_envelope(message)?;
+    validate_modern_routing(message, version, headers)?;
+    let method = jsonrpc::method_of(message).unwrap_or("");
     let Some(headers) = headers.filter(|_| !jsonrpc::is_notification(message)) else {
         return Ok(());
     };
+    let mismatch = |header: &str, body: String| header_mismatch(message, header, body);
     if headers.method.is_none() {
         return Err(mismatch(
             "(missing)",
@@ -521,7 +486,13 @@ pub(super) async fn handle_http_modern_with_headers(
     tools: &[ToolEntry],
     headers: Option<&ModernHeaders<'_>>,
 ) -> Dispatched {
-    if let Err(error) = validate_modern_request(message, headers) {
+    let validation = if is_http_notification(message) {
+        envelope::notification_version(message, headers.and_then(|h| h.version))
+            .and_then(|version| validate_modern_routing(message, version, headers))
+    } else {
+        validate_modern_request(message, headers)
+    };
+    if let Err(error) = validation {
         return Dispatched {
             outcome: WireOutcome::Response(error),
             status_hint: StatusHint::BadRequest,
@@ -533,6 +504,7 @@ pub(super) async fn handle_http_modern_with_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ENVELOPE_CLIENT_INFO;
 
     fn request(meta: Value) -> Value {
         json!({"jsonrpc":"2.0", "id":7, "method":"tools/list", "params":{"_meta":meta}})
@@ -580,10 +552,107 @@ mod tests {
         }
     }
 
+    #[test]
+    fn modern_request_checks_known_metadata_but_allows_extensions() {
+        let valid = json!({
+            ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+            ENVELOPE_CLIENT_INFO: {"name":"test","version":"1","icons":[{"src":"icon","sizes":["32x32"],"theme":"dark"}]},
+            ENVELOPE_CLIENT_CAPABILITIES: {
+                "experimental":{"x":{"option":true}}, "sampling":{"tools":{}, "context":{}},
+                "elicitation":{"form":{"applyDefaults":false},"url":{}},
+                "roots":{"listChanged":true}, "extensions":{"example":{}}, "future":null
+            },
+            "io.modelcontextprotocol/logLevel":"notice", "progressToken":9007199254740991_i64, "custom":true
+        });
+        assert!(validate_modern_envelope(&request(valid.clone())).is_ok());
+        for (field, value, suffix) in [
+            (
+                ENVELOPE_CLIENT_CAPABILITIES,
+                json!({"experimental":{"x":1}}),
+                ".experimental.x",
+            ),
+            (
+                ENVELOPE_CLIENT_CAPABILITIES,
+                json!({"sampling":{"context":false}}),
+                ".sampling.context",
+            ),
+            (
+                ENVELOPE_CLIENT_CAPABILITIES,
+                json!({"sampling":{"tools":null}}),
+                ".sampling.tools",
+            ),
+            (
+                ENVELOPE_CLIENT_CAPABILITIES,
+                json!({"elicitation":{"url":[]}}),
+                ".elicitation.url",
+            ),
+            (
+                ENVELOPE_CLIENT_CAPABILITIES,
+                json!({"elicitation":{"form":{"applyDefaults":1}}}),
+                ".elicitation.form.applyDefaults",
+            ),
+            (
+                ENVELOPE_CLIENT_CAPABILITIES,
+                json!({"roots":null}),
+                ".roots",
+            ),
+            (
+                ENVELOPE_CLIENT_CAPABILITIES,
+                json!({"extensions":{"x":false}}),
+                ".extensions.x",
+            ),
+            (
+                ENVELOPE_CLIENT_INFO,
+                json!({"name":"test","version":"1","icons":[{"src":"x","sizes":[false]}]}),
+                ".icons.0.sizes.0",
+            ),
+            (
+                ENVELOPE_CLIENT_INFO,
+                json!({"name":"test","version":"1","websiteUrl":false}),
+                ".websiteUrl",
+            ),
+            ("io.modelcontextprotocol/logLevel", json!("verbose"), ""),
+            ("progressToken", json!(false), ""),
+            ("progressToken", json!(0.5), ""),
+            ("progressToken", json!(9007199254740992_i64), ""),
+        ] {
+            let mut meta = valid.clone();
+            meta[field] = value;
+            let error = validate_modern_envelope(&request(meta)).unwrap_err();
+            assert_eq!(error["error"]["code"], -32602);
+            assert_eq!(
+                error["error"]["data"]["envelope"]["key"],
+                format!("{field}{suffix}")
+            );
+        }
+    }
+
     #[tokio::test]
     async fn malformed_opening_requests_do_not_establish_modern_stdio() {
         let app = AppHandle::from_config(&crate::config::RuntimeConfig::from_lookup(|_| None));
         let mut state = ConnectionState::default();
+        let invalid_roots = request(json!({
+            ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+            ENVELOPE_CLIENT_CAPABILITIES: {"roots":{"listChanged":"yes"}}
+        }));
+        let reply = handle_stdio_message(
+            &mut state,
+            &invalid_roots,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+        assert_eq!(
+            reply["error"]["data"]["envelope"],
+            json!({
+                "key":"io.modelcontextprotocol/clientCapabilities.roots.listChanged",
+                "problem":"Invalid input: expected boolean, received string"
+            })
+        );
+        assert!(!state.modern_established);
         for value in [
             json!(null),
             json!([]),

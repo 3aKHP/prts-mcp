@@ -17,7 +17,9 @@ fn marker_temp(name: &str) -> bool {
     name.strip_prefix(MARKER)
         .or_else(|| name.strip_prefix('.')?.strip_prefix(MARKER))
         .and_then(|suffix| suffix.strip_prefix('.')?.strip_suffix(".tmp"))
-        .is_some_and(|id| !id.is_empty() && !id.contains('.'))
+        .is_some_and(|id| {
+            id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 /// Bind empty custom-source directories; never adopt existing unmarked data.
@@ -161,13 +163,14 @@ mod tests {
         let root = dir.path();
         let source = DataSource::parse(Some("a/data")).unwrap();
         for prefix in ["", "."] {
-            fs::write(root.join(format!("{prefix}{MARKER}.stale.tmp")), b"{").unwrap();
+            let id = uuid::Uuid::new_v4().simple();
+            fs::write(root.join(format!("{prefix}{MARKER}.{id}.tmp")), b"{").unwrap();
         }
         let other = root.join("other.tmp");
         fs::write(&other, b"data").unwrap();
         assert!(ensure(root, &source).is_err());
         fs::remove_file(other).unwrap();
-        let subdir = root.join(format!(".{MARKER}.data.tmp"));
+        let subdir = root.join(format!(".{MARKER}.{}.tmp", uuid::Uuid::new_v4().simple()));
         fs::create_dir(&subdir).unwrap();
         assert!(ensure(root, &source).is_err());
         fs::remove_dir(subdir).unwrap();
@@ -176,6 +179,29 @@ mod tests {
         fs::remove_file(root.join(MARKER)).unwrap();
         ensure(root, &source).unwrap();
         verify(root, &source).unwrap();
+    }
+
+    #[test]
+    fn marker_lookalikes_prevent_unmarked_directory_adoption() {
+        let dir = Temp::new();
+        let root = dir.path();
+        let source = DataSource::parse(Some("a/data")).unwrap();
+        for id in [
+            "backup".to_owned(),
+            "a".repeat(31),
+            "a".repeat(33),
+            "A".repeat(32),
+            "g".repeat(32),
+        ] {
+            for prefix in ["", "."] {
+                let file = root.join(format!("{prefix}{MARKER}.{id}.tmp"));
+                fs::write(&file, b"backup").unwrap();
+                assert!(ensure(root, &source).is_err());
+                assert!(!root.join(MARKER).exists());
+                assert_eq!(fs::read(&file).unwrap(), b"backup");
+                fs::remove_file(file).unwrap();
+            }
+        }
     }
 
     #[test]

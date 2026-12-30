@@ -762,7 +762,14 @@ async fn handle_post(
     // The frozen SDK classifies revisions before 2026-07-28 as legacy,
     // including clients that send MCP-Protocol-Version on every request.
     // Mcp-Method alone does not claim a modern protocol revision.
-    if any_envelope {
+    let modern_version = routing
+        .version
+        .filter(|&v| v >= super::MODERN_PROTOCOL_VERSION);
+    if any_envelope
+        || (modern_version.is_some()
+            && !messages.is_empty()
+            && messages.iter().all(dispatch::is_http_notification))
+    {
         // Only batches with no routing headers retain headerless dispatch.
         let headerless_batch = body.is_array()
             && routing.version.is_none()
@@ -772,10 +779,7 @@ async fn handle_post(
         let channel = resolve_channel(&query, &headers, shared.env_channel);
         return handle_modern(shared, &body, channel, modern_headers).await;
     }
-    if let Some(version) = routing
-        .version
-        .filter(|&v| v >= super::MODERN_PROTOCOL_VERSION)
-    {
+    if let Some(version) = modern_version {
         // A modern revision cannot fall back to legacy. Distinguish a missing
         // metadata object from an object missing specific reserved fields.
         let missing = match body.pointer("/params/_meta").and_then(Value::as_object) {
@@ -1478,6 +1482,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn modern_http_notifications_check_routing_without_request_metadata() {
+        use crate::protocol::{
+            ENVELOPE_CLIENT_CAPABILITIES as CAPS, ENVELOPE_CLIENT_INFO as INFO,
+            ENVELOPE_PROTOCOL_VERSION as VERSION, MODERN_PROTOCOL_VERSION as MODERN,
+        };
+
+        let shared = shared();
+        let mut headers = post_headers();
+        headers.insert("mcp-protocol-version", MODERN.parse().unwrap());
+        let mut body =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}});
+        // The HTTP header can supply a notification's revision by itself.
+        assert_eq!(
+            post(&shared, headers.clone(), &body).await.status(),
+            StatusCode::ACCEPTED
+        );
+        for meta in [
+            json!({VERSION:MODERN}),
+            json!({VERSION:MODERN,CAPS:null,INFO:false}),
+        ] {
+            body["params"]["_meta"] = meta;
+            for routing in [post_headers(), headers.clone()] {
+                let response = post(&shared, routing, &body).await;
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+            }
+        }
+
+        for (version, method, expected) in [
+            (json!(MODERN), "notifications/progress", -32020),
+            (json!("2025-03-26"), "notifications/cancelled", -32020),
+            (json!(42), "notifications/cancelled", -32602),
+        ] {
+            headers.insert("mcp-method", method.parse().unwrap());
+            body["params"]["_meta"][VERSION] = version;
+            let response = post(&shared, headers.clone(), &body).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(read_json(response).await["error"]["code"], expected);
+        }
+        body["params"]["_meta"][VERSION] = json!("2099-01-01");
+        let unsupported = post(&shared, post_headers(), &body).await;
+        assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(unsupported).await["error"]["code"], -32022);
+
+        body["params"]["_meta"] = json!({VERSION:MODERN});
+        body["id"] = json!(1);
+        let request = post(&shared, headers, &body).await;
+        assert_eq!(request.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            read_json(request).await["error"]["data"]["envelope"]["key"],
+            CAPS
+        );
+    }
+
+    #[tokio::test]
     async fn idless_modern_tool_call_never_dispatches() {
         let mut shared = shared();
         Arc::get_mut(&mut shared).unwrap().tools = Arc::new(vec![ToolEntry {
@@ -1500,6 +1558,13 @@ mod tests {
             let response = post(&shared, headers.clone(), &body).await;
             assert_eq!(response.status(), StatusCode::ACCEPTED);
         }
+        body["params"]["_meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove(crate::protocol::ENVELOPE_CLIENT_CAPABILITIES);
+        let response = post(&shared, headers, &body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32602);
     }
 
     #[tokio::test]

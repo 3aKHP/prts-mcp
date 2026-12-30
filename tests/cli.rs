@@ -131,6 +131,40 @@ fn edits_can_repair_a_bad_field_but_reject_other_invalid_content() {
     }
 }
 #[test]
+fn edits_reject_invalid_mirrors_until_the_file_is_repaired() {
+    let f = Fixture::new();
+    let path = f.0.join("repair.toml");
+    let original =
+        "schema_version=1\n[runtime]\nPORT=3000\nGITHUB_MIRRORS='http://bad.example/private'\n";
+    fs::write(&path, original).unwrap();
+    let edit = |args: &[&str]| {
+        f.command()
+            .arg("--config")
+            .arg(&path)
+            .env("GITHUB_MIRRORS", "https://override.example")
+            .arg("config")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [&["set", "PORT", "3100"][..], &["unset", "PORT"]] {
+        let output = edit(args);
+        assert_eq!(output.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("GITHUB_MIRRORS"));
+        assert!(!error.contains("bad.example") && !error.contains("private"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+    assert!(edit(&["set", "GITHUB_MIRRORS", "https://fixed.example"])
+        .status
+        .success());
+    let repaired = fs::read_to_string(&path).unwrap();
+    assert!(repaired.contains("https://fixed.example") && !repaired.contains("private"));
+    assert!(edit(&["set", "PORT", "3100"]).status.success());
+    assert!(edit(&["unset", "PORT"]).status.success());
+}
+
+#[test]
 fn explicit_missing_config_fails_even_with_equals_syntax() {
     let f = Fixture::new();
     let o = f

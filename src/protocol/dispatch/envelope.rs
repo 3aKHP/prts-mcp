@@ -1,0 +1,266 @@
+//! Reserved request metadata in the frozen 2026-07-28 SDK. Unknown fields
+//! are extensions. Missing required keys precede errors in present fields.
+
+use super::{js_received, jsonrpc, REQUIRED_META};
+use crate::protocol::{
+    ENVELOPE_CLIENT_CAPABILITIES as CAPS, ENVELOPE_CLIENT_INFO as INFO,
+    ENVELOPE_PROTOCOL_VERSION as VERSION, MODERN_PROTOCOL_VERSION,
+};
+use serde_json::{json, Value};
+
+const LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
+
+struct Issue {
+    key: String,
+    problem: String,
+}
+
+impl Issue {
+    fn new(key: &str, problem: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            problem: problem.into(),
+        }
+    }
+
+    fn wrong_type(key: &str, expected: &str, value: Option<&Value>) -> Self {
+        Self::new(
+            key,
+            format!(
+                "Invalid input: expected {expected}, received {}",
+                js_received(value)
+            ),
+        )
+    }
+
+    fn response(self, message: &Value) -> Value {
+        let Self { key, problem } = self;
+        jsonrpc::error(
+            jsonrpc::request_id(message),
+            -32602,
+            &format!("Invalid _meta envelope for protocol revision {MODERN_PROTOCOL_VERSION}: {key}: {problem}"),
+            Some(json!({ "envelope": { "key": key, "problem": problem } })),
+        )
+    }
+}
+
+fn string_field(parent: &Value, path: &str, key: &str, required: bool) -> Result<(), Issue> {
+    let value = parent.get(key);
+    if (required || value.is_some()) && !value.is_some_and(Value::is_string) {
+        return Err(Issue::wrong_type(&format!("{path}.{key}"), "string", value));
+    }
+    Ok(())
+}
+
+fn check_choice(value: &Value, path: &str, choices: &[&str]) -> Result<(), Issue> {
+    if !value.as_str().is_some_and(|s| choices.contains(&s)) {
+        return Err(Issue::new(
+            path,
+            format!(
+                r#"Invalid option: expected one of "{}""#,
+                choices.join(r#""|""#)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_icon(icon: &Value, index: usize) -> Result<(), Issue> {
+    let path = format!("{INFO}.icons.{index}");
+    if !icon.is_object() {
+        return Err(Issue::wrong_type(&path, "object", Some(icon)));
+    }
+    string_field(icon, &path, "src", true)?;
+    string_field(icon, &path, "mimeType", false)?;
+    if let Some(sizes) = icon.get("sizes") {
+        let sizes = sizes
+            .as_array()
+            .ok_or_else(|| Issue::wrong_type(&format!("{path}.sizes"), "array", Some(sizes)))?;
+        for (i, size) in sizes.iter().enumerate() {
+            if !size.is_string() {
+                return Err(Issue::wrong_type(
+                    &format!("{path}.sizes.{i}"),
+                    "string",
+                    Some(size),
+                ));
+            }
+        }
+    }
+    if let Some(theme) = icon.get("theme") {
+        check_choice(theme, &format!("{path}.theme"), &["light", "dark"])?;
+    }
+    Ok(())
+}
+
+fn check_client_info(info: &Value) -> Result<(), Issue> {
+    if !info.is_object() {
+        return Err(Issue::wrong_type(INFO, "object", Some(info)));
+    }
+    string_field(info, INFO, "name", true)?;
+    string_field(info, INFO, "title", false)?;
+    if let Some(icons) = info.get("icons") {
+        let icons = icons
+            .as_array()
+            .ok_or_else(|| Issue::wrong_type(&format!("{INFO}.icons"), "array", Some(icons)))?;
+        for (i, icon) in icons.iter().enumerate() {
+            check_icon(icon, i)?;
+        }
+    }
+    string_field(info, INFO, "version", true)?;
+    string_field(info, INFO, "websiteUrl", false)?;
+    string_field(info, INFO, "description", false)
+}
+
+// The SDK distinguishes object schemas from string-keyed records in errors.
+fn capability_object<'a>(
+    value: Option<&'a Value>,
+    path: &str,
+    expected: &str,
+) -> Result<Option<&'a Value>, Issue> {
+    if value.is_some_and(|v| !v.is_object()) {
+        return Err(Issue::wrong_type(
+            &format!("{CAPS}.{path}"),
+            expected,
+            value,
+        ));
+    }
+    Ok(value)
+}
+
+fn check_record_map(caps: &Value, key: &str) -> Result<(), Issue> {
+    if let Some(value) = caps.get(key) {
+        let entries = value
+            .as_object()
+            .ok_or_else(|| Issue::wrong_type(&format!("{CAPS}.{key}"), "record", Some(value)))?;
+        for (name, entry) in entries {
+            if !entry.is_object() {
+                return Err(Issue::wrong_type(
+                    &format!("{CAPS}.{key}.{name}"),
+                    "record",
+                    Some(entry),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_capabilities(caps: &Value) -> Result<(), Issue> {
+    if !caps.is_object() {
+        return Err(Issue::wrong_type(CAPS, "object", Some(caps)));
+    }
+    check_record_map(caps, "experimental")?;
+    if let Some(sampling) = capability_object(caps.get("sampling"), "sampling", "object")? {
+        capability_object(sampling.get("context"), "sampling.context", "record")?;
+        capability_object(sampling.get("tools"), "sampling.tools", "record")?;
+    }
+    if let Some(elicitation) = capability_object(caps.get("elicitation"), "elicitation", "object")?
+    {
+        if let Some(form) =
+            capability_object(elicitation.get("form"), "elicitation.form", "object")?
+        {
+            check_bool(form, "applyDefaults", "elicitation.form")?;
+        }
+        capability_object(elicitation.get("url"), "elicitation.url", "record")?;
+    }
+    if let Some(roots) = capability_object(caps.get("roots"), "roots", "object")? {
+        check_bool(roots, "listChanged", "roots")?;
+    }
+    check_record_map(caps, "extensions")
+}
+
+fn check_bool(parent: &Value, key: &str, path: &str) -> Result<(), Issue> {
+    if let Some(value) = parent.get(key).filter(|v| !v.is_boolean()) {
+        return Err(Issue::wrong_type(
+            &format!("{CAPS}.{path}.{key}"),
+            "boolean",
+            Some(value),
+        ));
+    }
+    Ok(())
+}
+
+fn check_progress_token(token: &Value) -> Result<(), Issue> {
+    if token.is_string() {
+        return Ok(());
+    }
+    // z.number().int() accepts only JavaScript safe integers.
+    let Some(n) = token.as_f64().filter(|n| n.fract() == 0.0) else {
+        return Err(Issue::new("progressToken", "Invalid input"));
+    };
+    if n > 9_007_199_254_740_991.0 {
+        return Err(Issue::new(
+            "progressToken",
+            "Too big: expected int to be <=9007199254740991",
+        ));
+    }
+    if n < -9_007_199_254_740_991.0 {
+        return Err(Issue::new(
+            "progressToken",
+            "Too small: expected int to be >=-9007199254740991",
+        ));
+    }
+    Ok(())
+}
+
+fn request_version(meta: Option<&Value>) -> Result<&str, Issue> {
+    let Some(fields) = meta.and_then(Value::as_object) else {
+        return Err(Issue::wrong_type("_meta", "object", meta));
+    };
+    for key in REQUIRED_META {
+        if !fields.contains_key(key) {
+            return Err(Issue::new(key, "missing"));
+        }
+    }
+    if let Some(token) = fields.get("progressToken") {
+        check_progress_token(token)?;
+    }
+    let version = version_string(&fields[VERSION])?;
+    if let Some(info) = fields.get(INFO) {
+        check_client_info(info)?;
+    }
+    check_capabilities(&fields[CAPS])?;
+    if let Some(level) = fields.get(LOG_LEVEL) {
+        check_choice(
+            level,
+            LOG_LEVEL,
+            &[
+                "debug",
+                "info",
+                "notice",
+                "warning",
+                "error",
+                "critical",
+                "alert",
+                "emergency",
+            ],
+        )?;
+    }
+    Ok(version)
+}
+
+fn version_string(value: &Value) -> Result<&str, Issue> {
+    value
+        .as_str()
+        .ok_or_else(|| Issue::wrong_type(VERSION, "string", Some(value)))
+}
+
+pub(super) fn validate_modern_envelope(message: &Value) -> Result<&str, Value> {
+    request_version(message.pointer("/params/_meta")).map_err(|issue| issue.response(message))
+}
+
+/// HTTP notifications may derive their revision from the header. An explicit
+/// body claim must still be a string and agree with the header.
+pub(super) fn notification_version<'a>(
+    message: &'a Value,
+    header: Option<&'a str>,
+) -> Result<&'a str, Value> {
+    match message
+        .pointer("/params/_meta")
+        .and_then(|meta| meta.get(VERSION))
+    {
+        Some(value) => version_string(value),
+        None => header.ok_or_else(|| Issue::new(VERSION, "missing")),
+    }
+    .map_err(|issue| issue.response(message))
+}

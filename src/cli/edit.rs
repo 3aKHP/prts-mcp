@@ -110,7 +110,9 @@ pub fn apply(path: Option<&Path>, change: Change<'_>, dry_run: bool) -> Result<V
         }
     }
     let values = settings::values(&doc, &path)?;
-    crate::config::RuntimeConfig::try_from_lookup(|key| values.get(key).cloned())?;
+    // Check the edited file itself, including fields masked by the environment.
+    crate::config::RuntimeConfig::try_from_lookup(|key| values.get(key).cloned())?
+        .validate_management()?;
     if !dry_run {
         let temp = parent.join(format!(".prts-config-{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| {
