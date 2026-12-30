@@ -244,7 +244,15 @@ impl App {
         }
         let mut report = self.startup_report.clone().unwrap_or_else(|| {
             let env = std::env::vars_os()
-                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .filter_map(|(k, v)| {
+                    let k = k.into_string().ok()?;
+                    let v = if k == "PRTS_CONTROL_ENDPOINT" {
+                        v.to_string_lossy().into_owned()
+                    } else {
+                        crate::config::environment_string(&k, v)?
+                    };
+                    Some((k, v))
+                })
                 .collect();
             crate::config::report::configuration(
                 &self.config,

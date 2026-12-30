@@ -1437,6 +1437,12 @@ mod tests {
             post(&shared, ext_headers.clone(), &ext).await.status(),
             StatusCode::ACCEPTED
         );
+        // Standard request methods without an id (such as subscriptions/listen)
+        // must still require the modern request envelope rather than returning 202.
+        let idless_listen = json!({"jsonrpc":"2.0","method":"subscriptions/listen"});
+        let response = post(&shared, ext_headers.clone(), &idless_listen).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32602);
         let float_id = json!({"jsonrpc":"2.0","id":1.5,"method":"tools/list"});
         let response = post(&shared, ext_headers, &float_id).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
