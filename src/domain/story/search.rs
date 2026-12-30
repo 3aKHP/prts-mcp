@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::packed_lines::PackedLines;
 use super::reader::{
-    format_line_parts, is_memoir_event, load_event_table, py_repr, read_story_for_index,
+    format_line_parts, is_memoir_event, load_event_table_for_index, py_repr, read_story_for_index,
 };
 use crate::domain::datasets::Datasets;
 use crate::domain::view::DataView;
@@ -235,7 +235,7 @@ fn build_story_search_index_resumable(
     descriptor: Option<&str>,
     partial_slot: Option<&PartialStoryIndexSlot>,
 ) -> Result<StorySearchIndex, String> {
-    let table = load_event_table(store)?;
+    let table = load_event_table_for_index(store)?;
     let mut event_ids = HashSet::new();
     let mut jobs = Vec::new();
 

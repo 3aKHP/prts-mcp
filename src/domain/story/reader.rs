@@ -142,6 +142,21 @@ fn compact_event_table(mut table: Map<String, Value>) -> Map<String, Value> {
     table
 }
 
+/// Index-building variant of [`load_event_table`]: confirmed absence or
+/// malformed JSON in the optional `story_supplement.json` still degrades to
+/// the plain review table, while transient I/O errors propagate so interrupted
+/// index checkpoints are never discarded against a truncated manifest.
+pub(crate) fn load_event_table_for_index(
+    store: &ZipStore,
+) -> Result<Arc<Map<String, Value>>, String> {
+    if !store.uses_database() {
+        return load_event_table_uncached(store, true).map(Arc::new);
+    }
+    store.cached_object("story:events", || {
+        load_event_table_uncached(store, true).map(compact_event_table)
+    })
+}
+
 fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<String, Value>, String> {
     // Caller caches by descriptor; this is the raw build.
     let table = store
@@ -150,11 +165,21 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
     let Some(mut merged) = table.as_object().cloned() else {
         return Ok(Map::new());
     };
-    if !store.exists(STORY_SUPPLEMENT).unwrap_or(false) {
+    let has_supplement = match store.exists(STORY_SUPPLEMENT) {
+        Ok(exists) => exists,
+        Err(error) if strict => return Err(error.to_string()),
+        Err(_) => false,
+    };
+    if !has_supplement {
         return Ok(merged);
     }
     let raw = match store.read_json(STORY_SUPPLEMENT) {
         Ok(raw) => raw,
+        Err(
+            crate::storage::StoreError::NotFound(_)
+            | crate::storage::StoreError::ZipEntryNotFound(_)
+            | crate::storage::StoreError::BadJson { .. },
+        ) => return Ok(merged),
         Err(error) if strict => return Err(error.to_string()),
         Err(_) => return Ok(merged),
     };
@@ -442,6 +467,9 @@ pub fn list_stories(
 
 /// `loadChapterSummariesFromStore`: storyinfo first, summaries overrides.
 pub fn load_chapter_summaries(store: &ZipStore) -> Arc<Map<String, Value>> {
+    if crate::text::cancellation::check().is_err() {
+        return Arc::new(Map::new());
+    }
     if !store.uses_database() {
         return Arc::new(load_chapter_summaries_uncached(store, false).unwrap_or_default());
     }
@@ -450,6 +478,9 @@ pub fn load_chapter_summaries(store: &ZipStore) -> Arc<Map<String, Value>> {
             load_chapter_summaries_uncached(store, true)
         })
         .unwrap_or_else(|_| {
+            if crate::text::cancellation::check().is_err() {
+                return Arc::new(Map::new());
+            }
             Arc::new(load_chapter_summaries_uncached(store, false).unwrap_or_default())
         })
 }
@@ -492,6 +523,10 @@ pub fn chapter_summary(
 ) -> String {
     if let Some(text) = summaries.get(story_key).and_then(Value::as_str) {
         return text.to_string();
+    }
+    // Never start a fallback chapter ZIP/SQLite read after caller timeout.
+    if crate::text::cancellation::check().is_err() {
+        return String::new();
     }
     let path = story_zip_path(story_key);
     if store.exists(&path).unwrap_or(false) {

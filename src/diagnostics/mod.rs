@@ -190,6 +190,20 @@ pub fn record_load_failed_for_generation(name: &str, generation: u64) {
 /// `{loaded: false, count: 0}` — absence is not a load, yet it is cached).
 pub fn record_loaded_absent(name: &str) {
     let s = slot(name);
+    let _gate = s.generation_gate.lock().expect("cache slot gate lock");
+    s.loaded.store(false, Ordering::Relaxed);
+    s.count.store(0, Ordering::Relaxed);
+}
+
+/// Generation-aware variant of [`record_loaded_absent`]: ignores stale updates
+/// from an older generation once a newer generation owns the slot.
+pub fn record_loaded_absent_for_generation(name: &str, generation: u64) {
+    let s = slot(name);
+    let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
+    if generation < *owner {
+        return;
+    }
+    *owner = generation;
     s.loaded.store(false, Ordering::Relaxed);
     s.count.store(0, Ordering::Relaxed);
 }

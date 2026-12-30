@@ -59,8 +59,12 @@ impl Default for Datasets {
 
 impl Datasets {
     pub fn new() -> Self {
+        Self::with_generation(crate::diagnostics::next_cache_generation())
+    }
+
+    pub(crate) fn with_generation(generation: u64) -> Self {
         Self {
-            generation: crate::diagnostics::next_cache_generation(),
+            generation,
             slots: Mutex::new(HashMap::new()),
         }
     }
@@ -83,6 +87,27 @@ impl Datasets {
         name: &str,
         load: impl FnOnce() -> Result<T, String>,
         count_of: impl FnOnce(&T) -> u64,
+    ) -> Result<Arc<T>, String> {
+        self.get_or_load_with_metric(name, load, |v| Some(count_of(v)))
+    }
+
+    /// Loaded-null variant: caches `Option<T>` while publishing `None` through
+    /// the generation gate as `{loaded: false, count: 0}` atomically inside
+    /// cache publication (before the final caller cancellation check).
+    pub(crate) fn get_or_load_optional<T: Send + Sync + 'static>(
+        &self,
+        name: &str,
+        load: impl FnOnce() -> Result<Option<T>, String>,
+        count_of: impl FnOnce(&T) -> u64,
+    ) -> Result<Arc<Option<T>>, String> {
+        self.get_or_load_with_metric(name, load, |opt| opt.as_ref().map(count_of))
+    }
+
+    fn get_or_load_with_metric<T: Send + Sync + 'static>(
+        &self,
+        name: &str,
+        load: impl FnOnce() -> Result<T, String>,
+        metric_of: impl FnOnce(&T) -> Option<u64>,
     ) -> Result<Arc<T>, String> {
         // Serialize a cold load per slot, not per dataset collection: derived
         // loaders may acquire other slots in this same generation.
@@ -127,7 +152,7 @@ impl Datasets {
                 return Err(err);
             }
         };
-        let count = count_of(&value);
+        let metric = metric_of(&value);
         let value = Arc::new(value);
         {
             let mut state = slot.state.lock().expect("dataset slot lock");
@@ -135,7 +160,14 @@ impl Datasets {
             state.loading = false;
             slot.loaded.store(true, Ordering::Release);
             guard.done = true;
-            crate::diagnostics::record_loaded_for_generation(name, count, self.generation);
+            match metric {
+                Some(count) => {
+                    crate::diagnostics::record_loaded_for_generation(name, count, self.generation)
+                }
+                None => {
+                    crate::diagnostics::record_loaded_absent_for_generation(name, self.generation)
+                }
+            }
         }
         slot.ready.notify_all();
         crate::text::cancellation::check()?;

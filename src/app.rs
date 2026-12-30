@@ -202,6 +202,7 @@ impl SnapshotSlot {
 /// signature re-resolves. In-flight callers keep their old snapshot.
 struct CachedView {
     signature: String,
+    generation: u64,
     view: Arc<SnapshotSlot>,
 }
 
@@ -255,25 +256,36 @@ impl DataState {
 
     fn snapshot_resolved(&self, cancellable: bool) -> Result<Arc<DataView>, String> {
         let signature = activation_signature(&self.config);
+        // Recheck cancellation after filesystem signature probes BEFORE
+        // mutating `self.cache` so an expired request never evicts an existing
+        // snapshot or installs an uninitialized replacement slot.
+        if cancellable {
+            crate::text::cancellation::check()?;
+        }
         // Share a single cold open per signature. Hashing and dropping an old
-        // generation happen outside the cache lock. An invalidated initializer
-        // can finish for its callers but cannot republish its old generation.
+        // generation happen outside the cache lock. Reserve the diagnostic
+        // generation ID in activation order when installing the slot so slower
+        // cold opens finishing out of order never outrank newer snapshots.
         let mut cache = self.cache.lock().expect("DataState lock");
         let previous = if cache
             .as_ref()
             .is_none_or(|entry| entry.signature != signature)
         {
+            let generation = crate::diagnostics::next_cache_generation();
             cache.replace(CachedView {
                 signature,
+                generation,
                 view: Arc::default(),
             })
         } else {
             None
         };
-        let slot = Arc::clone(&cache.as_ref().expect("snapshot slot installed").view);
+        let entry = cache.as_ref().expect("snapshot slot installed");
+        let slot = Arc::clone(&entry.view);
+        let generation = entry.generation;
         drop(cache);
         let resolved = slot.get_or_init(cancellable, || {
-            let view = Arc::new(resolve_view(&self.config));
+            let view = Arc::new(resolve_view(&self.config).with_generation(generation));
             crate::log_info(&format!(
                 "Data backend preference={:?}, effective={}, JSON fallback permitted={}",
                 self.config.data_backend,

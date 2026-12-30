@@ -17,6 +17,13 @@ pub struct DataView {
 }
 
 impl DataView {
+    pub(crate) fn with_generation(mut self, generation: u64) -> Self {
+        self.datasets = Arc::new(crate::domain::datasets::Datasets::with_generation(
+            generation,
+        ));
+        self
+    }
+
     pub(crate) fn unavailable() -> Self {
         Self {
             excel_root: None,

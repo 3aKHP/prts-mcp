@@ -135,7 +135,7 @@ pub fn stages_map(view: &DataView) -> Result<Arc<Map<String, Value>>, String> {
 
 /// zone table, or None when absent/malformed (loaded-null contract).
 fn zone_table(view: &DataView) -> Result<Arc<Option<Map<String, Value>>>, String> {
-    let cached = view.datasets.get_or_load_counted(
+    view.datasets.get_or_load_optional(
         "stage:zone_table",
         || {
             let Some(store) = view.excel_store() else {
@@ -153,14 +153,8 @@ fn zone_table(view: &DataView) -> Result<Arc<Option<Map<String, Value>>>, String
             });
             Ok(zones)
         },
-        |z| z.as_ref().map(|m| m.len() as u64).unwrap_or(0),
-    )?;
-    // TS loaded-null contract: a cached None is NOT "loaded" for the debug
-    // projection (datasetAccess snapshotLoaded).
-    if cached.is_none() {
-        crate::diagnostics::record_loaded_absent("stage:zone_table");
-    }
-    Ok(cached)
+        |zones| zones.len() as u64,
+    )
 }
 
 fn zone_display(zone_id: &str, zones: Option<&Map<String, Value>>) -> String {
