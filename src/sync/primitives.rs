@@ -91,48 +91,39 @@ impl StagedJsonFile {
     }
 }
 
-struct RemoveDirOnDrop(Option<PathBuf>);
-
-impl RemoveDirOnDrop {
-    fn remove_now(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
-impl Drop for RemoveDirOnDrop {
-    fn drop(&mut self) {
-        self.remove_now();
-    }
-}
-
 /// RAII guard for unpublished staging or activation directories. Normal error
 /// and idempotent early-exit paths should await [`Self::cleanup_now`] to keep
-/// directory removal off Tokio worker threads. If the owning future is
-/// cancelled or dropped during runtime shutdown, [`Drop`] removes the
-/// directory synchronously before any enclosing lock is released so Tokio
-/// shutdown can never discard a queued blocking cleanup task.
-pub(super) struct UnpublishedDirGuard(Option<PathBuf>);
+/// directory removal off Tokio worker threads. Ownership remains in the shared
+/// slot across `.await`: if the task is cancelled or dropped during runtime
+/// shutdown while the blocking task is still queued (or in progress), [`Drop`]
+/// acquires the slot lock and completes directory removal synchronously before
+/// any enclosing lock/lease is released.
+pub(super) struct UnpublishedDirGuard(std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>);
 
 impl UnpublishedDirGuard {
     pub(super) fn new(dir: Option<PathBuf>) -> Self {
-        Self(dir)
+        Self(std::sync::Arc::new(std::sync::Mutex::new(dir)))
     }
 
     pub(super) fn replace(&mut self, dir: PathBuf) {
-        self.0 = Some(dir);
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
     }
 
     pub(super) fn disarm(&mut self) {
-        self.0 = None;
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    pub(super) async fn cleanup_now(mut self) {
-        let Some(dir) = self.0.take() else { return };
-        let mut inner = RemoveDirOnDrop(Some(dir));
+    fn remove_locked(slot: &std::sync::Mutex<Option<PathBuf>>) {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = guard.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    pub(super) async fn cleanup_now(self) {
+        let slot = std::sync::Arc::clone(&self.0);
         let _ = tokio::task::spawn_blocking(move || {
-            inner.remove_now();
+            Self::remove_locked(&slot);
         })
         .await;
     }
@@ -140,9 +131,7 @@ impl UnpublishedDirGuard {
 
 impl Drop for UnpublishedDirGuard {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        Self::remove_locked(&self.0);
     }
 }
 
@@ -578,9 +567,12 @@ mod tests {
     #[test]
     fn unpublished_dir_guard_cleans_up_even_during_runtime_shutdown() {
         let root = std::env::temp_dir().join(format!("prts-unpub-{}", uuid::Uuid::new_v4()));
-        let staged = root.join(".staging.tmp");
-        std::fs::create_dir_all(&staged).unwrap();
-        std::fs::write(staged.join("artifact.bin"), b"data").unwrap();
+        let armed_dir = root.join(".armed.tmp");
+        let queued_dir = root.join(".queued-cleanup.tmp");
+        std::fs::create_dir_all(&armed_dir).unwrap();
+        std::fs::create_dir_all(&queued_dir).unwrap();
+        std::fs::write(armed_dir.join("artifact.bin"), b"data").unwrap();
+        std::fs::write(queued_dir.join("artifact.bin"), b"data").unwrap();
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -596,23 +588,36 @@ mod tests {
         });
         entered_rx.recv().unwrap();
 
-        let (task_entered_tx, task_entered_rx) = std::sync::mpsc::channel();
-        let staged_for_task = staged.clone();
+        let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+        let armed_for_task = armed_dir.clone();
         runtime.spawn(async move {
-            let _guard = UnpublishedDirGuard::new(Some(staged_for_task));
-            let _ = task_entered_tx.send(());
+            let _guard = UnpublishedDirGuard::new(Some(armed_for_task));
+            let _ = armed_tx.send(());
             std::future::pending::<()>().await;
         });
-        task_entered_rx.recv().unwrap();
+        armed_rx.recv().unwrap();
 
-        // Shut down while the sole blocking thread is still occupied: a
-        // Drop-time `spawn_blocking` cleanup could never run before shutdown
-        // gives up, whereas synchronous Drop removes the directory before
-        // runtime shutdown returns.
+        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+        let queued_for_task = queued_dir.clone();
+        runtime.spawn(async move {
+            let guard = UnpublishedDirGuard::new(Some(queued_for_task));
+            let _ = queued_tx.send(());
+            guard.cleanup_now().await;
+        });
+        queued_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Shut down while the sole blocking thread is still occupied: both the
+        // armed guard and the queued `cleanup_now().await` guard must remove
+        // their directories synchronously before shutdown returns.
         runtime.shutdown_timeout(std::time::Duration::from_millis(200));
         assert!(
-            !staged.exists(),
-            "unpublished staging dir must be removed before runtime shutdown returns"
+            !armed_dir.exists(),
+            "armed staging dir must be removed before runtime shutdown returns"
+        );
+        assert!(
+            !queued_dir.exists(),
+            "queued cleanup_now staging dir must be removed before runtime shutdown returns"
         );
         let _ = release_tx.send(());
         let _ = std::fs::remove_dir_all(&root);
