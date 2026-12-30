@@ -630,9 +630,12 @@ impl JsonStore for ZipStore {
             });
         }
         let bytes = self.with_archive(|archive| {
-            let entry = archive
-                .by_name(&inner)
-                .map_err(|_| StoreError::ZipEntryNotFound(path.to_string()))?;
+            let entry = archive.by_name(&inner).map_err(|e| match e {
+                zip::result::ZipError::FileNotFound => {
+                    StoreError::ZipEntryNotFound(path.to_string())
+                }
+                other => StoreError::Io(std::io::Error::other(other.to_string())),
+            })?;
             let mut bytes = Vec::new();
             Self::copy_entry(entry, &mut bytes)?;
             Ok(bytes)

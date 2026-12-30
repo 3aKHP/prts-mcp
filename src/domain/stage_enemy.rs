@@ -258,6 +258,7 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                 );
             let mut state = progress.lock().expect("enemy appearance progress lock");
             let entries: Vec<(&String, &Value)> = stages.iter().collect();
+            let mut first_io_error: Option<String> = None;
             for (ordinal, (_stage_id, stage)) in entries.iter().enumerate() {
                 if state.completed.contains_key(&ordinal) {
                     continue;
@@ -276,7 +277,10 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                         state.completed.insert(ordinal, Vec::new());
                         continue;
                     }
-                    Err(_) => continue,
+                    Err(err) => {
+                        first_io_error.get_or_insert_with(|| err.to_string());
+                        continue;
+                    }
                     Ok(true) => {}
                 }
                 // Reverse lookup only counts wave actions. Map tiles, routes,
@@ -294,7 +298,10 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                         state.completed.insert(ordinal, Vec::new());
                         continue;
                     }
-                    Err(_) => continue,
+                    Err(err) => {
+                        first_io_error.get_or_insert_with(|| err.to_string());
+                        continue;
+                    }
                 };
                 if !level.is_object() {
                     state.completed.insert(ordinal, Vec::new());
@@ -306,10 +313,12 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     .collect();
                 state.completed.insert(ordinal, counts);
             }
-            // Recheck cancellation after the final stage so a timeout during a
-            // failed trailing read preserves the checkpoint instead of publishing
-            // an incomplete index.
+            // Recheck cancellation and ensure no stage hit a transient I/O
+            // failure before consuming the checkpoint and publishing the index.
             crate::text::cancellation::check()?;
+            if let Some(error) = first_io_error {
+                return Err(error);
+            }
             let completed = std::mem::take(&mut state.completed);
             let mut index = AppearanceIndex::new();
             for (ordinal, (stage_id, _)) in entries.iter().enumerate() {
@@ -367,6 +376,7 @@ pub(crate) fn enemy_appearances_use_sqlite_index(view: &DataView) -> bool {
 /// a cold level-file scan.
 pub(crate) fn enemy_appearances_use_fast_slot(view: &DataView) -> bool {
     enemy_appearances_use_sqlite_index(view)
+        || view.levels_root.is_none()
         || view
             .datasets
             .is_loaded("stage_enemy:enemy_appearance_index")

@@ -313,22 +313,27 @@ fn load_index_chapters(
             }
         }
     }
-    // An interrupted build preserves parsed chapters and deterministic skips
-    // keyed to the opened archive identity and job manifest inside the owning
-    // generation's `Datasets`; transient I/O errors stay uncheckpointed.
-    if let Err(error) = cancellation::check() {
-        if let (Some(key), Some(slot), Some(manifest)) = (identity, partial_slot, manifest) {
-            if !completed_map.is_empty() {
-                *slot.lock().expect("partial story index lock") = Some(PartialStoryIndex {
-                    identity: key.to_owned(),
-                    manifest,
-                    completed: completed_map,
-                });
+    // Preserve parsed chapters and deterministic skips across either timeout
+    // cancellation or retryable I/O errors, keyed to the opened archive
+    // identity and job manifest inside the owning generation's `Datasets`.
+    let save_partial =
+        |completed_map: std::collections::BTreeMap<usize, Option<StorySearchChapter>>| {
+            if let (Some(key), Some(slot), Some(manifest)) = (identity, partial_slot, manifest) {
+                if !completed_map.is_empty() {
+                    *slot.lock().expect("partial story index lock") = Some(PartialStoryIndex {
+                        identity: key.to_owned(),
+                        manifest,
+                        completed: completed_map,
+                    });
+                }
             }
-        }
+        };
+    if let Err(error) = cancellation::check() {
+        save_partial(completed_map);
         return Err(error);
     }
     if let Some(error) = first_error {
+        save_partial(completed_map);
         return Err(error);
     }
     Ok(completed_map.into_values().flatten().collect())
