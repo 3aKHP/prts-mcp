@@ -68,5 +68,5 @@ async fn missing_data_background_sync_readable_without_restart() {
 
 #[test]
 fn stdio_exit_with_pending_retries() {
-    harness::assert_stdio_exit("sqlite", "SQLite sync failed");
+    harness::assert_stdio_exit("sqlite", "database sync will retry in 30s");
 }

@@ -4,8 +4,8 @@ use crate::config::DataSource;
 use crate::contracts::images::INDEX_FILE;
 use crate::storage::generation::RELEASES_DIR;
 use crate::storage::images::{
-    active_generation_for_sync, generation_index, read_index_bytes, MAX_ARTWORK_INDEX_BYTES,
-    MAX_ARTWORK_PNG_BYTES,
+    active_generation_for_sync, generation_index, read_index_bytes, validate_variant_meta,
+    MAX_ARTWORK_INDEX_BYTES,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -333,9 +333,7 @@ impl Session<'_> {
             for entry in target.artworks.into_values() {
                 for (tier, v) in entry.variants {
                     if original || tier != "original" {
-                        if v.bytes > MAX_ARTWORK_PNG_BYTES as f64 {
-                            return Err("artwork PNG exceeds 32 MiB".into());
-                        }
+                        validate_variant_meta(&v)?;
                         expected.insert(v.file, (v.bytes as u64, v.sha256));
                     }
                 }

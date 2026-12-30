@@ -44,7 +44,7 @@ pub trait JsonStore: Send + Sync {
 
 /// normalizePath(): backslashes fold to '/', absolute paths and any `..`
 /// segment are rejected, empty and `.` segments drop out.
-fn normalize_path(path: &str) -> Result<String, StoreError> {
+pub(super) fn normalize_path(path: &str) -> Result<String, StoreError> {
     normalize_relative(path, false)
 }
 

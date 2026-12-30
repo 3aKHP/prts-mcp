@@ -104,11 +104,34 @@ pub(crate) fn copy_verified_png(
     Ok(())
 }
 
+fn is_reserved_metadata_path(normalized: &str) -> bool {
+    normalized.eq_ignore_ascii_case(INDEX_FILE) || normalized.eq_ignore_ascii_case(IMAGES_META)
+}
+
+pub(crate) fn validate_variant_meta(variant: &VariantMeta) -> Result<(), &'static str> {
+    let normalized =
+        super::store::normalize_path(&variant.file).map_err(|_| "invalid artwork variant path")?;
+    if is_reserved_metadata_path(&normalized) {
+        return Err("artwork variant path collides with generation metadata");
+    }
+    if !variant.bytes.is_finite()
+        || variant.bytes < PNG_SIGNATURE.len() as f64
+        || variant.bytes.fract() != 0.0
+    {
+        return Err("invalid artwork PNG byte count");
+    }
+    if variant.bytes > MAX_ARTWORK_PNG_BYTES as f64 {
+        return Err("artwork PNG exceeds 32 MiB");
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_variant(
     root: &Path,
     variant: &VariantMeta,
     output: impl Write,
 ) -> Result<(), String> {
+    validate_variant_meta(variant)?;
     let name = &variant.file;
     let image = contained_file(root, name)
         .ok_or_else(|| format!("图片文件缺失：{name}。同步可能不完整，请稍后重试。"))?;

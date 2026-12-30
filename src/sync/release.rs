@@ -12,9 +12,7 @@ use serde_json::{json, Value};
 
 use super::activation::{with_archive_activation_lock, LockTiming};
 use super::discovery::{check_latest_release, parse_release_suffix, tag_suffix};
-use super::primitives::{
-    atomic_write_json, now_iso, now_ms, parse_iso_ms, random_suffix, TempFileGuard,
-};
+use super::primitives::{atomic_write_json, now_iso, now_ms, parse_iso_ms, random_suffix};
 use super::transport::Transport;
 use super::types::{ReleaseSpec, SyncError, SyncResult, SyncStatus, CACHE_TTL_SECONDS};
 use crate::sync::transport::TransportError;

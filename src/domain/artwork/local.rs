@@ -134,8 +134,15 @@ fn verified_generation(config: &RuntimeConfig) -> Result<Option<PathBuf>, String
     Ok(contained_path(root, &generation))
 }
 
-fn load_index(gen_dir: &Path) -> Option<ImagesIndex> {
-    parse_index(&generation_index(gen_dir).ok()?)
+fn load_index(gen_dir: &Path) -> Result<ImagesIndex, String> {
+    match generation_index(gen_dir) {
+        Ok(value) => parse_index(&value).ok_or_else(data_not_ready_message),
+        Err(error) if error.contains("exceeds 64 MiB") => Err(
+            "本地立绘索引超过本地固定上限（64 MiB），无法读取。请检查自定义数据源或切换合规立绘源后重新同步（prtsctl data sync --target images）。"
+                .to_owned(),
+        ),
+        Err(_) => Err(data_not_ready_message()),
+    }
 }
 
 fn available_variants(entry: &ArtworkEntry) -> Vec<&str> {
@@ -193,8 +200,9 @@ pub fn list_artworks_local(
     if let Err(error) = crate::text::cancellation::check() {
         return ArtworkOutcome::Cancelled(error);
     }
-    let Some(index) = load_index(gen_dir) else {
-        return ArtworkOutcome::Message(data_not_ready_message());
+    let index = match load_index(gen_dir) {
+        Ok(index) => index,
+        Err(message) => return ArtworkOutcome::Message(message),
     };
     if let Err(error) = crate::text::cancellation::check() {
         return ArtworkOutcome::Cancelled(error);
@@ -282,8 +290,9 @@ pub fn get_artwork_local(
     if let Err(error) = crate::text::cancellation::check() {
         return ArtworkOutcome::Cancelled(error);
     }
-    let Some(index) = load_index(gen_dir) else {
-        return ArtworkOutcome::Message(data_not_ready_message());
+    let index = match load_index(gen_dir) {
+        Ok(index) => index,
+        Err(message) => return ArtworkOutcome::Message(message),
     };
     if let Err(error) = crate::text::cancellation::check() {
         return ArtworkOutcome::Cancelled(error);
@@ -325,9 +334,26 @@ pub fn get_artwork_local(
     let image_bytes = match read_contained_png(gen_dir, variant_meta) {
         Ok(bytes) => bytes,
         Err(_) => {
+            if chosen == "original"
+                && variant_meta.bytes > crate::storage::images::MAX_ARTWORK_PNG_BYTES as f64
+            {
+                return ArtworkOutcome::Message(
+                    "该原图变体声明大小超过本地固定上限（32 MiB），无法通过本地同步或读取提供。请改用 large / preview 变体。"
+                        .to_owned(),
+                );
+            }
+            if chosen == "original"
+                && !config.original_image
+                && contained_path(gen_dir, &gen_dir.join(&variant_meta.file)).is_none()
+            {
+                return ArtworkOutcome::Message(
+                    "本地原图未启用（ORIGINAL_IMAGE=false），该变体未同步。请启用 ORIGINAL_IMAGE=true 并运行 prtsctl data sync --target images，或改用 large / preview 变体。"
+                        .to_owned(),
+                );
+            }
             return ArtworkOutcome::Message(
                 "本地立绘文件缺失或校验失败。请重新同步立绘数据后重试。".to_owned(),
-            )
+            );
         }
     };
     if let Err(error) = crate::text::cancellation::check() {
@@ -480,9 +506,9 @@ mod tests {
             read_contained_png(&generation, &variant("outside/a.png", PNG_SIGNATURE)).unwrap_err();
         assert!(err.starts_with("图片文件缺失"), "{err}");
         std::fs::write(dir.join(INDEX_FILE), r#"{"schemaVersion":"akdp-images/v1","baselineVersion":"a","currentVersion":"a","shards":{},"artworks":{}}"#).unwrap();
-        assert!(load_index(&dir).is_some());
+        assert!(load_index(&dir).is_ok());
         std::os::unix::fs::symlink(dir.join(INDEX_FILE), generation.join(INDEX_FILE)).unwrap();
-        assert!(load_index(&generation).is_none());
+        assert!(load_index(&generation).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -26,12 +26,11 @@ where
         .create(true)
         .truncate(false)
         .open(root.join(".images-writer.lock"))?;
-    super::control::lock_async(
+    super::control::lock_with_budget(
         &lease,
         Duration::from_millis(LockTiming::default().timeout_ms),
     )
-    .await
-    .map_err(SyncError::Message)?;
+    .await?;
     let lease = std::sync::Arc::new(lease);
     let lock = root.join(".images.lock");
     let marker = lock.join("kernel-owner");
