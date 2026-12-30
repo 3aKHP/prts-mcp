@@ -32,8 +32,10 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
 
 /// Hash a complete file using the same bounded buffer as sync readback.
 pub(crate) fn hash_file(path: &std::path::Path) -> Result<String, String> {
-    use std::io::Read;
-    let mut input = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    hash_reader(std::fs::File::open(path).map_err(|e| e.to_string())?)
+}
+
+pub(crate) fn hash_reader(mut input: impl std::io::Read) -> Result<String, String> {
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {

@@ -4,41 +4,23 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("free port");
-    listener.local_addr().expect("addr").port()
-}
+#[path = "support/process.rs"]
+mod process;
+use process::{
+    free_port, wait_health as wait_origin, wait_stderr_contains, wait_with_timeout, ChildGuard,
+};
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 
 fn fixture(name: &str) -> String {
     format!("{}/.runtime/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
-}
-
-struct ServerGuard(Child);
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// std has no stable wait_timeout — poll try_wait.
-fn wait_with_timeout(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + limit;
-    loop {
-        if let Some(status) = child.try_wait().expect("child alive") {
-            return Some(status);
-        }
-        if Instant::now() > deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 fn base_env() -> Vec<(String, String)> {
@@ -56,38 +38,28 @@ fn base_env() -> Vec<(String, String)> {
     ]
 }
 
-fn spawn_bin(bin: &str, args: &[&str], env_extra: &[(&str, &str)]) -> Child {
-    Command::new(bin)
-        .args(args)
-        .env_clear()
-        .envs(base_env())
-        .envs(
-            env_extra
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string())),
-        )
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn binary")
+fn spawn_bin(bin: &str, args: &[&str], env_extra: &[(&str, &str)]) -> ChildGuard {
+    ChildGuard(
+        Command::new(bin)
+            .args(args)
+            .env_clear()
+            .envs(base_env())
+            .envs(
+                env_extra
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string())),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn binary"),
+    )
 }
 
-fn spawn_http(bin: &str, port: &str, env_extra: &[(&str, &str)]) -> ServerGuard {
+fn spawn_http(bin: &str, port: &str, env_extra: &[(&str, &str)]) -> ChildGuard {
     let mut envs: Vec<(&str, &str)> = vec![("PORT", port)];
     envs.extend_from_slice(env_extra);
-    ServerGuard(spawn_bin(bin, &["--transport", "http"], &envs))
-}
-
-async fn wait_origin(origin: &str) {
-    for _ in 0..150 {
-        if let Ok(res) = reqwest::get(format!("{origin}/health")).await {
-            if res.status().is_success() {
-                return;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("server did not come up at {origin}");
+    spawn_bin(bin, &["--transport", "http"], &envs)
 }
 
 #[tokio::test]
@@ -106,7 +78,7 @@ async fn product_default_and_compatibility_http_profiles() {
         if let Some(value) = transport {
             extra.push(("PRTS_TRANSPORT", value));
         }
-        let _guard = ServerGuard(spawn_bin(bin, &[], &extra));
+        let _guard = spawn_bin(bin, &[], &extra);
         wait_origin(&format!("http://127.0.0.1:{port}")).await;
     }
 }
@@ -265,7 +237,7 @@ async fn metrics_counters_track_real_activity() {
     let origin = format!("http://127.0.0.1:{port}");
     // Real gamedata fixture so tools/call reaches the dataset caches.
     let gamedata = fixture("minimal-gamedata-v1");
-    let _guard = ServerGuard(spawn_bin(
+    let _guard = spawn_bin(
         env!("CARGO_BIN_EXE_prts-mcp-rust"),
         &["--transport", "http"],
         &[
@@ -275,7 +247,7 @@ async fn metrics_counters_track_real_activity() {
             ("GAMEDATA_PATH", &gamedata),
             ("STORYJSON_PATH", &format!("{gamedata}/does-not-exist.zip")),
         ],
-    ));
+    );
     wait_origin(&origin).await;
 
     let initialize = json!({
@@ -347,47 +319,13 @@ async fn metrics_counters_track_real_activity() {
 // PORT semantics per entry profile (oracle-pinned)
 // ---------------------------------------------------------------------------
 
-/// Drain the child's stderr on a thread (a blocking pipe read can't be
-/// deadline-polled) and wait until the log line shows up.
-fn wait_stderr_contains(child: &mut Child, needle: &str, limit: Duration) -> String {
-    use std::sync::{Arc, Mutex};
-    let collected = Arc::new(Mutex::new(String::new()));
-    let sink = Arc::clone(&collected);
-    let mut stderr = child.stderr.take().expect("stderr");
-    std::thread::spawn(move || {
-        let mut raw = [0u8; 16384];
-        while let Ok(n) = stderr.read(&mut raw) {
-            if n == 0 {
-                break;
-            }
-            sink.lock()
-                .unwrap()
-                .push_str(&String::from_utf8_lossy(&raw[..n]));
-        }
-    });
-    let deadline = Instant::now() + limit;
-    loop {
-        {
-            let text = collected.lock().unwrap().clone();
-            if text.contains(needle) || Instant::now() > deadline {
-                // Give the thread a moment to finish draining, then return.
-                std::thread::sleep(Duration::from_millis(80));
-                return collected.lock().unwrap().clone();
-            }
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
-}
-
 #[tokio::test]
 async fn port_number_semantics_ts_profile() {
     // The startup log echoes Number(PORT) verbatim (oracle-pinned values).
     // Bind numeric spellings on a fresh non-privileged port so a normal CI
     // user can exercise the same semantics. Fixed low-value conversions
     // (1e2 -> 100 and 0x10 -> 16) remain covered by config's parser tests.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("free");
-    let frac_port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let frac_port = free_port();
     let cases: [(String, String, Option<u16>); 6] = [
         ("abc".into(), "NaN".into(), None),
         ("".into(), "0".into(), None),
@@ -412,8 +350,8 @@ async fn port_number_semantics_ts_profile() {
     ];
     for (raw, display, bound_port) in cases {
         let mut guard = spawn_http(env!("CARGO_BIN_EXE_prts-mcp-rust"), raw.as_str(), &[]);
-        let stderr = wait_stderr_contains(&mut guard.0, "listening on", Duration::from_secs(10));
         let expected = format!("listening on 127.0.0.1:{display} (StreamableHTTP at /mcp)");
+        let stderr = wait_stderr_contains(&mut guard.0, &expected, Duration::from_secs(10));
         assert!(
             stderr.contains(&expected),
             "PORT {raw:?}: log should contain {expected:?}, got: {stderr}"
@@ -428,9 +366,7 @@ async fn port_number_semantics_ts_profile() {
 #[tokio::test]
 async fn port_fractional_binds_truncated_and_70000_clamps() {
     // <port>.5 binds the truncated port (bun truncation, oracle-pinned).
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("free");
-    let port_base = listener.local_addr().unwrap().port();
-    drop(listener);
+    let port_base = free_port();
     let _guard = spawn_http(
         env!("CARGO_BIN_EXE_prts-mcp-rust"),
         &format!("{port_base}.5"),
@@ -450,7 +386,7 @@ async fn port_invalid_does_not_default_to_3000() {
     let holder = TcpListener::bind(("127.0.0.1", 3000)).expect("hold 3000");
     for raw in ["abc", "", "-1"] {
         let mut guard = spawn_http(env!("CARGO_BIN_EXE_prts-mcp-rust"), raw, &[]);
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        wait_stderr_contains(&mut guard.0, "listening on", Duration::from_secs(10));
         assert!(
             guard.0.try_wait().expect("wait").is_none(),
             "PORT {raw:?} must not exit"
@@ -465,7 +401,7 @@ async fn ghcr_profile_port_semantics() {
     let bin = env!("CARGO_BIN_EXE_prts-mcp-ghcr");
     // Non-numeric PORT on the HTTP branch: python-style message, exit 1.
     for raw in ["abc", "3000.5", "0x10", " 42x"] {
-        let mut child = spawn_bin(
+        let mut guard = spawn_bin(
             bin,
             &[],
             &[
@@ -474,7 +410,8 @@ async fn ghcr_profile_port_semantics() {
                 ("PRTS_AUTO_SYNC_INTERVAL_SECONDS", "60"),
             ],
         );
-        let output = wait_with_timeout(&mut child, Duration::from_secs(10)).expect("exits");
+        let child = &mut guard.0;
+        let output = wait_with_timeout(child, Duration::from_secs(10)).expect("exits");
         assert_eq!(output.code(), Some(1), "PORT {raw:?} exits 1");
         let mut stderr = String::new();
         child
@@ -490,28 +427,28 @@ async fn ghcr_profile_port_semantics() {
     }
 
     // Whitespace is allowed (int() strips) and serves.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("free");
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let _guard = ServerGuard(spawn_bin(
+    let port = free_port();
+    let _guard = spawn_bin(
         bin,
         &[],
         &[("PRTS_TRANSPORT", "http"), ("PORT", &format!(" {port} "))],
-    ));
+    );
     wait_origin(&format!("http://127.0.0.1:{port}")).await;
 
     // stdio branch never parses PORT: PORT=abc stays alive and answers.
-    let mut child = Command::new(bin)
-        .env_clear()
-        .envs(base_env())
-        .env("PRTS_TRANSPORT", "stdio")
-        .env("PORT", "abc")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn ghcr stdio");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut guard = ChildGuard(
+        Command::new(bin)
+            .env_clear()
+            .envs(base_env())
+            .env("PRTS_TRANSPORT", "stdio")
+            .env("PORT", "abc")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ghcr stdio"),
+    );
+    let child = &mut guard.0;
     let initialize = json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": "2024-11-05", "capabilities": {},
@@ -523,36 +460,27 @@ async fn ghcr_profile_port_semantics() {
         .unwrap()
         .write_all(format!("{}\n", initialize).as_bytes())
         .unwrap();
-    let mut out = String::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !out.contains("serverInfo") && Instant::now() < deadline {
-        let mut chunk = [0u8; 4096];
-        let n = child.stdout.as_mut().unwrap().read(&mut chunk).unwrap_or(0);
-        if n > 0 {
-            out.push_str(&String::from_utf8_lossy(&chunk[..n]));
-        }
-    }
+    let out = read_response(child);
     assert!(
         out.contains("serverInfo"),
         "stdio answered despite PORT=abc"
     );
     drop(child.stdin.take());
-    let status = child.wait().unwrap();
+    let status = wait_with_timeout(child, Duration::from_secs(10)).expect("stdio EOF exits");
     assert_eq!(status.code(), Some(0));
-    let _ = child.kill();
 }
 
 // ---------------------------------------------------------------------------
 // Signals / EOF (docs/04: process tests; downloads never gate shutdown)
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[test]
-fn signals_and_eof_exit_behavior() {
+fn signals_exit_promptly() {
     // HTTP: SIGTERM/SIGINT kill promptly even while the sync retry ladder is
     // armed against a dead mirror (download completion is not a gate).
-    #[cfg(unix)]
     for sig in ["TERM", "INT", "HUP"] {
-        let mut child = spawn_bin(
+        let mut guard = spawn_bin(
             env!("CARGO_BIN_EXE_prts-mcp-rust"),
             &["--transport", "http"],
             &[
@@ -561,7 +489,8 @@ fn signals_and_eof_exit_behavior() {
                 ("PRTS_AUTO_SYNC_INTERVAL_SECONDS", "60"),
             ],
         );
-        std::thread::sleep(Duration::from_millis(700));
+        let child = &mut guard.0;
+        wait_stderr_contains(child, "listening on", Duration::from_secs(10));
         let kill = Command::new("kill")
             .arg(format!("-{}", sig))
             .arg(child.id().to_string())
@@ -569,12 +498,12 @@ fn signals_and_eof_exit_behavior() {
             .expect("kill binary");
         assert!(kill.success(), "signal delivered");
         let start = Instant::now();
-        let status = wait_with_timeout(&mut child, Duration::from_secs(5))
-            .expect("signal exits the process");
+        let status =
+            wait_with_timeout(child, Duration::from_secs(5)).expect("signal exits the process");
         assert!(start.elapsed() < Duration::from_secs(2), "prompt exit");
         assert_eq!(status.code(), None, "terminated by signal");
         assert_eq!(
-            std::os::unix::process::ExitStatusExt::signal(&status),
+            status.signal(),
             Some(match sig {
                 "TERM" => 15,
                 "INT" => 2,
@@ -582,23 +511,28 @@ fn signals_and_eof_exit_behavior() {
             })
         );
     }
+}
 
-    // stdio: EOF → exit 0 (P1 contract; re-pinned with the retry ladder armed).
-    let mut child = Command::new(env!("CARGO_BIN_EXE_prts-mcp-rust"))
-        .arg("--transport")
-        .arg("stdio")
-        .env_clear()
-        .envs(base_env())
-        .env("GITHUB_MIRRORS", "http://127.0.0.1:9/")
-        .env("PRTS_AUTO_SYNC_INTERVAL_SECONDS", "60")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn stdio");
-    std::thread::sleep(Duration::from_millis(400));
+#[test]
+fn stdio_eof_exits_cleanly() {
+    let mut guard = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_prts-mcp-rust"))
+            .arg("--transport")
+            .arg("stdio")
+            .env_clear()
+            .envs(base_env())
+            .env("GITHUB_MIRRORS", "http://127.0.0.1:9/")
+            .env("PRTS_AUTO_SYNC_INTERVAL_SECONDS", "60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn stdio"),
+    );
+    let child = &mut guard.0;
+    wait_stderr_contains(child, "stdio server", Duration::from_secs(10));
     drop(child.stdin.take());
-    let status = wait_with_timeout(&mut child, Duration::from_secs(10)).expect("EOF exits");
+    let status = wait_with_timeout(child, Duration::from_secs(10)).expect("EOF exits");
     assert_eq!(status.code(), Some(0));
 }
 
@@ -634,37 +568,43 @@ fn make_bundle(target: &std::path::Path) {
     .unwrap();
 }
 
+fn read_response(child: &mut std::process::Child) -> String {
+    use std::io::{BufRead, BufReader};
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        let _ = sender.send(line);
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("stdio response")
+}
+
 fn stdio_call(bin: &str, args: &[&str], payload: Value) -> Value {
-    let mut child = Command::new(bin)
-        .args(args)
-        .env_clear()
-        .envs(base_env())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn stdio");
+    let mut guard = ChildGuard(
+        Command::new(bin)
+            .args(args)
+            .env_clear()
+            .envs(base_env())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stdio"),
+    );
+    let child = &mut guard.0;
     child
         .stdin
         .as_mut()
         .unwrap()
         .write_all(format!("{}\n", payload).as_bytes())
         .unwrap();
-    let mut out = String::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let mut chunk = [0u8; 8192];
-        let n = child.stdout.as_mut().unwrap().read(&mut chunk).unwrap_or(0);
-        if n > 0 {
-            out.push_str(&String::from_utf8_lossy(&chunk[..n]));
-            if out.contains("\"id\"") {
-                break;
-            }
-        }
-    }
+    let out = read_response(child);
     drop(child.stdin.take());
-    let _ = child.wait();
-    serde_json::from_str(out.trim()).unwrap_or(Value::Null)
+    wait_with_timeout(child, Duration::from_secs(10)).expect("stdio EOF exits");
+    serde_json::from_str(out.trim()).expect("valid tool response")
 }
 
 #[test]
@@ -674,7 +614,7 @@ fn bundle_root_argument_fills_missing_data() {
     let temp = std::env::temp_dir().join(format!(
         "prts-p7-bundle-{}-{}",
         std::process::id(),
-        free_port()
+        uuid::Uuid::new_v4()
     ));
     let bundle = temp.join("data");
     make_bundle(&bundle);
@@ -711,7 +651,7 @@ fn exe_relative_bundle_layout() {
     let temp = std::env::temp_dir().join(format!(
         "prts-p7-native-{}-{}",
         std::process::id(),
-        free_port()
+        uuid::Uuid::new_v4()
     ));
     let bin_dir = temp.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();

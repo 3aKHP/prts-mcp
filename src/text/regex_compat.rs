@@ -41,7 +41,6 @@ unsafe extern "C" {
 
 /// Flags for the crate's fixed Wiki patterns. User patterns always use IU.
 pub(crate) const IGNORE_CASE: i32 = 2;
-pub(crate) const DOT_ALL: i32 = 8;
 const UNICODE: i32 = 16;
 // Bridge-specific result, outside QuickJS's LRE_RET_* range.
 const PRTS_RE_HEAP_LIMIT: c_int = -4;

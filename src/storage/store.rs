@@ -44,17 +44,23 @@ pub trait JsonStore: Send + Sync {
 
 /// normalizePath(): backslashes fold to '/', absolute paths and any `..`
 /// segment are rejected, empty and `.` segments drop out.
-fn normalize_path(path: &str) -> Result<String, StoreError> {
-    let normalized = path.replace('\\', "/");
-    if normalized.starts_with('/') {
-        return Err(StoreError::UnsafePath(path.to_string()));
+pub(super) fn normalize_path(path: &str) -> Result<String, StoreError> {
+    normalize_relative(path, false)
+}
+
+/// Lookups may use aliases such as "./a" or "a//b". Physical ZIP members
+/// must have unambiguous names so the normalized lookup reaches the same file.
+fn normalize_relative(path: &str, physical_member: bool) -> Result<String, StoreError> {
+    let unsafe_path = || StoreError::UnsafePath(path.to_owned());
+    if path.starts_with(['/', '\\']) || path.contains([':', '\0']) {
+        return Err(unsafe_path());
     }
     let mut parts = Vec::new();
-    for part in normalized.split('/') {
+    for part in path.split(['/', '\\']) {
         match part {
-            "" | "." => {}
-            ".." => return Err(StoreError::UnsafePath(path.to_string())),
-            p => parts.push(p.to_string()),
+            "" | "." if !physical_member => {}
+            "" | "." | ".." => return Err(unsafe_path()),
+            p => parts.push(p),
         }
     }
     Ok(parts.join("/"))
@@ -85,22 +91,15 @@ fn entry_too_large(limit: u64) -> std::io::Error {
     )
 }
 
-fn normalize_zip_member_name(name: &str) -> Result<String, StoreError> {
-    if name.contains('\0') {
-        return Err(StoreError::UnsafePath(name.to_string()));
-    }
-    let normalized = name.replace('\\', "/");
-    if normalized.is_empty() || normalized.starts_with('/') {
-        return Err(StoreError::UnsafePath(name.to_string()));
-    }
-    let mut parts = Vec::new();
-    for part in normalized.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(StoreError::UnsafePath(name.to_string()));
-        }
-        parts.push(part);
-    }
-    Ok(parts.join("/"))
+/// Physical members must be unambiguous after lookup normalization.
+/// Only directory entries may have a trailing separator.
+pub(crate) fn normalize_zip_member_name(name: &str, directory: bool) -> Result<String, StoreError> {
+    let member = if directory {
+        name.strip_suffix(['/', '\\']).unwrap_or(name)
+    } else {
+        name
+    };
+    normalize_relative(member, true)
 }
 
 fn normalize_zip_prefix(prefix: &str) -> String {
@@ -162,13 +161,13 @@ impl ZipDirectoryBackend {
             let entry = archive
                 .by_index_data(index)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-            if entry.is_dir() {
-                continue;
-            }
             let name = entry
                 .name()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-            let normalized = normalize_zip_member_name(&name)?;
+            let normalized = normalize_zip_member_name(&name, entry.is_dir())?;
+            if entry.is_dir() {
+                continue;
+            }
             if entries.insert(normalized, index).is_some() {
                 return Err(StoreError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -740,6 +739,13 @@ mod tests {
     #[test]
     fn rejects_unsafe_paths() {
         let store = DirectoryStore::new("/tmp/whatever");
+        for name in ["C:/a", "a:b", "dir/a:stream", "nul\0.json"] {
+            assert!(matches!(
+                store.resolve(name),
+                Err(StoreError::UnsafePath(_))
+            ));
+            assert!(normalize_zip_member_name(name, false).is_err());
+        }
         assert!(store.read_json("../escape.json").is_err());
         assert!(store.read_json("/abs.json").is_err());
         assert!(store.read_json("a/../../b.json").is_err());

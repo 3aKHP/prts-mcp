@@ -266,39 +266,6 @@ fn pathdiff_lite(from: &Path, to: &Path) -> String {
     super::primitives::relative_path(&from_abs, &to_abs)
 }
 
-/// Lexical containment used by the extract path: normalize `root.join(name)`
-/// the way Node's `resolve` does (absolute `name` resets to the name), then
-/// require the result to stay inside `root`.
-fn resolve_inside_lexical(root: &Path, name: &str) -> Option<PathBuf> {
-    let name = name.replace('\\', "/");
-    let root_abs = std::path::absolute(root).ok()?;
-    let joined: PathBuf = if name.starts_with('/') {
-        PathBuf::from(name)
-    } else {
-        root_abs.join(&name)
-    };
-    let mut resolved = PathBuf::new();
-    for component in joined.components() {
-        match component {
-            std::path::Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
-            std::path::Component::RootDir => resolved.push(component.as_os_str()),
-            std::path::Component::CurDir => {}
-            // A ".." that pops above the root means the path escapes.
-            std::path::Component::ParentDir => {
-                if !resolved.pop() {
-                    return None;
-                }
-            }
-            std::path::Component::Normal(part) => resolved.push(part),
-        }
-    }
-    if resolved.strip_prefix(&root_abs).is_ok() {
-        Some(resolved)
-    } else {
-        None
-    }
-}
-
 /// `safeExtractZip`: extract entries (central-directory order) with lexical
 /// containment, tmp-file-then-rename per entry, and leftover-tmp cleanup on
 /// failure. Unsafe member paths abort the extraction.
@@ -312,15 +279,16 @@ pub fn safe_extract_zip(zip_path: &Path, local_root: &Path) -> Result<(), SyncEr
             let entry = zip
                 .by_index(index)
                 .map_err(|e| SyncError::Message(e.to_string()))?;
-            if entry.is_dir() {
-                continue;
-            }
             let name = entry
                 .name()
                 .map_err(|e| SyncError::Message(e.to_string()))?
                 .into_owned();
-            let dest = resolve_inside_lexical(&root, &name)
-                .ok_or_else(|| SyncError::Message(format!("Unsafe zip member path: {name}")))?;
+            let member = crate::storage::normalize_zip_member_name(&name, entry.is_dir())
+                .map_err(|_| SyncError::Message(format!("Unsafe zip member path: {name}")))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let dest = root.join(member);
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -441,6 +409,13 @@ pub fn prune_release_trees(spec: &ReleaseArchiveSpec, keep: &HashSet<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejects_windows_and_nul_zip_names_on_every_platform() {
+        for name in ["C:/a", "c:\\a", "dir/a:stream", "nul\0.json"] {
+            assert!(crate::storage::normalize_zip_member_name(name, false).is_err());
+        }
+    }
+
     use super::*;
     use crate::storage::write_zip_entries;
 

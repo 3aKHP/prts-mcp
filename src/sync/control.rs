@@ -133,16 +133,27 @@ impl Drop for Wait {
     }
 }
 pub async fn lock_async(file: &std::fs::File, default: Duration) -> Result<(), String> {
+    lock_with_budget(file, default)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Preserve filesystem errors for callers with a read-only fallback.
+pub(super) async fn lock_with_budget(
+    file: &std::fs::File,
+    default: Duration,
+) -> Result<(), super::types::SyncError> {
+    use super::types::SyncError;
     let wait = Wait::new(default);
     loop {
-        checkpoint()?;
+        checkpoint().map_err(SyncError::Message)?;
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
-                wait.check()?;
+                wait.check().map_err(SyncError::Message)?;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Err(error) => return Err(error.to_string()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
     }
 }

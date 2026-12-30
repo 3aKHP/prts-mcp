@@ -48,6 +48,8 @@ pub fn parse_lenient(xml: &str) -> Result<Vec<XmlNode>, XmlParseError> {
     // Stack of open elements (index into `nodes` arenas via paths).
     let mut root: Vec<XmlNode> = Vec::new();
     let mut stack: Vec<OpenElement> = Vec::new();
+    // Track the innermost position of each tag, including nested repeats.
+    let mut positions = std::collections::HashMap::<String, Vec<usize>>::new();
     let mut text = String::new();
 
     macro_rules! flush_text {
@@ -94,18 +96,17 @@ pub fn parse_lenient(xml: &str) -> Result<Vec<XmlNode>, XmlParseError> {
             }
             // CDATA?
             if starts_with(&chars, i, "<![CDATA[") {
-                match find_seq(&chars, i + 9, "]]>") {
-                    Some(end) => {
-                        text.push_str(&chars[i + 9..end].iter().collect::<String>());
-                        i = end + 3;
-                        continue;
-                    }
-                    None => {
-                        text.push_str(&chars[i + 9..].iter().collect::<String>());
-                        i = chars.len();
-                        continue;
-                    }
+                flush_text!();
+                let end = find_seq(&chars, i + 9, "]]>").unwrap_or(chars.len());
+                if end > i + 9 {
+                    push_node(
+                        &mut stack,
+                        &mut root,
+                        XmlNode::Text(chars[i + 9..end].iter().collect()),
+                    );
                 }
+                i = end + 3;
+                continue;
             }
             // Processing instruction or doctype → dropped (FXP default).
             if starts_with(&chars, i, "<?") || starts_with(&chars, i, "<!") {
@@ -138,9 +139,14 @@ pub fn parse_lenient(xml: &str) -> Result<Vec<XmlNode>, XmlParseError> {
                 flush_text!();
                 // Close the innermost matching open element; everything
                 // opened after it is implicitly closed (probed FXP rule).
-                if let Some(pos) = stack.iter().rposition(|(t, _, _)| *t == name) {
+                if let Some(&pos) = positions.get(&name).and_then(|p| p.last()) {
                     while stack.len() > pos {
                         let (tag, attrs, children) = stack.pop().expect("nonempty");
+                        let indices = positions.get_mut(&tag).expect("open tag");
+                        indices.pop();
+                        if indices.is_empty() {
+                            positions.remove(&tag);
+                        }
                         push_node(
                             &mut stack,
                             &mut root,
@@ -215,6 +221,7 @@ pub fn parse_lenient(xml: &str) -> Result<Vec<XmlNode>, XmlParseError> {
                     },
                 );
             } else {
+                positions.entry(name.clone()).or_default().push(stack.len());
                 stack.push((name, attrs, Vec::new()));
             }
             i = j;
@@ -335,39 +342,33 @@ fn decode_entities(text: &str) -> String {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '&' {
-            if let Some(end) = chars[i + 1..].iter().position(|&c| c == ';') {
-                let body: String = chars[i + 1..i + 1 + end].iter().collect();
-                let decoded = match body.as_str() {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    _ => {
-                        if let Some(hex) =
-                            body.strip_prefix("#x").or_else(|| body.strip_prefix("#X"))
-                        {
-                            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-                        } else if let Some(dec) = body.strip_prefix('#') {
-                            dec.parse::<u32>().ok().and_then(char::from_u32)
-                        } else {
-                            None
-                        }
+    // Each ampersand ends the preceding candidate, even without a semicolon.
+    let mut segments = text.split('&');
+    out.push_str(segments.next().unwrap_or_default());
+    for segment in segments {
+        if let Some((body, tail)) = segment.split_once(';') {
+            let decoded = match body {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => body.strip_prefix('#').and_then(|n| {
+                    match n.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                        None => n.parse().ok(),
                     }
-                };
-                if let Some(c) = decoded {
-                    out.push(c);
-                    i = i + 1 + end + 1;
-                    continue;
-                }
+                    .and_then(char::from_u32)
+                }),
+            };
+            if let Some(c) = decoded {
+                out.push(c);
+                out.push_str(tail);
+                continue;
             }
         }
-        out.push(chars[i]);
-        i += 1;
+        out.push('&');
+        out.push_str(segment);
     }
     out
 }
@@ -403,6 +404,21 @@ mod tests {
             tree = el("a", vec![], vec![tree]);
         }
         drop(tree);
+    }
+
+    #[test]
+    fn cdata_is_literal_and_stray_closes_leave_repeated_tags_intact() {
+        assert_eq!(
+            parse_lenient("&lt;<![CDATA[&amp;&#65;]]>&gt;").unwrap(),
+            ["<", "&amp;&#65;", ">"].map(|s| XmlNode::Text(s.into()))
+        );
+        let xml = format!("<a><a><b/></a>{}</a>", "</missing>".repeat(10000));
+        assert_eq!(
+            parse_lenient(&xml).unwrap(),
+            parse_lenient("<a><a><b/></a></a>").unwrap()
+        );
+        let raw = "&".repeat(100000);
+        assert_eq!(decode_entities(&format!("{raw}&amp;")), format!("{raw}&"));
     }
 
     #[test]

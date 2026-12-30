@@ -197,16 +197,18 @@ pub fn resolve_bundle_root() -> Option<PathBuf> {
 /// — ASCII digits only; `0x10`, `1_000`, and fullwidth digits are rejected
 /// like the TS regex (which deliberately avoids `\d` for parity reasons).
 fn parse_session_idle_timeout(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim();
+    parse_decimal(raw.trim()).filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn parse_decimal(trimmed: &str) -> Option<f64> {
     let bytes = trimmed.as_bytes();
-    let decimal = |b: u8| b.is_ascii_digit();
     let mut i = 0;
     if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
         i += 1;
     }
     let int_digits = {
         let start = i;
-        while i < bytes.len() && decimal(bytes[i]) {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
         i - start
@@ -215,7 +217,7 @@ fn parse_session_idle_timeout(raw: &str) -> Option<f64> {
     if i < bytes.len() && bytes[i] == b'.' {
         i += 1;
         let start = i;
-        while i < bytes.len() && decimal(bytes[i]) {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
         frac_digits = i - start;
@@ -229,7 +231,7 @@ fn parse_session_idle_timeout(raw: &str) -> Option<f64> {
             i += 1;
         }
         let start = i;
-        while i < bytes.len() && decimal(bytes[i]) {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
         if i - start == 0 {
@@ -239,10 +241,7 @@ fn parse_session_idle_timeout(raw: &str) -> Option<f64> {
     if i != bytes.len() {
         return None;
     }
-    match trimmed.parse::<f64>() {
-        Ok(v) if v.is_finite() && v > 0.0 => Some(v),
-        _ => None,
-    }
+    trimmed.parse().ok()
 }
 
 pub fn files_complete(excel: &Path) -> bool {
@@ -549,49 +548,7 @@ pub fn js_parse_number(raw: &str) -> f64 {
         "-infinity" => return f64::NEG_INFINITY,
         _ => {}
     }
-    // Decimal + exponent; reject strings JS rejects (trailing garbage,
-    // hex-float spellings, underscores).
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    let int_digits = {
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        i - start
-    };
-    let mut frac_digits = 0;
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        frac_digits = i - start;
-    }
-    if int_digits == 0 && frac_digits == 0 {
-        return f64::NAN;
-    }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i - start == 0 {
-            return f64::NAN;
-        }
-    }
-    if i != bytes.len() {
-        return f64::NAN;
-    }
-    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+    parse_decimal(trimmed).unwrap_or(f64::NAN)
 }
 
 /// Bun's listen() interpretation of `Number(PORT)` output, pinned by the

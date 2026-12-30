@@ -559,10 +559,9 @@ mod images_interop {
             timeout_ms: u64,
             limit: u64,
         ) -> Result<u64, TransportError> {
-            let _ = (url, dest, timeout_ms, limit);
-            Err(TransportError::Network(
-                "bounded transfer unsupported by fixture".into(),
-            ))
+            self.download_limited(url, dest, timeout_ms, limit)
+                .await
+                .map(|stats| stats.bytes)
         }
 
         async fn fetch_json(&self, url: &str, _t: u64) -> Result<Value, TransportError> {

@@ -1,6 +1,5 @@
 //! One admission boundary for sync and offline readers of immutable datasets.
 use super::{
-    digest::hash_file,
     sqlite::GameDb,
     validation::{self, Observation},
 };
@@ -52,7 +51,8 @@ pub(crate) fn admit(
 ) -> Result<Arc<GameDb>, String> {
     let flight = flight(path)?;
     let _guard = flight.lock().map_err(|e| e.to_string())?;
-    let observed = Observation::begin(path)?;
+    let _lease = validation::reader_lease(path)?;
+    let mut observed = Observation::begin(path)?;
     // Authenticate managed bytes before opening them through SQLite. A live
     // process receipt already covers these exact bytes and file identity.
     let reused = if let Some(expected) = expected {
@@ -61,7 +61,7 @@ pub(crate) fn admit(
         }
         let reused = !fresh
             && validation::verified_digest(path, &expected.sha256, mode == ValidationMode::Strict);
-        if !reused && hash_file(path)? != expected.sha256 {
+        if !reused && observed.sha256()? != expected.sha256 {
             return Err("SQLite file size/SHA-256 mismatch".into());
         }
         observed.check()?;

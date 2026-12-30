@@ -1,7 +1,7 @@
 //! Rust implementations of TS Wiki text helpers. Fixed ECMAScript expressions
 //! are executed by the standalone native regex component, without a JS VM.
 
-use crate::text::regex_compat::{JsRegex, DOT_ALL, IGNORE_CASE};
+use crate::text::regex_compat::{JsRegex, IGNORE_CASE};
 
 struct Rules {
     clean: Vec<(JsRegex, &'static str, bool)>,
@@ -16,24 +16,26 @@ impl Rules {
         let compile = |p: &str, flags| JsRegex::compile_flags(p, flags);
         let redirect = r"#\s*(?:重定向|REDIRECT)";
         let clean = [
-            (r#"\s*"[^"]*"\s*:\s*"[^"]*"\s*,?\s*"#, " ", true, 0),
+            // Start only at the beginning of a whitespace run.
+            (
+                r#"(?:(?<!\s)\s+)?"[^"]*"\s*:\s*"[^"]*"\s*,?\s*"#,
+                " ",
+                true,
+                0,
+            ),
             (r"\|[一-鿿\w]+\s*=[^\n]*", "", true, 0),
             (redirect, "", false, IGNORE_CASE),
             (r"[ \t]+", " ", true, 0),
             (r",{2,}", "", true, 0),
             (r"\n{2,}", "\n", true, 0),
-            (r"^[ ,\n]+|[ ,\n]+$", "", true, 0),
         ]
         .into_iter()
         .map(|(p, replacement, global, flags)| Ok((compile(p, flags)?, replacement, global)))
         .collect::<Result<_, String>>()?;
-        let html = [
-            (r"@(font-face|keyframes|media|import|charset|namespace|supports|page)[^{]*\{[^}]*\}|\(window\.RLQ\s*\|\|\s*\[\]\)\.push\([^)]*\)|<style[^>]*>.*?</style>|<script[^>]*>.*?</script>", "", true, IGNORE_CASE | DOT_ALL),
-            (r"<[^>]+>", "", true, 0),
-            (r"[ \t]+", " ", true, 0),
-            (r"\n{3,}", "\n\n", true, 0),
-        ].into_iter().map(|(p, replacement, global, flags)|
-            Ok((compile(p, flags)?, replacement, global))).collect::<Result<_, String>>()?;
+        let html = [(r"[ \t]+", " ", true, 0), (r"\n{3,}", "\n\n", true, 0)]
+            .into_iter()
+            .map(|(p, replacement, global, flags)| Ok((compile(p, flags)?, replacement, global)))
+            .collect::<Result<_, String>>()?;
         let technical = [
             r"/(?:spine|data|db|lua|json|module)(?:$|[/:._-])",
             r"\.(?:json|lua)$",
@@ -71,6 +73,8 @@ fn replace_rules(text: &str, rules: &[(JsRegex, &str, bool)]) -> Result<String, 
 
 /// Preserve intermediate UTF-16 surrogate units until both numeric passes
 /// finish: adjacent surrogate entities can produce a valid astral character.
+/// Out-of-range code points (`> 0x10ffff`) remain rejected to match the frozen
+/// JS `String.fromCodePoint` contract.
 fn numeric_entities(text: &[u16], hex: bool) -> Result<Vec<u16>, String> {
     let mut out = Vec::with_capacity(text.len());
     let mut i = 0;
@@ -125,7 +129,7 @@ fn numeric_entities(text: &[u16], hex: bool) -> Result<Vec<u16>, String> {
 fn unescape_with_rules(text: &str, rules: &Rules) -> Result<String, String> {
     let decimal = numeric_entities(&text.encode_utf16().collect::<Vec<_>>(), false)?;
     let hex = numeric_entities(&decimal, true)?;
-    let decoded = String::from_utf16(&hex).map_err(|_| "Invalid string encoding in HTML entity")?;
+    let decoded = String::from_utf16_lossy(&hex);
     rules.named.replace(&decoded, true, |entity| {
         let name = &entity[1..entity.len() - 1];
         // The frozen helper's entity table is an ordinary JS object: these
@@ -179,14 +183,97 @@ pub fn unescape_html_entities(text: &str) -> Result<String, String> {
 }
 
 pub fn clean_snippet(snippet: &str) -> Result<String, String> {
-    with_rules(|r| replace_rules(snippet, &r.clean))
+    let clean = with_rules(|r| replace_rules(snippet, &r.clean))?;
+    Ok(clean.trim_matches([' ', ',', '\n']).to_owned())
+}
+
+/// Match the fixed CSS, RLQ, style and script alternatives left to right.
+/// A failed search for a required terminator rules out every later start
+/// of the same kind, so malformed blocks cannot rescan the suffix.
+fn strip_blocks(text: &str) -> String {
+    const AT_RULES: [&str; 8] = [
+        "font-face",
+        "keyframes",
+        "media",
+        "import",
+        "charset",
+        "namespace",
+        "supports",
+        "page",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut disabled = [false; 4];
+    let mut cursor = 0;
+    let mut copied = 0;
+    let mut out = String::with_capacity(text.len());
+    while let Some(offset) = lower[cursor..].find(['@', '(', '<']) {
+        let start = cursor + offset;
+        cursor = start + 1;
+        let rest = &lower[cursor..];
+        let (kind, body, close) = match lower.as_bytes()[start] {
+            b'@' if !disabled[0] && AT_RULES.iter().any(|rule| rest.starts_with(rule)) => {
+                (0, rest.split_once('{').map(|(_, body)| body), "}")
+            }
+            b'<' if !disabled[1] && rest.starts_with("style") => {
+                (1, rest.split_once('>').map(|(_, body)| body), "</style>")
+            }
+            b'<' if !disabled[2] && rest.starts_with("script") => {
+                (2, rest.split_once('>').map(|(_, body)| body), "</script>")
+            }
+            b'(' if !disabled[3] => {
+                let Some(body) = rest
+                    .strip_prefix("window.rlq")
+                    .and_then(|s| s.trim_start_matches(js_whitespace).strip_prefix("||"))
+                    .and_then(|s| {
+                        s.trim_start_matches(js_whitespace)
+                            .strip_prefix("[]).push(")
+                    })
+                else {
+                    continue;
+                };
+                (3, Some(body), ")")
+            }
+            _ => continue,
+        };
+        let Some((_, tail)) = body.and_then(|s| s.split_once(close)) else {
+            disabled[kind] = true;
+            continue;
+        };
+        out.push_str(&text[copied..start]);
+        cursor = text.len() - tail.len();
+        copied = cursor;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Equivalent to /<[^>]+>/g, including the nonempty content requirement.
+fn strip_tags(mut text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    while let Some((before, rest)) = text.split_once('<') {
+        out.push_str(before);
+        match rest.split_once('>') {
+            Some(("", tail)) => {
+                out.push_str("<>");
+                text = tail;
+            }
+            Some((_, tail)) => text = tail,
+            None => {
+                out.push('<');
+                text = rest;
+                break;
+            }
+        }
+    }
+    out.push_str(text);
+    out
 }
 
 pub fn strip_html(text: &str) -> Result<String, String> {
     with_rules(|r| {
-        let out = replace_rules(text, &r.html[..2])?;
+        let out = strip_tags(&strip_blocks(text));
         let out = unescape_with_rules(&out, r)?;
-        let out = replace_rules(&out, &r.html[2..])?;
+        let out = replace_rules(&out, &r.html)?;
         Ok(out.trim_matches(js_whitespace).to_owned())
     })
 }
@@ -234,7 +321,23 @@ mod tests {
     }
 
     #[test]
+    fn malformed_entities_and_unterminated_markup_are_local_failures() {
+        assert_eq!(unescape_html_entities("a&#55296;b").unwrap(), "a\u{FFFD}b");
+        assert!(unescape_html_entities("&#x110000;").is_err());
+        assert!(unescape_html_entities("&#99999999999999;").is_err());
+        assert_eq!(unescape_html_entities("&#55357;&#xDE00;").unwrap(), "😀");
+        assert_eq!(strip_html(&"<script>".repeat(20000)).unwrap(), "");
+        let raw = "@media<".repeat(20000);
+        assert_eq!(strip_html(&raw).unwrap(), raw);
+        assert_eq!(
+            clean_snippet(&format!("{}x", " ".repeat(100000))).unwrap(),
+            "x"
+        );
+    }
+
+    #[test]
     fn snippet_cleanup_drops_json_and_pipe_fragments() {
+        assert_eq!(clean_snippet(r#""a":"b", "c":"d", rest"#).unwrap(), "rest");
         assert_eq!(clean_snippet(r#"  "key": "value", rest"#).unwrap(), "rest");
         assert_eq!(clean_snippet("|参数=值\n正文").unwrap(), "正文");
         // The REDIRECT marker is removed but the target link stays; the
@@ -248,6 +351,10 @@ mod tests {
 
     #[test]
     fn strip_html_removes_css_js_blocks_and_tags() {
+        assert_eq!(
+            strip_html("a@MEDIA screen {x}b<ScRiPt>c</SCRIPT>d<>").unwrap(),
+            "abd<>"
+        );
         let html = "<style>a{color:red}</style><p>正文</p><script>evil()</script>尾";
         assert_eq!(strip_html(html).unwrap(), "正文尾");
         // Entity decode happens after tag stripping.

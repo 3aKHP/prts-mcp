@@ -136,6 +136,9 @@ docker run -d --name prts-mcp -p 127.0.0.1:3000:3000 -e PRTS_TRANSPORT=http -v /
 - **原图分片开关（`ORIGINAL_IMAGE`）**：
   - `ORIGINAL_IMAGE=false`（默认）：仅同步 `large`（最大 1024px）与 `preview`（最大 256px）两个常用分辨率变体；
   - `ORIGINAL_IMAGE=true`：额外同步未缩放的原始分辨率分片（`original`）。
+- **本地立绘准入与读取上限**：
+  - v1/v2 同步准入、`prtsctl data verify` 与本地 `operator_artwork` 读取统一执行固定安全上限：`index.json` 最大 **64 MiB**，单张本地 PNG 最大 **32 MiB**，并校验 PNG 文件头魔数、声明字节数、SHA-256 摘要与代际目录符号链接边界。
+  - 以上本地上限为固定边界，不受在线 Wiki 图片限制变量 `PRTS_MAX_IMAGE_BYTES` 影响。
 - **容量与流量规划**：开启 `LOCAL_IMAGE=true` 会下载并解压 **数 GB 级别**的 PNG 资产（再开启 `ORIGINAL_IMAGE=true` 会进一步成倍增加体积）。请务必在宿主机磁盘空间充裕、且网络不按高昂流量计费的环境下开启。
 
 ---

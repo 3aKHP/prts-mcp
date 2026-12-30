@@ -11,11 +11,13 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 ### Security
 
 - **Query blocking isolation, 30s timeout & 16 MiB native regex heap limit**: Routed synchronous SQLite- and JSON-backed tool execution and local `operator_artwork` reads onto bounded `spawn_blocking` workers with cooperative cancellation and a 30-second combined queueing and execution deadline (returning JSON-RPC `-32000` on timeout), and isolated `/debug/cache` and `/debug/metrics` snapshots onto bounded diagnostic workers with cooperative cancellation and the same 30-second deadline (returning HTTP `504` with a plain JSON error object on timeout); enforced a 16 MiB per-call heap cap inside `native/regexp.c` with OOM bytecode guards and compilation-loop cancellation in vendored `libregexp.c` (`vendor/quickjs-regexp/SOURCE.json` updated); and added a `Drop` guard on HTTP metrics `RequestToken` so aborted requests release `in_flight` counters (#424).
+- **Storage, archive, local artwork & `issue-seal` integrity hardening**: Rejected Windows drive prefixes, NTFS alternate data streams (`:`), and NUL bytes in archive/directory path resolution; acquired `.sqlite.lease` before hashing during SQLite admission and verified SHA-256 digests before opening untrusted SQLite files during inspection; enforced PNG magic-header, size-cap, SHA-256 digest, and symlink-containment checks on local `operator_artwork` reads; and verified SHA-256 integrity pins for `.github/pages/seal/vendor-crypto.js` and `seal.js` before `node:vm` evaluation in `tools/ci/issue-seal.mjs`.
 
 ### Fixed
 
-- **Modern MCP envelope & routing-header validation**: Validate `_meta` envelope types (`protocolVersion`, `clientCapabilities`, optional `clientInfo.{name,version}`), single-valued routing headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` including `=?base64?...?=` sentinel decoding), and notification handling on modern `2026-07-28` requests without altering legacy protocol behavior.
-- **Sync diagnostics, mirror validation & local I/O isolation**: Redact untrusted release tags and URLs from sync discovery and manifest verification errors, unify strict `GITHUB_MIRRORS` validation across `prtsctl config validate`, `config set`, `config show`, and `runtime config diff`/`reload` (while keeping startup warn-and-skip compatibility), separate `TransportError::LocalIo` from mirror-retriable network errors, and harden `atomic_write_json` and `source_guard` temporary marker cleanup.
+- **Modern MCP envelope & routing-header validation**: Validate `_meta` envelope types (`protocolVersion`, `clientCapabilities`, optional `clientInfo.{name,version}`), single-valued routing headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` including `=?base64?...?=` sentinel decoding), and notification handling on modern `2026-07-28` requests without altering legacy protocol behavior (#429).
+- **Sync diagnostics, mirror validation & local I/O isolation**: Redact untrusted release tags and URLs from sync discovery and manifest verification errors, unify strict `GITHUB_MIRRORS` validation across `prtsctl config validate`, `config set`, `config show`, and `runtime config diff`/`reload` (while keeping startup warn-and-skip compatibility), separate `TransportError::LocalIo` from mirror-retriable network errors, and harden `atomic_write_json` and `source_guard` temporary marker cleanup (#429).
+- **CLI TOML editing, Wiki parser bounds & sync release hygiene**: Auto-create missing `[runtime]` (and optional) TOML tables in `prtsctl config set` on minimal `schema_version = 1` files; eliminate quadratic scans in Wiki template XML/batch rendering and text entity decoding while fixing CDATA double-decoding and isolated surrogate numeric entities; filter `draft` and `prerelease` GitHub releases consistently across discovery and delta enumeration; enforce release manifest identity checks; and bound v2 artwork predecessor chains (128 hops) with `.index.tmp` cleanup and blocking-pool offload.
 
 ## [3.3.3] - 2026-12-29
 
@@ -207,6 +209,8 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 - **SQLite memoir dictionaries**: keep character dictionaries with their pinned database generation when a custom database path is atomically replaced.
 
 ## [3.1.0] - 2026-10-18
+
+### Added
 
 - **Experimental SQLite data backend (3.1)**: opt in with `PRTS_DATA_BACKEND=sqlite`, or select a precompiled offline file with `PRTS_DATA_DB`. JSON remains the default, including legacy paths, volumes and sync switches. Only the selected backend runs game-data sync and caches; installed fallback data remains JSON. A default switch is planned for 3.2, with JSON support retained throughout 3.x.
 

@@ -256,25 +256,25 @@ async fn verify_release_manifest(
         ));
     }
     if let Some(parsed) = super::discovery::parse_data_tag(tag) {
-        if let Some(source) = response.get("source") {
-            if source.get("versionId").and_then(|v| v.as_str()) != Some(parsed.version_id.as_str())
-            {
-                return Err(SyncError::message(
-                    "manifest source version does not match release tag",
-                ));
-            }
+        let revision = response.get("publicationRevision");
+        // Legacy r1 manifests may carry only assets. A revisioned manifest
+        // must bind both the source and the publication to the selected tag.
+        if (parsed.revision != 1 || revision.is_some())
+            && revision.and_then(Value::as_u64) != Some(parsed.revision)
+        {
+            return Err(SyncError::Message(format!(
+                "manifest publicationRevision mismatch, expected {}",
+                parsed.revision
+            )));
         }
-        if parsed.revision > 1 {
-            // datarev releases must declare their revision; a missing field
-            // means the manifest was not produced by the revision pipeline.
-            if response.get("publicationRevision").and_then(|v| v.as_f64())
-                != Some(parsed.revision as f64)
-            {
-                return Err(SyncError::Message(format!(
-                    "manifest publicationRevision mismatch, expected {}",
-                    parsed.revision
-                )));
-            }
+        if (revision.is_some()
+            || response.get("source").is_some()
+            || response.get("sqlite").is_some())
+            && response["source"]["versionId"].as_str() != Some(&parsed.version_id)
+        {
+            return Err(SyncError::message(
+                "manifest source version does not match release tag",
+            ));
         }
     }
     let expected = response.get("assets").and_then(|a| a.get(&spec.asset_name));
@@ -683,6 +683,36 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsafe_story_member_preserves_active_zip_and_metadata() {
+        let (dir, spec) = temp_spec("unsafe-story-member");
+        write_story_zip(&spec);
+        write_meta(&spec, "previous", "2026-01-01T00:00:00Z");
+        let old_zip = std::fs::read(&spec.local_zip).unwrap();
+        let old_meta = std::fs::read(release_cache_path(&spec)).unwrap();
+        let candidate = dir.join("candidate.zip");
+        write_zip_entries(
+            &candidate,
+            &[
+                ("zh_CN/gamedata/excel/story_review_table.json", b"{}"),
+                ("zh_CN/storyinfo.json", b"{}"),
+                ("zh_CN/gamedata/story/event:chapter.json", b"{}"),
+            ],
+        )
+        .unwrap();
+        let transport = FakeTransport::new(vec![]);
+        let url = "https://github.com/asset";
+        transport.push_download(url, Ok(std::fs::read(candidate).unwrap()));
+        let err = download_release_asset(&transport, &spec, "data-next", url, 100)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Unsafe dataset path"), "{err}");
+        assert_eq!(std::fs::read(&spec.local_zip).unwrap(), old_zip);
+        assert_eq!(std::fs::read(release_cache_path(&spec)).unwrap(), old_meta);
+        assert!(release_zip_error(&spec).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1384,7 +1414,9 @@ mod tests {
                 "unsupported contractVersion",
             ),
             (
-                Ok(json!({"contractVersion": contract, "source": {"versionId": "other"}})),
+                Ok(
+                    json!({"contractVersion": contract, "source": {"versionId": "other"}, "publicationRevision": 2}),
+                ),
                 "source version",
             ),
             (
@@ -1393,11 +1425,17 @@ mod tests {
             ),
             (
                 Ok(json!({"contractVersion": contract, "publicationRevision": 2})),
+                "source version",
+            ),
+            (
+                Ok(
+                    json!({"contractVersion": contract, "publicationRevision": 2, "source":{"versionId":injected}}),
+                ),
                 "no valid entry",
             ),
             (
                 Ok(
-                    json!({"contractVersion": contract, "publicationRevision": 2, "assets": {"zh_CN.zip": {"size": 1, "sha256": injected}}}),
+                    json!({"contractVersion": contract, "publicationRevision": 2, "source":{"versionId":injected}, "assets": {"zh_CN.zip": {"size": 1, "sha256": injected}}}),
                 ),
                 "manifest mismatch",
             ),
@@ -1423,6 +1461,16 @@ mod tests {
     #[tokio::test]
     async fn manifest_shape_errors_fail_closed() {
         for (name, manifest, needle) in [
+            (
+                "wrong r1 revision",
+                json!({"contractVersion":"prts-mcp-data/v1","source":{"versionId":VID},"publicationRevision":2}),
+                "publicationRevision",
+            ),
+            (
+                "revision without source",
+                json!({"contractVersion":"prts-mcp-data/v1","publicationRevision":1}),
+                "source version",
+            ),
             (
                 "bad contract",
                 json!({"contractVersion": "unknown"}),

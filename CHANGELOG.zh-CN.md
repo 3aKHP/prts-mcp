@@ -6,16 +6,18 @@
 
 2.8.1 基线时的原始分语言更新日志可在 [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) 查看（[Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)），1.7.1 与 1.7.2 的维护记录来自已发布的 [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) 与 [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) 标签。
 
-## [Unreleased]
+## [未发布]
 
 ### 安全
 
 - **查询阻塞隔离、30 秒超时与 16 MiB 原生正则堆上限**：将同步 SQLite 与 JSON 后端工具执行以及本地 `operator_artwork` 读取统一迁入有界 `spawn_blocking` 工作池，配合协作式取消与覆盖排队加执行的 30 秒超时（超时返回 JSON-RPC `-32000`），并将 `/debug/cache` 与 `/debug/metrics` 快照隔离至带协作式取消的有界诊断工作池（同样 30 秒超时，超时返回 HTTP `504` 与纯 JSON 错误对象）；在 `native/regexp.c` 实施单次编译/执行 16 MiB 堆上限，并在内置 `libregexp.c` 补齐分配失败局部字节码防护与编译循环取消轮询（同步更新 `vendor/quickjs-regexp/SOURCE.json`）；为 HTTP 指标 `RequestToken` 增加 `Drop` 守卫，确保中断请求正确归还 `in_flight` 计数（#424）。
+- **存储路径、本地立绘与 `issue-seal` 完整性加固**：在归档与目录路径解析中拒绝 Windows 盘符前缀、NTFS 备用数据流（`:`）与 NUL 字节；SQLite 准入流程改为先持有 `.sqlite.lease` 再计算摘要，只读巡检改为先校验 SHA-256 再打开不可信 SQLite 文件；为本地 `operator_artwork` 读取补充 PNG 魔数、文件大小上限、SHA-256 摘要及符号链接隔离校验；并在 `tools/ci/issue-seal.mjs` 执行 `node:vm` 前校验 `.github/pages/seal/vendor-crypto.js` 与 `seal.js` 的 SHA-256 指纹。
 
 ### 修复
 
-- **现代 MCP 信封与路由请求头校验**：对 `2026-07-28` 现代协议请求补齐 `_meta` 字段类型校验（`protocolVersion`、`clientCapabilities`、可选 `clientInfo.{name,version}`）、单值路由头校验（`MCP-Protocol-Version`、`Mcp-Method`、`Mcp-Name` 含 `=?base64?...?=` 解码）以及无 `id` 通知消息防护，保持 Legacy 协议行为不变。
-- **同步诊断脱敏、镜像校验统一与本地 I/O 错误隔离**：从同步发现与清单校验错误中移除不可信远端标签与 URL，统一 `prtsctl config validate`、`config set`、`config show` 与 `runtime config diff`/`reload` 的 `GITHUB_MIRRORS` 严格校验（同时保留服务端启动时的告警跳过兼容策略），将 `TransportError::LocalIo` 从镜像级联重试路径中隔离，并加固 `atomic_write_json` 落盘刷盘与 `source_guard` 残留临时标记清理。
+- **现代 MCP 信封与路由请求头校验**：对 `2026-07-28` 现代协议请求补齐 `_meta` 字段类型校验（`protocolVersion`、`clientCapabilities`、可选 `clientInfo.{name,version}`）、单值路由头校验（`MCP-Protocol-Version`、`Mcp-Method`、`Mcp-Name` 含 `=?base64?...?=` 解码）以及无 `id` 通知消息防护，保持 Legacy 协议行为不变（#429）。
+- **同步诊断脱敏、镜像校验统一与本地 I/O 错误隔离**：从同步发现与清单校验错误中移除不可信远端标签与 URL，统一 `prtsctl config validate`、`config set`、`config show` 与 `runtime config diff`/`reload` 的 `GITHUB_MIRRORS` 严格校验（同时保留服务端启动时的告警跳过兼容策略），将 `TransportError::LocalIo` 从镜像级联重试路径中隔离，并加固 `atomic_write_json` 落盘刷盘与 `source_guard` 残留临时标记清理（#429）。
+- **CLI TOML 编辑、Wiki 解析复杂度与同步发现治理**：修复 `prtsctl config set` 在精简 `schema_version = 1` TOML 缺少 `[runtime]` 等可选表时报错的问题并自动补建目标表；消除 Wiki 模板 XML/批量渲染与实体解码中的平方级扫描开销，修复 CDATA 二次实体解码及孤立代理项数字实体异常；在发布发现与增量枚举中统一过滤 `draft`/`prerelease` 发布并收紧清单身份校验；同时为 v2 立绘前驱链增加 128 跳上限、`.index.tmp` 全路径清理与阻塞池卸载。
 
 ## [3.3.3] - 2026-12-29
 
@@ -207,6 +209,8 @@
 - **SQLite 密录字典**：自定义数据库路径被原子替换时，角色字典与读取中的数据库代际保持一致。
 
 ## [3.1.0] - 2026-10-18
+
+### 新增
 
 - **实验性 SQLite 数据后端（3.1）**：设置 `PRTS_DATA_BACKEND=sqlite` 启用，或通过 `PRTS_DATA_DB` 选择预编译离线 DB。默认仍为 JSON，保留旧路径、数据卷和同步开关；只运行所选后端的游戏数据同步与缓存，安装包备用数据继续为 JSON。计划在 3.2 翻转普通默认值，3.x 持续支持 JSON。
 

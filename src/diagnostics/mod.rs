@@ -174,106 +174,18 @@ impl CacheRegistry {
 
     fn cache_snapshot(&self) -> Value {
         let mut slots = self.slots.lock().expect("cache registry lock");
-        for name in DATASET_SLOTS.iter().chain(OTHER_SLOTS.iter()) {
-            slots
-                .entry((*name).to_string())
+        // The public snapshot order differs from the invalidation groups.
+        let mut out: Map<String, Value> = CACHE_DOMAINS
+            .into_iter()
+            .map(|domain| (domain.to_owned(), Value::Object(Map::new())))
+            .collect();
+        for &name in DATASET_SLOTS.iter().chain(&OTHER_SLOTS) {
+            let slot = slots
+                .entry(name.to_owned())
                 .or_insert_with(|| Arc::new(CacheSlot::default()));
+            let (domain, key) = name.split_once(':').expect("qualified slot");
+            out[domain][key] = slot.stat_json();
         }
-        let empty_stat = || {
-            let mut obj = Map::new();
-            obj.insert("loaded".into(), json!(false));
-            obj.insert("count".into(), json!(0));
-            obj.insert("hits".into(), json!(0));
-            obj.insert("misses".into(), json!(0));
-            obj.insert("clears".into(), json!(0));
-            Value::Object(obj)
-        };
-        let pick = |full: &str| {
-            slots
-                .get(full)
-                .map(|s| s.stat_json())
-                .unwrap_or_else(empty_stat)
-        };
-        let domain = |entries: &[(&str, &str)]| {
-            let mut obj = Map::new();
-            for (key, full) in entries {
-                obj.insert((*key).to_string(), pick(full));
-            }
-            Value::Object(obj)
-        };
-        let mut out = Map::new();
-        out.insert(
-            "operator".into(),
-            domain(&[
-                ("character_table", "operator:character_table"),
-                ("handbook_table", "operator:handbook_table"),
-                ("charword_table", "operator:charword_table"),
-                ("name_to_id", "operator:name_to_id"),
-            ]),
-        );
-        out.insert(
-            "enemy".into(),
-            domain(&[
-                ("enemy_handbook", "enemy:enemy_handbook"),
-                ("enemy_database", "enemy:enemy_database"),
-                ("enemy_name_to_id", "enemy:enemy_name_to_id"),
-                ("enemy_search_records", "enemy:enemy_search_records"),
-            ]),
-        );
-        out.insert(
-            "stage".into(),
-            domain(&[
-                ("stage_table", "stage:stage_table"),
-                ("zone_table", "stage:zone_table"),
-                ("stages_map", "stage:stages_map"),
-                ("stage_search_records", "stage:stage_search_records"),
-            ]),
-        );
-        out.insert(
-            "stage_enemy".into(),
-            domain(&[(
-                "enemy_appearance_index",
-                "stage_enemy:enemy_appearance_index",
-            )]),
-        );
-        out.insert(
-            "item".into(),
-            domain(&[
-                ("items", "item:items"),
-                ("item_lookup", "item:item_lookup"),
-                ("item_search_records", "item:item_search_records"),
-            ]),
-        );
-        out.insert(
-            "search".into(),
-            domain(&[("search_records", "search:search_records")]),
-        );
-        out.insert(
-            "building".into(),
-            domain(&[
-                ("building_table", "building:building_table"),
-                ("building_skill_records", "building:building_skill_records"),
-            ]),
-        );
-        out.insert(
-            "skill".into(),
-            domain(&[
-                ("skill_table", "skill:skill_table"),
-                ("skill_search_records", "skill:skill_search_records"),
-            ]),
-        );
-        out.insert(
-            "story_search".into(),
-            domain(&[("story_search_index", "story_search:story_search_index")]),
-        );
-        out.insert(
-            "images".into(),
-            domain(&[("char_skins", "images:char_skins")]),
-        );
-        out.insert(
-            "artwork_mediawiki".into(),
-            domain(&[("image_cache", "artwork_mediawiki:image_cache")]),
-        );
         Value::Object(out)
     }
 }
@@ -486,18 +398,7 @@ impl RuntimeMetrics {
 
     fn observe_rss(&self) -> u64 {
         let rss = rss_bytes();
-        let mut high = self.rss_high_water.load(Ordering::Relaxed);
-        while rss > high {
-            match self.rss_high_water.compare_exchange(
-                high,
-                rss,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => high = actual,
-            }
-        }
+        self.rss_high_water.fetch_max(rss, Ordering::Relaxed);
         rss
     }
 
@@ -543,7 +444,7 @@ impl RuntimeMetrics {
             counters.total.fetch_add(1, Ordering::Relaxed);
             f64_add(&counters.duration_ms_total, elapsed_ms);
             f64_max(&counters.duration_ms_max, elapsed_ms);
-            fetch_max(&counters.rss_after_max, rss);
+            counters.rss_after_max.fetch_max(rss, Ordering::Relaxed);
         }
     }
 
@@ -698,16 +599,6 @@ fn f64_max(slot: &AtomicU64, value: f64) {
         match slot.compare_exchange(bits, value.to_bits(), Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return,
             Err(actual) => bits = actual,
-        }
-    }
-}
-
-fn fetch_max(slot: &AtomicU64, value: u64) {
-    let mut current = slot.load(Ordering::Relaxed);
-    while value > current {
-        match slot.compare_exchange(current, value, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(actual) => current = actual,
         }
     }
 }
