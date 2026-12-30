@@ -185,7 +185,10 @@ const ROLLBACK_FAILED_PREFIX: &str = "release publication rollback failed";
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct RollbackJournal {
     backup: Option<String>,
+    previous_zip_sha256: Option<String>,
+    previous_meta_sha256: Option<String>,
     target_meta_sha256: String,
+    target_zip_sha256: String,
 }
 
 fn rollback_journal_path(local_zip: &Path) -> PathBuf {
@@ -197,6 +200,24 @@ fn rollback_journal_path(local_zip: &Path) -> PathBuf {
         ".{}.rollback-pending.json",
         zip_basename(local_zip)
     ))
+}
+
+fn rollback_backup_prefix(local_zip: &Path) -> String {
+    format!(".{}.rollback-", zip_basename(local_zip))
+}
+
+fn is_rollback_backup_name(local_zip: &Path, name: &str) -> bool {
+    let prefix = rollback_backup_prefix(local_zip);
+    let Some(rest) = name.strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some(suffix) = rest.strip_suffix(".bak") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn is_safe_sibling_filename(name: &str) -> bool {
@@ -225,11 +246,38 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn hash_file_io(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = crate::storage::digest::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finish())
+}
+
+fn hash_file_optional(path: &Path) -> std::io::Result<Option<String>> {
+    match hash_file_io(path) {
+        Ok(digest) => Ok(Some(digest)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = crate::storage::digest::Sha256::new();
+    hasher.update(bytes);
+    hasher.finish()
+}
+
 fn sha256_json_value(value: &Value) -> Result<String, SyncError> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| SyncError::message(e.to_string()))?;
-    let mut hasher = crate::storage::digest::Sha256::new();
-    hasher.update(&bytes);
-    Ok(hasher.finish())
+    Ok(sha256_bytes(&bytes))
 }
 
 fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
@@ -246,20 +294,57 @@ fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Remove unreferenced `.{zip}.rollback-*.bak` backups left behind if a prior
+/// process crashed during backup preparation before publishing a journal. Must
+/// only be called under `.release.lock` after any active journal has been
+/// reconciled and removed.
+fn sweep_orphaned_rollback_backups(local_zip: &Path) {
+    let dir = local_zip
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_rollback_backup_name(local_zip, name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            let _ = remove_file_if_present(&path);
+        }
+    }
+}
+
 /// Reconcile a leftover publication journal from a previously interrupted or
 /// failed release commit under `.release.lock` before trusting the cached
 /// archive or metadata.
 ///
-/// - If `release_meta.json` already matches `target_meta_sha256`, the release
-///   committed cleanly before backup cleanup finished: remove the obsolete
-///   backup and journal without reverting `local_zip`.
-/// - Otherwise the release did not commit: restore the backup (or remove the
-///   redundant hard link if both names still identify the same file), or
-///   remove an uncommitted new archive when no prior backup existed.
+/// - Any indeterminate I/O error probing `release_meta.json` or `local_zip`
+///   fails closed without mutating the live archive, backup, or journal.
+/// - If `release_meta.json` matches `target_meta_sha256`, the release already
+///   committed: clean up the stale backup and journal without reverting `local_zip`.
+/// - If `release_meta.json` matches neither `target_meta_sha256` nor
+///   `previous_meta_sha256`, another writer (e.g. on a shared volume) already
+///   published a newer state: clean up our obsolete backup and journal without
+///   touching `local_zip`.
+/// - If `release_meta.json` still matches `previous_meta_sha256`, restore the
+///   previous archive (or unlink a redundant POSIX hard link, or recognize an
+///   already-completed restoration idempotently) before removing the journal.
+/// - Once no active journal remains, sweep orphaned backup files created prior
+///   to journal publication.
 fn reconcile_pending_rollback(spec: &ReleaseSpec) -> Result<(), SyncError> {
     let journal_path = rollback_journal_path(&spec.local_zip);
     match std::fs::symlink_metadata(&journal_path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            sweep_orphaned_rollback_backups(&spec.local_zip);
+            return Ok(());
+        }
         Err(err) => return Err(SyncError::Io(err)),
         Ok(_) => {}
     }
@@ -295,53 +380,107 @@ fn reconcile_pending_rollback(spec: &ReleaseSpec) -> Result<(), SyncError> {
         None => None,
     };
 
-    let current_meta_sha256 = crate::storage::digest::hash_file(&release_cache_path(spec)).ok();
-    if current_meta_sha256.as_deref() == Some(journal.target_meta_sha256.as_str()) {
-        // Metadata commit already succeeded: keep the committed live ZIP and
-        // finish cleaning up the stale backup and journal.
+    let current_meta_sha256 = hash_file_optional(&release_cache_path(spec)).map_err(|err| {
+        SyncError::Message(format!(
+            "{ROLLBACK_FAILED_PREFIX}: could not inspect release metadata during recovery ({err})"
+        ))
+    })?;
+
+    // Committed release OR superseded by another writer on a shared volume:
+    // never revert `local_zip`; only remove our stale backup and journal.
+    let committed = current_meta_sha256.as_deref() == Some(journal.target_meta_sha256.as_str());
+    let still_previous = current_meta_sha256 == journal.previous_meta_sha256;
+    if committed || !still_previous {
         if let Some(backup_path) = backup_path {
             remove_file_if_present(&backup_path).map_err(|err| {
                 SyncError::Message(format!(
-                    "{ROLLBACK_FAILED_PREFIX}: could not remove committed release backup at {} ({err})",
+                    "{ROLLBACK_FAILED_PREFIX}: could not remove stale release backup at {} ({err})",
                     backup_path.display()
                 ))
             })?;
         }
         remove_file_if_present(&journal_path).map_err(|err| {
             SyncError::Message(format!(
-                "{ROLLBACK_FAILED_PREFIX}: could not remove committed release journal at {} ({err})",
+                "{ROLLBACK_FAILED_PREFIX}: could not remove stale release journal at {} ({err})",
                 journal_path.display()
             ))
         })?;
+        sweep_orphaned_rollback_backups(&spec.local_zip);
         return Ok(());
     }
 
+    // Metadata still matches `previous_meta_sha256`: inspect `local_zip`
+    // strictly (distinguishing NotFound from indeterminate I/O errors).
+    let current_zip_sha256 = hash_file_optional(&spec.local_zip).map_err(|err| {
+        SyncError::Message(format!(
+            "{ROLLBACK_FAILED_PREFIX}: could not inspect live archive during recovery ({err})"
+        ))
+    })?;
+
     if let Some(backup_path) = backup_path {
-        if let Err(err) = std::fs::symlink_metadata(&backup_path) {
-            return Err(SyncError::Message(format!(
-                "{ROLLBACK_FAILED_PREFIX}: pending rollback backup at {} is unavailable ({err})",
-                backup_path.display()
-            )));
-        }
-        if same_file(&backup_path, &spec.local_zip) {
-            // Interruption happened after journaling the backup but before
-            // replacing `local_zip`: on POSIX, renaming one hard link over
-            // another is a no-op that leaves the redundant backup link behind.
-            remove_file_if_present(&backup_path).map_err(|err| {
-                SyncError::Message(format!(
-                    "{ROLLBACK_FAILED_PREFIX}: could not remove redundant rollback hard link at {} ({err})",
+        let prev_zip_sha = journal.previous_zip_sha256.as_deref();
+        match std::fs::symlink_metadata(&backup_path) {
+            Ok(_) => {
+                if same_file(&backup_path, &spec.local_zip) {
+                    // Interruption happened before replacing `local_zip`: on
+                    // POSIX, renaming one hard link over another is a no-op
+                    // that leaves the redundant backup link behind.
+                    remove_file_if_present(&backup_path).map_err(|err| {
+                        SyncError::Message(format!(
+                            "{ROLLBACK_FAILED_PREFIX}: could not remove redundant rollback hard link at {} ({err})",
+                            backup_path.display()
+                        ))
+                    })?;
+                } else if prev_zip_sha.is_some() && current_zip_sha256.as_deref() == prev_zip_sha {
+                    // `local_zip` already holds the previous archive bytes
+                    // (e.g. copy-fallback backup before replacement).
+                    remove_file_if_present(&backup_path).map_err(|err| {
+                        SyncError::Message(format!(
+                            "{ROLLBACK_FAILED_PREFIX}: could not remove redundant rollback backup at {} ({err})",
+                            backup_path.display()
+                        ))
+                    })?;
+                } else if current_zip_sha256.is_none()
+                    || current_zip_sha256.as_deref() == Some(journal.target_zip_sha256.as_str())
+                {
+                    std::fs::rename(&backup_path, &spec.local_zip).map_err(|err| {
+                        SyncError::Message(format!(
+                            "{ROLLBACK_FAILED_PREFIX}: pending rollback backup at {} could not be restored ({err})",
+                            backup_path.display()
+                        ))
+                    })?;
+                } else {
+                    // Another writer already placed unrelated archive bytes at
+                    // `local_zip`: avoid clobbering it and clean up our backup.
+                    remove_file_if_present(&backup_path).map_err(|err| {
+                        SyncError::Message(format!(
+                            "{ROLLBACK_FAILED_PREFIX}: could not remove superseded rollback backup at {} ({err})",
+                            backup_path.display()
+                        ))
+                    })?;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Idempotent recovery: if the backup was already moved back
+                // onto `local_zip` right before a crash prior to deleting the
+                // journal, `local_zip` already matches `previous_zip_sha256`.
+                if !(prev_zip_sha.is_some() && current_zip_sha256.as_deref() == prev_zip_sha) {
+                    return Err(SyncError::Message(format!(
+                        "{ROLLBACK_FAILED_PREFIX}: pending rollback backup at {} is missing while live archive does not match previous generation",
+                        backup_path.display()
+                    )));
+                }
+            }
+            Err(err) => {
+                return Err(SyncError::Message(format!(
+                    "{ROLLBACK_FAILED_PREFIX}: pending rollback backup at {} is unavailable ({err})",
                     backup_path.display()
-                ))
-            })?;
-        } else {
-            std::fs::rename(&backup_path, &spec.local_zip).map_err(|err| {
-                SyncError::Message(format!(
-                    "{ROLLBACK_FAILED_PREFIX}: pending rollback backup at {} could not be restored ({err})",
-                    backup_path.display()
-                ))
-            })?;
+                )));
+            }
         }
-    } else if std::fs::symlink_metadata(&spec.local_zip).is_ok() {
+    } else if current_zip_sha256.as_deref() == Some(journal.target_zip_sha256.as_str()) {
+        // No previous archive existed and `local_zip` holds our uncommitted
+        // target archive: remove it cleanly.
         remove_file_if_present(&spec.local_zip).map_err(|err| {
             SyncError::Message(format!(
                 "{ROLLBACK_FAILED_PREFIX}: uncommitted archive at {} could not be removed ({err})",
@@ -356,6 +495,7 @@ fn reconcile_pending_rollback(spec: &ReleaseSpec) -> Result<(), SyncError> {
             journal_path.display()
         ))
     })?;
+    sweep_orphaned_rollback_backups(&spec.local_zip);
     Ok(())
 }
 
@@ -377,10 +517,13 @@ fn is_hard_link_fallback_error(err: &std::io::Error) -> bool {
     false
 }
 
-/// Prepare a rollback backup of `local_zip` without removing its live path or
-/// blocking Tokio worker threads on full-archive copies. Rejects directory
-/// destinations before touching the filesystem.
-async fn prepare_zip_backup_async(local_zip: &Path) -> Result<Option<TempFileGuard>, SyncError> {
+/// Prepare a rollback backup of `local_zip` and compute its SHA-256 without
+/// removing its live path or blocking Tokio worker threads on full-archive
+/// copies or hashing. Rejects directory destinations before touching the
+/// filesystem.
+async fn prepare_zip_backup_async(
+    local_zip: &Path,
+) -> Result<Option<(TempFileGuard, String)>, SyncError> {
     let dir = local_zip
         .parent()
         .map(Path::to_path_buf)
@@ -401,18 +544,24 @@ async fn prepare_zip_backup_async(local_zip: &Path) -> Result<Option<TempFileGua
     }
 
     let backup_path = dir.join(format!(
-        ".{}.{}.bak",
-        zip_basename(local_zip),
+        "{}{}.bak",
+        rollback_backup_prefix(local_zip),
         random_suffix()
     ));
     let backup_guard = TempFileGuard::new(backup_path.clone());
     match std::fs::hard_link(local_zip, backup_guard.path()) {
-        Ok(()) => Ok(Some(backup_guard)),
+        Ok(()) => {
+            let hash_path = backup_guard.path().to_path_buf();
+            let sha256 = tokio::task::spawn_blocking(move || hash_file_io(&hash_path))
+                .await
+                .map_err(|e| SyncError::message(format!("zip backup hash worker failed: {e}")))??;
+            Ok(Some((backup_guard, sha256)))
+        }
         Err(err) if is_hard_link_fallback_error(&err) => {
-            // Offload full-archive backup copy onto Tokio's blocking pool with
-            // cancellation-safe ownership so slow volumes never stall async
-            // request handling or lease heartbeats, and dropping the future
-            // cleans up any partial `.bak` file cleanly.
+            // Offload full-archive backup copy + incremental SHA-256 onto
+            // Tokio's blocking pool with cancellation-safe ownership so slow
+            // volumes never stall async request handling or lease heartbeats,
+            // and dropping the future cleans up any partial `.bak` file cleanly.
             drop(backup_guard);
             enum CopyState {
                 Pending,
@@ -444,18 +593,31 @@ async fn prepare_zip_backup_async(local_zip: &Path) -> Result<Option<TempFileGua
             let src = local_zip.to_path_buf();
             let dst = backup_path;
             let worker_state = std::sync::Arc::clone(&state);
-            let copied = tokio::task::spawn_blocking(move || {
-                let copy_result = (|| -> std::io::Result<()> {
+            let (copied, sha256) = tokio::task::spawn_blocking(move || {
+                let copy_result = (|| -> std::io::Result<String> {
+                    use std::io::{Read as _, Write as _};
                     let mut src_file = std::fs::File::open(&src)?;
                     let mut dst_file = std::fs::File::create(&dst)?;
-                    std::io::copy(&mut src_file, &mut dst_file)?;
+                    let mut hasher = crate::storage::digest::Sha256::new();
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let n = src_file.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        dst_file.write_all(&buf[..n])?;
+                        hasher.update(&buf[..n]);
+                    }
                     dst_file.sync_all()?;
-                    Ok(())
+                    Ok(hasher.finish())
                 })();
-                if let Err(err) = copy_result {
-                    let _ = std::fs::remove_file(&dst);
-                    return Err(SyncError::Io(err));
-                }
+                let sha256 = match copy_result {
+                    Ok(sha) => sha,
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&dst);
+                        return Err(SyncError::Io(err));
+                    }
+                };
                 let mut s = worker_state.lock().expect("backup copy state lock");
                 match *s {
                     CopyState::Cancelled => {
@@ -465,14 +627,14 @@ async fn prepare_zip_backup_async(local_zip: &Path) -> Result<Option<TempFileGua
                     }
                     CopyState::Pending | CopyState::Ready(_) => {
                         *s = CopyState::Ready(dst.clone());
-                        Ok(dst)
+                        Ok((dst, sha256))
                     }
                 }
             })
             .await
             .map_err(|e| SyncError::message(format!("zip backup worker failed: {e}")))??;
             cancel_guard.disarmed = true;
-            Ok(Some(TempFileGuard::new(copied)))
+            Ok(Some((TempFileGuard::new(copied), sha256)))
         }
         Err(err) => Err(SyncError::Io(err)),
     }
@@ -580,6 +742,7 @@ where
         .download(asset_url, tmp.path(), timeout_ms)
         .await
         .map_err(|e| SyncError::Message(format!("{e} downloading {}", spec.asset_name)))?;
+    let target_zip_sha256 = stats.sha256.clone();
     if spec.verify_manifest {
         verify_release_manifest(transport, spec, tag, stats, timeout_ms).await?;
     }
@@ -621,10 +784,16 @@ where
         after_meta_stage,
     )
     .await?;
-    let backup = prepare_zip_backup_async(&spec.local_zip).await?;
+    let (backup, previous_zip_sha256) = match prepare_zip_backup_async(&spec.local_zip).await? {
+        Some((guard, sha)) => (Some(guard), Some(sha)),
+        None => (None, None),
+    };
     let journal_value = serde_json::to_value(&RollbackJournal {
         backup: backup.as_ref().map(|guard| zip_basename(guard.path())),
+        previous_zip_sha256,
+        previous_meta_sha256,
         target_meta_sha256,
+        target_zip_sha256,
     })
     .map_err(|e| SyncError::message(e.to_string()))?;
     let staged_journal = super::primitives::stage_atomic_write_json_async(
@@ -2196,7 +2365,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let backup_name = ".zh_CN.zip.test-backup.bak";
+        let prev_meta_sha = crate::storage::digest::hash_file(&release_cache_path(&spec)).unwrap();
+        let backup_name = ".zh_CN.zip.rollback-testbackup.bak";
         let backup_path = spec.local_zip.parent().unwrap().join(backup_name);
         std::fs::write(&backup_path, &old_zip).unwrap();
         let journal_path = rollback_journal_path(&spec.local_zip);
@@ -2204,7 +2374,10 @@ mod tests {
             &journal_path,
             &serde_json::to_value(&RollbackJournal {
                 backup: Some(backup_name.into()),
+                previous_zip_sha256: Some(sha256_bytes(&old_zip)),
+                previous_meta_sha256: Some(prev_meta_sha),
                 target_meta_sha256: "uncommitted-target-sha".into(),
+                target_zip_sha256: sha256_bytes(&new_zip),
             })
             .unwrap(),
         )
@@ -2293,7 +2466,7 @@ mod tests {
         let committed_meta_sha =
             crate::storage::digest::hash_file(&release_cache_path(&spec)).unwrap();
 
-        let backup_name = ".zh_CN.zip.old-backup.bak";
+        let backup_name = ".zh_CN.zip.rollback-oldbackup.bak";
         let backup_path = spec.local_zip.parent().unwrap().join(backup_name);
         std::fs::write(&backup_path, &old_zip).unwrap();
         let journal_path = rollback_journal_path(&spec.local_zip);
@@ -2301,7 +2474,10 @@ mod tests {
             &journal_path,
             &serde_json::to_value(&RollbackJournal {
                 backup: Some(backup_name.into()),
+                previous_zip_sha256: Some(sha256_bytes(&old_zip)),
+                previous_meta_sha256: Some("previous-meta-sha".into()),
                 target_meta_sha256: committed_meta_sha,
+                target_zip_sha256: sha256_bytes(&new_zip),
             })
             .unwrap(),
         )
@@ -2346,9 +2522,10 @@ mod tests {
         .await
         .unwrap();
 
+        let prev_meta_sha = crate::storage::digest::hash_file(&release_cache_path(&spec)).unwrap();
         // Simulate interruption after publishing the journal with a hard-linked
         // backup but before replacing `local_zip` (same inode on POSIX).
-        let backup_name = ".zh_CN.zip.same-inode.bak";
+        let backup_name = ".zh_CN.zip.rollback-sameinode.bak";
         let backup_path = spec.local_zip.parent().unwrap().join(backup_name);
         if std::fs::hard_link(&spec.local_zip, &backup_path).is_err() {
             // Filesystems without hard-link support fall back to copy.
@@ -2359,7 +2536,10 @@ mod tests {
             &journal_path,
             &serde_json::to_value(&RollbackJournal {
                 backup: Some(backup_name.into()),
+                previous_zip_sha256: Some(sha256_bytes(&old_zip)),
+                previous_meta_sha256: Some(prev_meta_sha),
                 target_meta_sha256: "uncommitted-target-sha".into(),
+                target_zip_sha256: "target-zip-sha".into(),
             })
             .unwrap(),
         )
@@ -2375,6 +2555,199 @@ mod tests {
             "redundant hard link must be explicitly unlinked, not left behind by POSIX rename no-op"
         );
         assert!(!journal_path.exists(), "reconciled journal must be removed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unreadable_metadata_during_recovery_preserves_committed_archive() {
+        let (dir, spec) = temp_spec("unreadable-meta-recovery");
+        std::fs::create_dir_all(spec.local_zip.parent().unwrap()).unwrap();
+        let old_zip = story_zip_bytes();
+        let new_zip = b"committed-newer-archive".to_vec();
+        std::fs::write(&spec.local_zip, &new_zip).unwrap();
+
+        // Replace release_meta.json with a directory so reading metadata fails
+        // with an indeterminate I/O error rather than NotFound.
+        std::fs::create_dir_all(release_cache_path(&spec)).unwrap();
+        let backup_name = ".zh_CN.zip.rollback-unreadable.bak";
+        let backup_path = spec.local_zip.parent().unwrap().join(backup_name);
+        std::fs::write(&backup_path, &old_zip).unwrap();
+        let journal_path = rollback_journal_path(&spec.local_zip);
+        super::super::primitives::atomic_write_json(
+            &journal_path,
+            &serde_json::to_value(&RollbackJournal {
+                backup: Some(backup_name.into()),
+                previous_zip_sha256: Some(sha256_bytes(&old_zip)),
+                previous_meta_sha256: None,
+                target_meta_sha256: "committed-target-sha".into(),
+                target_zip_sha256: sha256_bytes(&new_zip),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let transport = FakeTransport::new(vec![]);
+        let res = sync_release(&transport, &spec, false).await;
+        assert_eq!(res.status, SyncStatus::NoData);
+        assert_eq!(res.commit_sha, None);
+        assert_eq!(
+            std::fs::read(&spec.local_zip).unwrap(),
+            new_zip,
+            "indeterminate metadata read error must never overwrite the live archive"
+        );
+        assert!(backup_path.is_file(), "backup must remain preserved");
+        assert!(journal_path.is_file(), "journal must remain preserved");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_rollback_journal_does_not_revert_newer_shared_volume_release() {
+        let (dir, spec) = temp_spec("shared-volume-newer-release");
+        std::fs::create_dir_all(spec.local_zip.parent().unwrap()).unwrap();
+        const VID_THIRD: &str = "2026-04-03-00-00-00-cccc33";
+        let old_zip = story_zip_bytes();
+        let mut third_zip = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut cursor = std::io::Cursor::new(&mut third_zip);
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options: zip::write::SimpleFileOptions = zip::write::FileOptions::default();
+            zip.start_file("zh_CN/gamedata/excel/story_review_table.json", options)
+                .unwrap();
+            zip.write_all(br#"{"third":true}"#).unwrap();
+            zip.start_file("zh_CN/storyinfo.json", options).unwrap();
+            zip.write_all(br#"{"third":true}"#).unwrap();
+            zip.finish().unwrap();
+        }
+        std::fs::write(&spec.local_zip, &third_zip).unwrap();
+        save_release_meta(
+            &spec,
+            &CacheMeta {
+                repo: spec.repo_slug(),
+                branch: "releases".into(),
+                commit_sha: VID_THIRD.into(),
+                fetched_at: now_iso(),
+                files: vec![spec.asset_name.clone()],
+            },
+        )
+        .await
+        .unwrap();
+
+        // Stale journal from an earlier interrupted writer whose previous and
+        // target metadata hashes both differ from the shared-volume writer's
+        // published `VID_THIRD`.
+        let backup_name = ".zh_CN.zip.rollback-stalewriter.bak";
+        let backup_path = spec.local_zip.parent().unwrap().join(backup_name);
+        std::fs::write(&backup_path, &old_zip).unwrap();
+        let journal_path = rollback_journal_path(&spec.local_zip);
+        super::super::primitives::atomic_write_json(
+            &journal_path,
+            &serde_json::to_value(&RollbackJournal {
+                backup: Some(backup_name.into()),
+                previous_zip_sha256: Some(sha256_bytes(&old_zip)),
+                previous_meta_sha256: Some("old-meta-sha".into()),
+                target_meta_sha256: "interrupted-target-meta-sha".into(),
+                target_zip_sha256: "interrupted-target-zip-sha".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let transport = FakeTransport::new(vec![]);
+        let res = sync_release(&transport, &spec, false).await;
+        assert_eq!(res.status, SyncStatus::UpToDate);
+        assert_eq!(res.commit_sha.as_deref(), Some(VID_THIRD));
+        assert_eq!(
+            std::fs::read(&spec.local_zip).unwrap(),
+            third_zip,
+            "stale journal must never revert a newer release published by another writer"
+        );
+        assert!(!backup_path.exists());
+        assert!(!journal_path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_recovery_after_backup_restoration_is_idempotent() {
+        let (dir, spec) = temp_spec("idempotent-recovery");
+        std::fs::create_dir_all(spec.local_zip.parent().unwrap()).unwrap();
+        let old_zip = story_zip_bytes();
+        std::fs::write(&spec.local_zip, &old_zip).unwrap();
+        save_release_meta(
+            &spec,
+            &CacheMeta {
+                repo: spec.repo_slug(),
+                branch: "releases".into(),
+                commit_sha: VID.into(),
+                fetched_at: now_iso(),
+                files: vec![spec.asset_name.clone()],
+            },
+        )
+        .await
+        .unwrap();
+        let prev_meta_sha = crate::storage::digest::hash_file(&release_cache_path(&spec)).unwrap();
+
+        // Backup was already renamed back onto `local_zip` right before a
+        // crash prior to deleting the journal.
+        let journal_path = rollback_journal_path(&spec.local_zip);
+        super::super::primitives::atomic_write_json(
+            &journal_path,
+            &serde_json::to_value(&RollbackJournal {
+                backup: Some(".zh_CN.zip.rollback-alreadyrestored.bak".into()),
+                previous_zip_sha256: Some(sha256_bytes(&old_zip)),
+                previous_meta_sha256: Some(prev_meta_sha),
+                target_meta_sha256: "uncommitted-target-sha".into(),
+                target_zip_sha256: "uncommitted-target-zip-sha".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let transport = FakeTransport::new(vec![]);
+        let res = sync_release(&transport, &spec, false).await;
+        assert_eq!(res.status, SyncStatus::UpToDate);
+        assert_eq!(res.commit_sha.as_deref(), Some(VID));
+        assert_eq!(std::fs::read(&spec.local_zip).unwrap(), old_zip);
+        assert!(
+            !journal_path.exists(),
+            "idempotent recovery must clear the leftover journal"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn orphaned_backup_without_journal_is_swept_under_release_lock() {
+        let (dir, spec) = temp_spec("orphan-backup-sweep");
+        std::fs::create_dir_all(spec.local_zip.parent().unwrap()).unwrap();
+        let old_zip = story_zip_bytes();
+        std::fs::write(&spec.local_zip, &old_zip).unwrap();
+        save_release_meta(
+            &spec,
+            &CacheMeta {
+                repo: spec.repo_slug(),
+                branch: "releases".into(),
+                commit_sha: VID.into(),
+                fetched_at: now_iso(),
+                files: vec![spec.asset_name.clone()],
+            },
+        )
+        .await
+        .unwrap();
+        let orphan_path = spec
+            .local_zip
+            .parent()
+            .unwrap()
+            .join(".zh_CN.zip.rollback-deadbeef1234.bak");
+        std::fs::write(&orphan_path, &old_zip).unwrap();
+
+        let transport = FakeTransport::new(vec![]);
+        let res = sync_release(&transport, &spec, false).await;
+        assert_eq!(res.status, SyncStatus::UpToDate);
+        assert_eq!(res.commit_sha.as_deref(), Some(VID));
+        assert!(
+            !orphan_path.exists(),
+            "orphaned backup from interrupted pre-journal preparation must be swept"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
