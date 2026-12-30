@@ -13,8 +13,7 @@ use serde_json::{json, Value};
 use super::activation::{with_archive_activation_lock, LockTiming};
 use super::discovery::{check_latest_release, parse_release_suffix, tag_suffix};
 use super::primitives::{
-    atomic_write_json_async, now_iso, now_ms, parse_iso_ms, random_suffix,
-    stage_atomic_write_json_async, StagedJsonFile,
+    atomic_write_json_async, now_iso, now_ms, parse_iso_ms, random_suffix, StagedJsonFile,
 };
 use super::transport::Transport;
 use super::types::{ReleaseSpec, SyncError, SyncResult, SyncStatus, CACHE_TTL_SECONDS};
@@ -88,13 +87,6 @@ async fn save_release_meta(spec: &ReleaseSpec, meta: &CacheMeta) -> Result<(), S
     atomic_write_json_async(release_cache_path(spec), release_meta_value(meta)).await
 }
 
-async fn stage_release_meta(
-    spec: &ReleaseSpec,
-    meta: &CacheMeta,
-) -> Result<StagedJsonFile, SyncError> {
-    stage_atomic_write_json_async(release_cache_path(spec), release_meta_value(meta)).await
-}
-
 fn cache_is_fresh(cache: &CacheMeta) -> bool {
     match parse_iso_ms(&cache.fetched_at) {
         Some(fetched) => (now_ms() as i128 - fetched) < (CACHE_TTL_SECONDS as i128 * 1000),
@@ -161,6 +153,82 @@ fn release_zip_error(spec: &ReleaseSpec) -> Option<String> {
     }
 }
 
+/// RAII cleanup guard for an unrenamed temporary file so future cancellation
+/// at any `.await` point (including async metadata staging) never leaks large
+/// downloaded archives on disk.
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp file guard still armed")
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.0.take().expect("temp file guard already disarmed")
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Commit the newly downloaded ZIP and its already-staged metadata as a pair
+/// with no intervening `.await` cancellation points. If metadata publication
+/// fails after replacing the ZIP, restore the previous ZIP so the installed
+/// `(zip, release_meta.json)` pair stays consistent.
+fn commit_release_pair(
+    tmp_zip: &mut TempFileGuard,
+    local_zip: &Path,
+    staged_meta: StagedJsonFile,
+) -> Result<(), SyncError> {
+    let dir = local_zip
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let backup = if local_zip.exists() {
+        let backup_path = dir.join(format!(
+            ".{}.{}.bak",
+            zip_basename(local_zip),
+            random_suffix()
+        ));
+        std::fs::rename(local_zip, &backup_path)?;
+        Some(backup_path)
+    } else {
+        None
+    };
+
+    let tmp_path = tmp_zip.path().to_path_buf();
+    if let Err(err) = std::fs::rename(&tmp_path, local_zip) {
+        if let Some(backup_path) = backup {
+            let _ = std::fs::rename(&backup_path, local_zip);
+        }
+        return Err(SyncError::Io(err));
+    }
+    let _ = tmp_zip.disarm();
+
+    if let Err(err) = staged_meta.commit() {
+        if let Some(backup_path) = backup {
+            let _ = std::fs::rename(&backup_path, local_zip);
+        } else {
+            let _ = std::fs::remove_file(local_zip);
+        }
+        return Err(err);
+    }
+
+    if let Some(backup_path) = backup {
+        let _ = std::fs::remove_file(backup_path);
+    }
+    Ok(())
+}
+
 /// `downloadReleaseAsset`: stream to a temp file (incremental sha256),
 /// verify the factory manifest when enabled, validate entries, then atomically
 /// replace the zip and persist release metadata. Failures keep the old zip.
@@ -173,64 +241,64 @@ pub async fn download_release_asset(
     asset_url: &str,
     timeout_ms: u64,
 ) -> Result<(), SyncError> {
+    download_release_asset_with_meta_hook(transport, spec, tag, asset_url, timeout_ms, || {}).await
+}
+
+async fn download_release_asset_with_meta_hook<F>(
+    transport: &dyn Transport,
+    spec: &ReleaseSpec,
+    tag: &str,
+    asset_url: &str,
+    timeout_ms: u64,
+    after_meta_stage: F,
+) -> Result<(), SyncError>
+where
+    F: FnOnce() + Send + 'static,
+{
     let dir = spec
         .local_zip
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let tmp = dir.join(format!(
+    let mut tmp = TempFileGuard::new(dir.join(format!(
         ".{}.{}.tmp",
         zip_basename(&spec.local_zip),
         random_suffix()
-    ));
+    )));
     std::fs::create_dir_all(&dir)?;
-    let result = async {
-        let stats = transport
-            .download(asset_url, &tmp, timeout_ms)
-            .await
-            .map_err(|e| SyncError::Message(format!("{e} downloading {}", spec.asset_name)))?;
-        if spec.verify_manifest {
-            verify_release_manifest(transport, spec, tag, stats, timeout_ms).await?;
-        }
-        let missing = crate::sync::validation::zip_missing_entries(&tmp, &spec.validator)?;
-        if !missing.is_empty() {
-            return Err(SyncError::Message(format!(
-                "Downloaded {} is missing required entries: {}",
-                spec.asset_name,
-                missing.join(", ")
-            )));
-        }
-        // Stage and fsync release metadata BEFORE replacing the live ZIP so
-        // cancellation or sync_all failure leaves the existing ZIP/metadata
-        // pair untouched, then commit both renames synchronously under the
-        // held lease with no intervening `.await` cancellation point.
-        // Strip the namespace prefix: data-<vid> → <vid>, datarev-<vid>-rN → <vid>-rN.
-        let staged_meta = stage_release_meta(
-            spec,
-            &CacheMeta {
-                repo: spec.repo_slug(),
-                branch: "releases".to_string(),
-                commit_sha: tag_suffix(tag),
-                fetched_at: now_iso(),
-                files: vec![spec.asset_name.clone()],
-            },
-        )
-        .await?;
-        std::fs::rename(&tmp, &spec.local_zip)?;
-        if let Err(err) = staged_meta.commit() {
-            // Never leave an older release_meta.json authoritative next to the
-            // newly published ZIP (which would let a subsequent fresh-cache
-            // check pair the new ZIP with the previous generation SHA).
-            let _ = std::fs::remove_file(release_cache_path(spec));
-            return Err(err);
-        }
-        Ok(())
+    let stats = transport
+        .download(asset_url, tmp.path(), timeout_ms)
+        .await
+        .map_err(|e| SyncError::Message(format!("{e} downloading {}", spec.asset_name)))?;
+    if spec.verify_manifest {
+        verify_release_manifest(transport, spec, tag, stats, timeout_ms).await?;
     }
-    .await;
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let missing = crate::sync::validation::zip_missing_entries(tmp.path(), &spec.validator)?;
+    if !missing.is_empty() {
+        return Err(SyncError::Message(format!(
+            "Downloaded {} is missing required entries: {}",
+            spec.asset_name,
+            missing.join(", ")
+        )));
     }
-    result
+    // Stage and fsync release metadata BEFORE replacing the live ZIP so
+    // cancellation or sync_all failure leaves the existing ZIP/metadata
+    // pair untouched and TempFileGuard removes the downloaded ZIP temp file.
+    // Strip the namespace prefix: data-<vid> → <vid>, datarev-<vid>-rN → <vid>-rN.
+    let meta = CacheMeta {
+        repo: spec.repo_slug(),
+        branch: "releases".to_string(),
+        commit_sha: tag_suffix(tag),
+        fetched_at: now_iso(),
+        files: vec![spec.asset_name.clone()],
+    };
+    let staged_meta = super::primitives::stage_atomic_write_json_async_with_hook(
+        release_cache_path(spec),
+        release_meta_value(&meta),
+        after_meta_stage,
+    )
+    .await?;
+    commit_release_pair(&mut tmp, &spec.local_zip, staged_meta)
 }
 
 async fn verify_release_manifest(
@@ -1587,5 +1655,119 @@ mod tests {
             .unwrap()
             .contains("missing required entries"));
         assert!(!spec.local_zip.exists());
+    }
+
+    #[tokio::test]
+    async fn metadata_commit_failure_restores_previous_release_zip() {
+        let (dir, spec) = temp_spec("meta-commit-rollback");
+        std::fs::create_dir_all(spec.local_zip.parent().unwrap()).unwrap();
+        std::fs::write(&spec.local_zip, b"previous-zip-bytes").unwrap();
+        let meta_path = release_cache_path(&spec);
+        // Replacing release_meta.json with a directory forces rename() to fail.
+        std::fs::create_dir_all(&meta_path).unwrap();
+
+        let transport = FakeTransport::new(vec![]);
+        transport.push_download("github.com/asset", Ok(story_zip_bytes()));
+        let err = download_release_asset(
+            &transport,
+            &spec,
+            &format!("data-{VID}"),
+            "https://github.com/asset",
+            1000,
+        )
+        .await
+        .expect_err("metadata commit over directory must fail");
+        assert!(matches!(err, SyncError::Io(_)), "{err}");
+        assert_eq!(
+            std::fs::read(&spec.local_zip).unwrap(),
+            b"previous-zip-bytes",
+            "previous ZIP must be restored when metadata publication fails"
+        );
+        assert!(
+            meta_path.is_dir(),
+            "existing metadata destination untouched"
+        );
+        // No leaked .tmp or .bak files in the archive directory.
+        let entries: Vec<_> = std::fs::read_dir(spec.local_zip.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "unexpected temp/backup leftovers: {entries:?}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_during_metadata_staging_cleans_up_downloaded_zip_and_staged_meta() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (dir, spec) = temp_spec("abort-meta-stage");
+        std::fs::create_dir_all(spec.local_zip.parent().unwrap()).unwrap();
+        std::fs::write(&spec.local_zip, b"previous-zip-bytes").unwrap();
+
+        let transport = std::sync::Arc::new(FakeTransport::new(vec![]));
+        transport.push_download("github.com/asset", Ok(story_zip_bytes()));
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let task_spec = spec.clone();
+        let task_transport = std::sync::Arc::clone(&transport);
+        let handle = tokio::spawn(async move {
+            download_release_asset_with_meta_hook(
+                task_transport.as_ref(),
+                &task_spec,
+                &format!("data-{VID}"),
+                "https://github.com/asset",
+                1000,
+                move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    let _ = done_tx.send(());
+                },
+            )
+            .await
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("metadata staging should start after zip download");
+        handle.abort();
+        let _ = handle.await;
+
+        let _ = release_tx.send(());
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("detached staging worker should finish");
+        let archive_dir = spec.local_zip.parent().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::fs::read_dir(archive_dir).unwrap().count() > 1
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(
+            std::fs::read(&spec.local_zip).unwrap(),
+            b"previous-zip-bytes",
+            "aborted download must preserve previous ZIP"
+        );
+        let entries: Vec<_> = std::fs::read_dir(archive_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["zh_CN.zip"],
+            "downloaded tmp ZIP and staged meta must be cleaned up"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

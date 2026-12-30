@@ -118,7 +118,7 @@ impl Drop for AsyncStageGuard {
     }
 }
 
-async fn stage_atomic_write_json_async_with_hook<F>(
+pub(super) async fn stage_atomic_write_json_async_with_hook<F>(
     path: PathBuf,
     data: Value,
     after_stage: F,

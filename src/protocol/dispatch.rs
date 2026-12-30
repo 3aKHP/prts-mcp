@@ -199,21 +199,24 @@ async fn handle_legacy_message(
     app: &AppHandle,
     tools: &[ToolEntry],
 ) -> Dispatched {
+    // JSON-RPC notifications (no `id` field) must never execute request
+    // handlers or emit unsolicited responses, including inside mixed batches.
+    if jsonrpc::is_notification(message) {
+        return Dispatched {
+            outcome: WireOutcome::Accepted,
+            status_hint: StatusHint::Ok,
+        };
+    }
     let id = jsonrpc::request_id(message);
     let method = jsonrpc::method_of(message).unwrap_or("");
     let params = jsonrpc::params_of(message);
 
     match method {
         // A bare ping must not re-enable legacy methods on modern-only stdio.
-        "ping"
-            if !jsonrpc::is_notification(message)
-                && (state.legacy_initialized || !state.modern_established) =>
-        {
-            Dispatched {
-                outcome: WireOutcome::Response(jsonrpc::response(id, json!({}))),
-                status_hint: StatusHint::Ok,
-            }
-        }
+        "ping" if state.legacy_initialized || !state.modern_established => Dispatched {
+            outcome: WireOutcome::Response(jsonrpc::response(id, json!({}))),
+            status_hint: StatusHint::Ok,
+        },
         "initialize" => {
             if state.legacy_initialized {
                 return Dispatched {
@@ -236,22 +239,11 @@ async fn handle_legacy_message(
                 status_hint: StatusHint::Ok,
             }
         }
-        "notifications/initialized" => Dispatched {
-            outcome: WireOutcome::Accepted,
-            status_hint: StatusHint::Ok,
-        },
         "tools/list" => Dispatched {
             outcome: WireOutcome::Response(jsonrpc::response(id, tools_list_result(tools))),
             status_hint: StatusHint::Ok,
         },
         "tools/call" => handle_tools_call(id, params, channel, app, tools, false).await,
-        _ if jsonrpc::is_notification(message) => {
-            // Unknown notifications on an established session: 202, no body.
-            Dispatched {
-                outcome: WireOutcome::Accepted,
-                status_hint: StatusHint::Ok,
-            }
-        }
         _ => Dispatched {
             outcome: WireOutcome::Response(jsonrpc::error(id, -32601, "Method not found", None)),
             status_hint: StatusHint::NotFound,
@@ -278,38 +270,24 @@ pub(super) struct ModernHeaders<'a> {
     pub name: Option<&'a str>,
 }
 
-/// HTTP notifications use the lighter metadata contract (including custom
-/// extension notifications without a `notifications/` prefix). Known MCP
-/// request methods without an `id` must never be treated as notifications.
+/// Structural JSON-RPC notification predicate matching SDK 2.0.0: any message
+/// object carrying a string `method` and no `id` field.
 pub(super) fn is_http_notification(message: &Value) -> bool {
-    jsonrpc::is_notification(message)
-        && jsonrpc::method_of(message).is_some_and(|method| {
-            !matches!(
-                method,
-                "initialize"
-                    | "ping"
-                    | "server/discover"
-                    | "tools/list"
-                    | "tools/call"
-                    | "prompts/list"
-                    | "prompts/get"
-                    | "resources/list"
-                    | "resources/read"
-                    | "resources/templates/list"
-                    | "resources/subscribe"
-                    | "resources/unsubscribe"
-                    | "subscriptions/listen"
-                    | "tasks/get"
-                    | "tasks/result"
-                    | "tasks/list"
-                    | "tasks/cancel"
-                    | "logging/setLevel"
-                    | "completion/complete"
-                    | "sampling/createMessage"
-                    | "roots/list"
-                    | "elicitation/create"
-            )
-        })
+    jsonrpc::is_notification(message) && jsonrpc::method_of(message).is_some()
+}
+
+/// Validate a modern envelope claim before surfacing malformed/ambiguous
+/// routing-header errors (`-32020`), preserving SDK 2.0.0's envelope-before-
+/// header precedence ladder (`-32602` precedes `-32020` for non-`initialize`
+/// requests and for notifications carrying an invalid `_meta` version claim).
+pub(super) fn validate_modern_envelope_before_header_error(message: &Value) -> Result<(), Value> {
+    if is_http_notification(message) {
+        envelope::notification_version(message, None).map(|_| ())
+    } else if jsonrpc::method_of(message) == Some("initialize") {
+        Ok(())
+    } else {
+        validate_modern_envelope(message).map(|_| ())
+    }
 }
 
 fn header_mismatch(message: &Value, header: &str, body: String) -> Value {

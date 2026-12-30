@@ -793,6 +793,11 @@ async fn handle_post(
             if let Err(error) = dispatch::validate_modern_jsonrpc_shape(&body) {
                 return json_response(StatusCode::BAD_REQUEST, error);
             }
+            if any_envelope {
+                if let Err(error) = dispatch::validate_modern_envelope_before_header_error(&body) {
+                    return json_response(StatusCode::BAD_REQUEST, error);
+                }
+            }
             return transport_error(
                 StatusCode::BAD_REQUEST,
                 -32020,
@@ -1432,12 +1437,16 @@ mod tests {
             post(&shared, ext_headers.clone(), &ext).await.status(),
             StatusCode::ACCEPTED
         );
-        // Standard request methods without an id (such as subscriptions/listen)
-        // must still require the modern request envelope rather than returning 202.
+        // Per SDK 2.0.0 `classifyInboundRequest`, any ID-less JSON-RPC message
+        // with a string method (including `subscriptions/listen`) is a
+        // notification and returns HTTP 202 with a modern version header.
         let idless_listen = json!({"jsonrpc":"2.0","method":"subscriptions/listen"});
-        let response = post(&shared, ext_headers.clone(), &idless_listen).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(read_json(response).await["error"]["code"], -32602);
+        assert_eq!(
+            post(&shared, ext_headers.clone(), &idless_listen)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
         let float_id = json!({"jsonrpc":"2.0","id":1.5,"method":"tools/list"});
         let response = post(&shared, ext_headers, &float_id).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -1903,9 +1912,85 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove(crate::protocol::ENVELOPE_CLIENT_CAPABILITIES);
-        let response = post(&shared, headers, &body).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(read_json(response).await["error"]["code"], -32602);
+        // Structural notification (no `id`) still returns 202 without invoking
+        // the tool, matching SDK 2.0.0 `classifyNotificationBody`.
+        let response = post(&shared, headers.clone(), &body).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        // SDK 2.0.0: ID-less `subscriptions/listen` with only modern version
+        // header and ID-less `ping` with `clientCapabilities: null` both return 202.
+        let listen = json!({"jsonrpc":"2.0","method":"subscriptions/listen"});
+        let mut version_only = post_headers();
+        version_only.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        assert_eq!(
+            post(&shared, version_only.clone(), &listen).await.status(),
+            StatusCode::ACCEPTED
+        );
+        let ping = json!({
+            "jsonrpc": "2.0",
+            "method": "ping",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": null
+                }
+            }
+        });
+        assert_eq!(
+            post(&shared, version_only, &ping).await.status(),
+            StatusCode::ACCEPTED
+        );
+
+        // Envelope-free legacy batch on an established session with an ID-less
+        // tools/call element must never invoke the tool or emit a response for it.
+        let session_id = shared.sessions.create(OutputChannel::Content).await;
+        let mut legacy_headers = post_headers();
+        legacy_headers.insert("mcp-session-id", session_id.parse().unwrap());
+        legacy_headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let mixed_legacy_batch = json!([
+            {"jsonrpc":"2.0","method":"tools/call","params":{"name":"test","arguments":{}}},
+            {"jsonrpc":"2.0","id":5,"method":"ping"}
+        ]);
+        let response = post(&shared, legacy_headers, &mixed_legacy_batch).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sse = std::str::from_utf8(
+            &axum::body::to_bytes(response.into_body(), 10_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+        .to_owned();
+        assert_eq!(sse.matches("event: message\n").count(), 1);
+        assert!(sse.contains("\"id\":5"));
+        assert!(!sse.contains("\"id\":null"));
+    }
+
+    #[tokio::test]
+    async fn malformed_envelope_precedes_empty_or_combined_routing_headers() {
+        let shared = shared();
+        let version_only_request = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }
+        });
+        for bad_method in ["", "tools/list, tools/call"] {
+            let mut headers = post_headers();
+            headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+            headers.insert("mcp-method", bad_method.parse().unwrap());
+            let response = post(&shared, headers, &version_only_request).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = read_json(response).await;
+            assert_eq!(error["error"]["code"], -32602);
+            assert_eq!(
+                error["error"]["data"]["envelope"]["key"],
+                crate::protocol::ENVELOPE_CLIENT_CAPABILITIES
+            );
+        }
     }
 
     #[tokio::test]
