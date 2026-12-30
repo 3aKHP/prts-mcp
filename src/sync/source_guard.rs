@@ -13,9 +13,10 @@ use std::{
 const LOCK: &str = ".prts-data-source.lock";
 
 fn marker_temp(name: &str) -> bool {
-    // atomic_write_json prepends a dot even to an already hidden basename.
-    name.strip_prefix(MARKER)
-        .or_else(|| name.strip_prefix('.')?.strip_prefix(MARKER))
+    // atomic_write_json always prepends a leading dot to the target basename
+    // (`.prts-data-source.json` -> `..prts-data-source.json.<uuidv4>.tmp`).
+    name.strip_prefix('.')
+        .and_then(|rest| rest.strip_prefix(MARKER))
         .and_then(|suffix| suffix.strip_prefix('.')?.strip_suffix(".tmp"))
         .is_some_and(|id| {
             // Only the lowercase, unhyphenated UUIDv4s used by atomic_write_json.
@@ -175,9 +176,9 @@ mod tests {
         let dir = Temp::new();
         let root = dir.path();
         let source = DataSource::parse(Some("a/data")).unwrap();
-        let temps = ["", "."].map(|prefix| {
+        let temps = [0, 1].map(|_| {
             let id = uuid::Uuid::new_v4().simple();
-            let path = root.join(format!("{prefix}{MARKER}.{id}.tmp"));
+            let path = root.join(format!(".{MARKER}.{id}.tmp"));
             fs::write(&path, b"{").unwrap();
             path
         });
@@ -209,6 +210,7 @@ mod tests {
             "..prts-data-source.json.00000000000000000000000000000000.tmp",
             "..prts-data-source.json.00000000000010008000000000000000.tmp",
             "..prts-data-source.json.0000000000004000c000000000000000.tmp",
+            ".prts-data-source.json.00000000000040008000000000000000.tmp",
             ".prts-data-source.json.0000000000004000A000000000000000.tmp",
         ] {
             let path = root.join(name);

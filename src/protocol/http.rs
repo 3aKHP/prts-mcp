@@ -802,8 +802,17 @@ async fn handle_post(
             ),
         );
     }
-    // Only batches with no routing headers retain headerless dispatch.
+    // Only batches with no routing headers and no named requests retain
+    // headerless dispatch; named calls must still satisfy Mcp-Method / Mcp-Name.
+    let has_named_request = messages.iter().any(|m| {
+        !jsonrpc::is_notification(m)
+            && matches!(
+                jsonrpc::method_of(m),
+                Some("tools/call" | "prompts/get" | "resources/read")
+            )
+    });
     let headerless_batch = body.is_array()
+        && !has_named_request
         && routing.version.is_none()
         && routing.method.is_none()
         && routing.name.is_none();
@@ -1609,6 +1618,40 @@ mod tests {
                 StatusCode::ACCEPTED
             );
         }
+        // Malformed outer JSON-RPC shape (e.g. jsonrpc != "2.0") or invalid
+        // related-task metadata must also fail with HTTP 400 / -32600.
+        for bad in [
+            json!({"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":7}}),
+            json!({"method":"notifications/cancelled"}),
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"_meta":{"io.modelcontextprotocol/related-task":false}}}),
+        ] {
+            let response = post(&shared, headers.clone(), &bad).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+            let error = read_json(response).await;
+            assert_eq!(error["error"]["code"], -32600);
+            assert_eq!(error.get("id"), Some(&Value::Null));
+        }
+    }
+
+    #[tokio::test]
+    async fn headerless_modern_batch_still_requires_routing_headers_for_named_calls() {
+        let shared = shared();
+        let batch = json!([{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "list_stages",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }]);
+        let response = post(&shared, post_headers(), &batch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32020);
     }
 
     #[tokio::test]

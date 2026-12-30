@@ -9,6 +9,7 @@ use crate::protocol::{
 use serde_json::{json, Value};
 
 const LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
+const RELATED_TASK: &str = "io.modelcontextprotocol/related-task";
 
 struct Issue {
     key: String,
@@ -215,6 +216,41 @@ pub(crate) fn validate_request_id(message: &Value) -> Result<(), Value> {
     Ok(())
 }
 
+/// Shared `RequestMetaSchema` field checks (`progressToken` and
+/// `io.modelcontextprotocol/related-task`) enforced by the pinned SDK at the
+/// JSON-RPC message boundary before per-request envelope checks.
+fn check_meta_fields(meta_obj: &serde_json::Map<String, Value>) -> Result<(), Value> {
+    if let Some(token) = meta_obj.get("progressToken") {
+        check_string_or_integer(token).map_err(|_| invalid_message())?;
+    }
+    if let Some(related) = meta_obj.get(RELATED_TASK) {
+        let valid = related
+            .as_object()
+            .and_then(|obj| obj.get("taskId"))
+            .is_some_and(Value::is_string);
+        if !valid {
+            return Err(invalid_message());
+        }
+    }
+    Ok(())
+}
+
+fn check_notification_meta(message: &Value) -> Result<(), Value> {
+    let Some(params) = message.get("params") else {
+        return Ok(());
+    };
+    let Some(params_obj) = params.as_object() else {
+        return Err(invalid_message());
+    };
+    let Some(meta) = params_obj.get("_meta") else {
+        return Ok(());
+    };
+    let Some(meta_obj) = meta.as_object() else {
+        return Err(invalid_message());
+    };
+    check_meta_fields(meta_obj)
+}
+
 fn request_version(meta: Option<&Value>) -> Result<&str, Issue> {
     let Some(fields) = meta.and_then(Value::as_object) else {
         return Err(Issue::wrong_type("_meta", "object", meta));
@@ -223,9 +259,6 @@ fn request_version(meta: Option<&Value>) -> Result<&str, Issue> {
         if !fields.contains_key(key) {
             return Err(Issue::new(key, "missing"));
         }
-    }
-    if let Some(token) = fields.get("progressToken") {
-        check_string_or_integer(token).map_err(|problem| Issue::new("progressToken", problem))?;
     }
     let version = version_string(&fields[VERSION])?;
     if let Some(info) = fields.get(INFO) {
@@ -259,24 +292,29 @@ fn version_string(value: &Value) -> Result<&str, Issue> {
 
 pub(super) fn validate_modern_envelope(message: &Value) -> Result<&str, Value> {
     validate_request_id(message)?;
+    if let Some(meta_obj) = message.pointer("/params/_meta").and_then(Value::as_object) {
+        check_meta_fields(meta_obj)?;
+    }
     request_version(message.pointer("/params/_meta")).map_err(|issue| issue.response(message))
 }
 
-/// HTTP notifications may derive their revision from the header. An explicit
-/// body claim must still be a string and agree with the header.
+/// HTTP notifications may derive their revision from the header. Validate
+/// JSON-RPC notification structure and shared request metadata before allowing
+/// the header fallback. An explicit body claim must still be a string and
+/// agree with the header.
 pub(super) fn notification_version<'a>(
     message: &'a Value,
     header: Option<&'a str>,
 ) -> Result<&'a str, Value> {
-    let params = message.get("params");
-    let meta = params.and_then(|params| params.get("_meta"));
-    let token = meta.and_then(|meta| meta.get("progressToken"));
-    if params.is_some_and(|value| !value.is_object())
-        || meta.is_some_and(|value| !value.is_object())
-        || token.is_some_and(|value| check_string_or_integer(value).is_err())
-    {
+    let valid_outer = message.is_object()
+        && message.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && message.get("method").and_then(Value::as_str).is_some()
+        && message.get("id").is_none();
+    if !valid_outer {
         return Err(invalid_message());
     }
+    check_notification_meta(message)?;
+    let meta = message.pointer("/params/_meta");
     match meta.and_then(|meta| meta.get(VERSION)) {
         Some(value) => version_string(value),
         None => header.ok_or_else(|| Issue::new(VERSION, "missing")),

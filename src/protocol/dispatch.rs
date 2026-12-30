@@ -613,9 +613,6 @@ mod tests {
                 ".websiteUrl",
             ),
             ("io.modelcontextprotocol/logLevel", json!("verbose"), ""),
-            ("progressToken", json!(false), ""),
-            ("progressToken", json!(0.5), ""),
-            ("progressToken", json!(9007199254740992_i64), ""),
         ] {
             let mut meta = valid.clone();
             meta[field] = value;
@@ -626,6 +623,30 @@ mod tests {
                 format!("{field}{suffix}")
             );
         }
+        // Shared RequestMetaSchema fields fail at the JSON-RPC boundary (-32600).
+        for (field, value) in [
+            ("progressToken", json!(false)),
+            ("progressToken", json!(0.5)),
+            ("progressToken", json!(9007199254740992_i64)),
+            ("io.modelcontextprotocol/related-task", json!(false)),
+            ("io.modelcontextprotocol/related-task", json!({})),
+            (
+                "io.modelcontextprotocol/related-task",
+                json!({"taskId": 123}),
+            ),
+        ] {
+            let mut meta = valid.clone();
+            meta[field] = value;
+            let error = validate_modern_envelope(&request(meta)).unwrap_err();
+            assert_eq!(error["error"]["code"], -32600, "{field}: {error}");
+            assert_eq!(error["id"], Value::Null);
+        }
+        let mut related_ok = valid.clone();
+        related_ok["io.modelcontextprotocol/related-task"] = json!({"taskId": "task-1"});
+        assert_eq!(
+            validate_modern_envelope(&request(related_ok)).unwrap(),
+            MODERN_PROTOCOL_VERSION
+        );
     }
 
     #[tokio::test]
