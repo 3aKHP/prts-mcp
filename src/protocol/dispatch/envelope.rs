@@ -327,6 +327,19 @@ fn check_legacy_tasks_capability(tasks: &Value) -> Result<(), Issue> {
     Ok(())
 }
 
+fn legacy_issue_path(legacy_prefix: &str, modern_prefix: &str, key: &str) -> String {
+    if key == modern_prefix {
+        legacy_prefix.to_owned()
+    } else if let Some(rest) = key
+        .strip_prefix(modern_prefix)
+        .and_then(|s| s.strip_prefix('.'))
+    {
+        format!("{legacy_prefix}.{rest}")
+    } else {
+        format!("{legacy_prefix}.{key}")
+    }
+}
+
 /// SDK 2.0.0 `isInitializeRequest` (`InitializeRequestSchema`): validates
 /// `method == "initialize"` and `params` containing string `protocolVersion`,
 /// valid `capabilities` (including legacy `tasks`), and valid `clientInfo`.
@@ -373,16 +386,18 @@ pub(crate) fn validate_legacy_initialize_payload(message: &Value) -> Result<(), 
         ));
     }
     if let Err(issue) = check_capabilities(caps) {
+        let path = legacy_issue_path("params.capabilities", CAPS, &issue.key);
         return Err(format!(
-            "Invalid initialize request: params.capabilities.{}: {}",
-            issue.key, issue.problem
+            "Invalid initialize request: {path}: {}",
+            issue.problem
         ));
     }
     if let Some(tasks) = caps.get("tasks") {
         if let Err(issue) = check_legacy_tasks_capability(tasks) {
+            let path = legacy_issue_path("params.capabilities", CAPS, &issue.key);
             return Err(format!(
-                "Invalid initialize request: params.capabilities.{}: {}",
-                issue.key, issue.problem
+                "Invalid initialize request: {path}: {}",
+                issue.problem
             ));
         }
     }
@@ -403,9 +418,10 @@ pub(crate) fn validate_legacy_initialize_payload(message: &Value) -> Result<(), 
         ));
     }
     if let Err(issue) = check_client_info(info) {
+        let path = legacy_issue_path("params.clientInfo", INFO, &issue.key);
         return Err(format!(
-            "Invalid initialize request: params.clientInfo.{}: {}",
-            issue.key, issue.problem
+            "Invalid initialize request: {path}: {}",
+            issue.problem
         ));
     }
     Ok(())
