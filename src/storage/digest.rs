@@ -35,7 +35,7 @@ pub(crate) fn hash_file(path: &std::path::Path) -> Result<String, String> {
     hash_reader(std::fs::File::open(path).map_err(|e| e.to_string())?)
 }
 
-pub(super) fn hash_reader(mut input: impl std::io::Read) -> Result<String, String> {
+pub(crate) fn hash_reader(mut input: impl std::io::Read) -> Result<String, String> {
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {

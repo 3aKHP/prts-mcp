@@ -1,3 +1,6 @@
+#[path = "support/artwork.rs"]
+mod artwork;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -282,7 +285,7 @@ fn artwork_hash_checks_are_explicit_and_leave_files_unchanged() {
     let images = f.0.join("images");
     let generation = images.join(".releases/fixture");
     fs::create_dir_all(&generation).unwrap();
-    let png = b"fixture-image";
+    let png = b"\x89PNG\r\n\x1a\nfixture-image";
     fs::write(generation.join("image.png"), png).unwrap();
     fs::write(
         images.join(".images_meta.json"),
@@ -308,11 +311,75 @@ fn artwork_hash_checks_are_explicit_and_leave_files_unchanged() {
     let out = run();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(snapshot(&f.0), before);
-    fs::write(generation.join("image.png"), b"damaged-image").unwrap();
+    fs::write(
+        generation.join("image.png"),
+        b"\x89PNG\r\n\x1a\ndamaged-image",
+    )
+    .unwrap();
     let before = snapshot(&f.0);
     let out = run();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(snapshot(&f.0), before);
+}
+
+#[test]
+fn artwork_verify_rejects_oversized_index_and_invalid_png_with_matching_digest() {
+    use sha2::Digest;
+    let f = Fixture::new();
+    let db = f.db();
+    let images = f.0.join("images");
+    let generation = images.join("active");
+    fs::create_dir_all(&generation).unwrap();
+    fs::write(
+        images.join(".images_meta.json"),
+        r#"{"generation_root":"active"}"#,
+    )
+    .unwrap();
+    for (png, oversized_index, problem) in [
+        (
+            b"\x89PNG\r\n\x1a\nvalid".to_vec(),
+            true,
+            "artwork index exceeds",
+        ),
+        (b"not a PNG".to_vec(), false, "invalid PNG signature"),
+        (artwork::oversized_png(), false, "artwork PNG exceeds"),
+    ] {
+        fs::write(generation.join("image.png"), &png).unwrap();
+        let index = serde_json::json!({
+            "schemaVersion":"akdp-images/v1","baselineVersion":"a","currentVersion":"a",
+            "artworks":{"fixture":{"large":{"file":"image.png","w":1,"h":1,"bytes":png.len(),
+                "sha256":format!("{:x}",sha2::Sha256::digest(&png))}}}
+        });
+        let bytes = if oversized_index {
+            artwork::oversized_index(&index)
+        } else {
+            serde_json::to_vec(&index).unwrap()
+        };
+        fs::write(generation.join("index.json"), bytes).unwrap();
+        let out = f
+            .command()
+            .env("PRTS_DATA_DB", &db)
+            .env("PRTS_IMAGE_DIR", &images)
+            .env("LOCAL_IMAGE", "true")
+            .args(["data", "verify", "-o", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            json(&out)["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| {
+                    check["name"] == "images"
+                        && check["status"] == "error"
+                        && check["message"]
+                            .as_str()
+                            .is_some_and(|s| s.contains(problem))
+                }),
+            "{out:?}"
+        );
+    }
 }
 
 #[test]

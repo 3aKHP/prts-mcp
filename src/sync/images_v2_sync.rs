@@ -3,6 +3,9 @@ use super::{images_meta, transport::Transport};
 use crate::config::DataSource;
 use crate::contracts::images::INDEX_FILE;
 use crate::storage::generation::RELEASES_DIR;
+use crate::storage::images::{
+    generation_index, read_index_bytes, MAX_ARTWORK_INDEX_BYTES, MAX_ARTWORK_PNG_BYTES,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -10,7 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use super::images_meta::ImagesIndex;
 use super::images_v2::{flat, Manifest as Index, Part};
-use super::images_v2_io::{blocking, checked, cleanup_old, cleanup_staging, extract, Candidate};
+use super::images_v2_io::{
+    blocking, checked_archive, cleanup_old, cleanup_staging, extract, reuse_png, Candidate,
+};
 use super::primitives::TempFileGuard;
 use super::types::{SyncResult, SyncStatus};
 
@@ -119,7 +124,7 @@ pub(super) async fn run_selected(
         ));
     }
 
-    let (value, index, target) = session.read_index(latest).await?;
+    let (index_bytes, index, target) = session.read_index(latest).await?;
     let path = active.clone();
     let prior = blocking(&session.lease, move || Ok(prior_index(path.as_deref()))).await?;
     let from = incremental_from(prior, &index, same_source, same_groups)?;
@@ -135,7 +140,7 @@ pub(super) async fn run_selected(
         }
         let work = stage.plan(chain, &index, incremental, &session.keys);
         session.fetch_and_verify(&stage, work).await?;
-        session.activate(stage.clone(), value, index).await
+        session.activate(stage.clone(), index_bytes, index).await
     }
     .await;
     blocking(&session.lease, move || {
@@ -147,8 +152,7 @@ pub(super) async fn run_selected(
 }
 
 fn prior_index(active: Option<&Path>) -> Option<Index> {
-    let bytes = std::fs::read(active?.join(INDEX_FILE)).ok()?;
-    let value = serde_json::from_slice(&bytes).ok()?;
+    let value = generation_index(active?).ok()?;
     super::images_v2::parse(&value).ok().map(|(index, _)| index)
 }
 
@@ -241,24 +245,25 @@ impl Session<'_> {
         .await
     }
 
-    async fn read_index(&self, tag: &str) -> Result<(Value, Index, ImagesIndex), String> {
+    async fn read_index(&self, tag: &str) -> Result<(Vec<u8>, Index, ImagesIndex), String> {
         flat(tag)?;
         let tmp = TempFileGuard::new(self.root.join(".index.tmp"));
         let url = self.source.download_url(tag, INDEX_FILE);
         self.transport
-            .download_file(&url, tmp.path(), 900_000)
+            .download_file_limited(&url, tmp.path(), 900_000, MAX_ARTWORK_INDEX_BYTES)
             .await
             .map_err(|e| e.to_string())?;
         let tag = tag.to_owned();
         blocking(&self.lease, move || {
-            let bytes = std::fs::read(tmp.path()).map_err(|e| e.to_string())?;
+            let bytes =
+                read_index_bytes(std::fs::File::open(tmp.path()).map_err(|e| e.to_string())?)?;
             drop(tmp);
             let value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             let (index, view) = super::images_v2::parse(&value)?;
             if tag != format!("images2-{}", index.current_version) {
                 return Err("v2 index identity mismatch".into());
             }
-            Ok((value, index, view))
+            Ok((bytes, index, view))
         })
         .await
     }
@@ -281,6 +286,9 @@ impl Session<'_> {
             for entry in target.artworks.into_values() {
                 for (tier, v) in entry.variants {
                     if original || tier != "original" {
+                        if v.bytes > MAX_ARTWORK_PNG_BYTES as f64 {
+                            return Err("artwork PNG exceeds 32 MiB".into());
+                        }
                         expected.insert(v.file, (v.bytes as u64, v.sha256));
                     }
                 }
@@ -288,7 +296,7 @@ impl Session<'_> {
             let mut preserved = BTreeSet::new();
             if let Some(prior) = active {
                 for (file, (bytes, hash)) in &expected {
-                    if checked(&prior.join(file), *bytes, hash, Some(&path.join(file))) {
+                    if reuse_png(&prior.join(file), *bytes, hash, &path.join(file)) {
                         preserved.insert(file.clone());
                     }
                 }
@@ -334,7 +342,11 @@ impl Session<'_> {
         let path = archive.clone();
         let bytes = part.bytes;
         let hash = part.sha256.clone();
-        if blocking(&self.lease, move || Ok(checked(&path, bytes, &hash, None))).await? {
+        if blocking(&self.lease, move || {
+            Ok(checked_archive(&path, bytes, &hash))
+        })
+        .await?
+        {
             return Ok(archive);
         }
         let mut tmp = TempFileGuard::new(cache.join(format!("{}.tmp", part.sha256)));
@@ -349,7 +361,7 @@ impl Session<'_> {
             .map_err(|e| e.to_string())?;
         let hash = part.sha256.clone();
         blocking(&self.lease, move || {
-            if !checked(tmp.path(), bytes, &hash, None) {
+            if !checked_archive(tmp.path(), bytes, &hash) {
                 return Err("ZIP digest mismatch".into());
             }
             std::fs::rename(tmp.path(), &archive).map_err(|e| e.to_string())?;
@@ -362,7 +374,7 @@ impl Session<'_> {
     async fn activate(
         &self,
         prepared: Arc<Stage>,
-        value: Value,
+        index_bytes: Vec<u8>,
         index: Index,
     ) -> Result<SyncResult, String> {
         let root = self.root.to_owned();
@@ -374,11 +386,7 @@ impl Session<'_> {
             let stage = &prepared.path;
             let name = &prepared.name;
             let candidate = &prepared.candidate;
-            std::fs::write(
-                stage.join(INDEX_FILE),
-                serde_json::to_vec(&value).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
+            std::fs::write(stage.join(INDEX_FILE), index_bytes).map_err(|e| e.to_string())?;
             let mut meta = images_meta::generation_meta(
                 &index.baseline_version,
                 &index.current_version,

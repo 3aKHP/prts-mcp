@@ -10,6 +10,7 @@
 
 use crate::contracts::images::INDEX_FILE;
 use crate::storage::generation::RELEASES_DIR;
+use crate::storage::images::{read_index_bytes, verify_variant, MAX_ARTWORK_INDEX_BYTES};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -90,29 +91,21 @@ async fn verify_variant_hashes(
     index: &ImagesIndex,
     shard_keys: &[String],
 ) -> Result<(), String> {
-    let store = crate::storage::DirectoryStore::new(staging);
+    let staging = staging.to_owned();
     let wanted = shard_variant_names(shard_keys);
-    let mut targets: Vec<(PathBuf, String)> = Vec::new();
-    for entry in index.artworks.values() {
-        for (vname, variant) in &entry.variants {
-            if wanted.contains(vname) {
-                let path = store
-                    .resolve(&variant.file)
-                    .map_err(|_| "unsafe image variant path")?;
-                targets.push((path, variant.sha256.clone()));
-            }
-        }
-    }
+    let targets: Vec<_> = index
+        .artworks
+        .values()
+        .flat_map(|entry| &entry.variants)
+        .filter(|(name, _)| wanted.contains(*name))
+        .map(|(_, variant)| variant.clone())
+        .collect();
     tokio::task::spawn_blocking(move || {
-        let mut checked = 0usize;
-        let mut mismatches = 0usize;
-        for (png_path, expected) in targets {
-            checked += 1;
-            match crate::storage::digest::hash_file(&png_path) {
-                Ok(actual) if actual == expected => {}
-                _ => mismatches += 1,
-            }
-        }
+        let checked = targets.len();
+        let mismatches = targets
+            .iter()
+            .filter(|variant| verify_variant(&staging, variant, std::io::sink()).is_err())
+            .count();
         if mismatches > 0 {
             return Err(format!(
                 "images sha256 verification failed: {mismatches} of {checked} variants mismatch"
@@ -345,22 +338,25 @@ async fn fetch_index(
         asset_url_with_mirrors(release, INDEX_FILE, &transport.mirrors()).ok_or_else(failed)?;
     let tmp = TempFileGuard::new(rel_dir.join(format!(".index.{}.tmp", random_suffix())));
     transport
-        .download_file(&url, tmp.path(), 30_000)
+        .download_file_limited(&url, tmp.path(), 30_000, MAX_ARTWORK_INDEX_BYTES)
         .await
         .map_err(|_| failed())?;
-    let bytes = tokio::fs::read(tmp.path())
-        .await
-        .map_err(|err| offline_or_no_data(root, &err.to_string()))?;
-    drop(tmp);
+    let fallback_root = root.to_owned();
     tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::File::open(tmp.path())
+            .map_err(|e| e.to_string())
+            .and_then(read_index_bytes)
+            .map_err(|err| offline_or_no_data(&fallback_root, &err))?;
+        drop(tmp);
+        let invalid =
+            |message: &str| SyncResult::new(SyncStatus::NoData, None, Some(message.to_owned()));
         let value: Value =
-            serde_json::from_slice(&bytes).map_err(|_| "index.json is unreadable")?;
-        let index = parse_index(&value).ok_or("index.json schema mismatch")?;
+            serde_json::from_slice(&bytes).map_err(|_| invalid("index.json is unreadable"))?;
+        let index = parse_index(&value).ok_or_else(|| invalid("index.json schema mismatch"))?;
         Ok((bytes, index))
     })
     .await
     .map_err(|err| offline_or_no_data(root, &err.to_string()))?
-    .map_err(|error: &str| SyncResult::new(SyncStatus::NoData, None, Some(error.to_owned())))
 }
 
 fn can_reuse(meta: Option<&Value>, same_shards: bool, index: &ImagesIndex) -> bool {

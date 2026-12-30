@@ -17,6 +17,7 @@ pub(crate) mod validation;
 pub(crate) mod zip_validation;
 
 pub use generation::{activated_pair, activated_root, excel_path_of, gamedata_pair_path_for_read};
+pub(crate) use store::normalize_zip_member_name;
 pub use store::{
     write_zip_entries, DirectoryStore, JsonStore, StoreError, ZipDirectoryBackend, ZipStore,
 };

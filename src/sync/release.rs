@@ -688,6 +688,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsafe_story_member_preserves_active_zip_and_metadata() {
+        let (dir, spec) = temp_spec("unsafe-story-member");
+        write_story_zip(&spec);
+        write_meta(&spec, "previous", "2026-01-01T00:00:00Z");
+        let old_zip = std::fs::read(&spec.local_zip).unwrap();
+        let old_meta = std::fs::read(release_cache_path(&spec)).unwrap();
+        let candidate = dir.join("candidate.zip");
+        write_zip_entries(
+            &candidate,
+            &[
+                ("zh_CN/gamedata/excel/story_review_table.json", b"{}"),
+                ("zh_CN/storyinfo.json", b"{}"),
+                ("zh_CN/gamedata/story/event:chapter.json", b"{}"),
+            ],
+        )
+        .unwrap();
+        let transport = FakeTransport::new(vec![]);
+        let url = "https://github.com/asset";
+        transport.push_download(url, Ok(std::fs::read(candidate).unwrap()));
+        let err = download_release_asset(&transport, &spec, "data-next", url, 100)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Unsafe dataset path"), "{err}");
+        assert_eq!(std::fs::read(&spec.local_zip).unwrap(), old_zip);
+        assert_eq!(std::fs::read(release_cache_path(&spec)).unwrap(), old_meta);
+        assert!(release_zip_error(&spec).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn fresh_cache_with_valid_zip_skips_the_network() {
         let (_dir, spec) = temp_spec("fresh");
         write_story_zip(&spec);

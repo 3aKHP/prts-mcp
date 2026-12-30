@@ -15,9 +15,11 @@ use crate::storage::ZipStore;
 fn open_archive(zip_path: &Path) -> Result<zip::ZipArchive<std::fs::File>, String> {
     let file = std::fs::File::open(zip_path).map_err(|e| not_a_zip(zip_path, &e.to_string()))?;
     let archive = zip::ZipArchive::new(file).map_err(|e| not_a_zip(zip_path, &e.to_string()))?;
-    // Also reject oversized declarations for members only checked by name.
+    // Admission covers every member, including directories and optional files.
     for index in 0..archive.len() {
         let entry = archive.by_index_data(index).map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?;
+        super::normalize_zip_member_name(&name, entry.is_dir()).map_err(|e| e.to_string())?;
         ZipStore::check_entry_size(entry.size()).map_err(|e| e.to_string())?;
     }
     Ok(archive)

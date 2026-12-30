@@ -198,10 +198,9 @@ pub(crate) fn artwork(root: &Path, original: bool) -> Result<usize, String> {
     if !generation.starts_with(base) {
         return Err("立绘代次超出数据目录".into());
     }
-    let store = DirectoryStore::new(&generation);
     let index_path = generation.join(INDEX_FILE);
     let before = path_token(&index_path).ok_or("立绘索引不可读")?;
-    let value = store.read_json(INDEX_FILE).map_err(|e| e.to_string())?;
+    let value = super::images::generation_index(&generation)?;
     let index = crate::contracts::images::parse_index(&value).ok_or("立绘索引无效")?;
     let mut count = 0;
     for artwork in index.artworks.values() {
@@ -209,19 +208,7 @@ pub(crate) fn artwork(root: &Path, original: bool) -> Result<usize, String> {
             if name == "original" && !original {
                 continue;
             }
-            let path = store.resolve(&variant.file).map_err(|e| e.to_string())?;
-            let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-            if !path.starts_with(&generation) {
-                return Err("立绘文件超出激活代目录".into());
-            }
-            let token = path_token(&path).ok_or("立绘文件缺失")?;
-            let size = fs::metadata(&path).map_err(|e| e.to_string())?.len();
-            if size as f64 != variant.bytes || super::digest::hash_file(&path)? != variant.sha256 {
-                return Err("立绘大小或 SHA-256 不匹配".into());
-            }
-            if path_token(&path).as_ref() != Some(&token) {
-                return Err("校验期间立绘发生变化，请重试".into());
-            }
+            super::images::verify_variant(&generation, variant, std::io::sink())?;
             count += 1;
         }
     }

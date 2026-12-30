@@ -66,6 +66,34 @@ mod tests {
     }
 
     #[test]
+    fn archive_admission_and_extraction_reject_unsafe_optional_members() {
+        for name in [
+            "C:/escape",
+            "folder/a:stream",
+            "folder/../file",
+            "/absolute",
+            "bad:dir/",
+            "a\\..\\b",
+            "a//b",
+            "a/./b",
+            "nul\0file",
+        ] {
+            let zip = temp_zip("unsafe-path", &[("required.json", b"{}"), (name, b"{}")]);
+            let root = zip.parent().unwrap();
+            assert!(
+                validate_archive_zip(&zip, &["required.json".into()]).is_err(),
+                "{name:?}"
+            );
+            assert!(validate_storyjson_zip(&zip).is_err(), "{name:?}");
+            assert!(
+                super::super::activation::safe_extract_zip(&zip, root).is_err(),
+                "{name:?}"
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn archive_validation_lists_missing_required_files() {
         let zip = temp_zip(
             "archive",

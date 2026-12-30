@@ -3,6 +3,9 @@
 //! fail-closed duplicates, missing-asset pre-scan, per-file sha verification,
 //! sentinel deltas, offline fallback, and the original shard set.
 
+#[path = "support/artwork.rs"]
+mod artwork;
+
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -230,10 +233,9 @@ impl Transport for FakeTransport {
         timeout_ms: u64,
         limit: u64,
     ) -> Result<u64, TransportError> {
-        let _ = (url, dest, timeout_ms, limit);
-        Err(TransportError::Network(
-            "bounded transfer unsupported by fixture".into(),
-        ))
+        self.download_limited(url, dest, timeout_ms, limit)
+            .await
+            .map(|stats| stats.bytes)
     }
 
     async fn fetch_json(&self, url: &str, _timeout_ms: u64) -> Result<Value, TransportError> {
@@ -680,10 +682,9 @@ impl Transport for CustomSourceTransport {
         timeout_ms: u64,
         limit: u64,
     ) -> Result<u64, TransportError> {
-        let _ = (url, dest, timeout_ms, limit);
-        Err(TransportError::Network(
-            "bounded transfer unsupported by fixture".into(),
-        ))
+        self.download_limited(url, dest, timeout_ms, limit)
+            .await
+            .map(|stats| stats.bytes)
     }
 
     async fn fetch_json(&self, url: &str, timeout: u64) -> Result<Value, TransportError> {
@@ -765,4 +766,51 @@ async fn custom_source_covers_pagination_baseline_download_and_restart() {
     );
     assert_eq!(active_generation(&dir).unwrap(), generation);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn invalid_artwork_cannot_replace_v1_generation() {
+    let dir = temp_images_dir("invalid-artwork");
+    let (world, mut index) = build_world();
+    let mut transport = FakeTransport { world };
+    let result = sync_images(&dir, &transport, opts(false)).await;
+    assert_eq!(result.status.as_str(), "updated");
+    let active = active_generation(&dir).unwrap();
+    let meta = load_meta(&dir).unwrap();
+
+    // Requesting originals forces a rebuild even at the same release.
+    let base = "https://github.com/3aKHP/arknights-data-pipeline/releases/download";
+    let url = format!("{base}/images-26-03-01-00-00-00_d2/index.json");
+    let shard = format!("{base}/images-baseline-26-01-01-00-00-00_base/chararts-original.zip");
+    for case in ["oversized index", "non-PNG", "oversized PNG"] {
+        let assets = &mut std::sync::Arc::get_mut(&mut transport.world)
+            .unwrap()
+            .assets;
+        if case == "oversized index" {
+            assets.insert(url.clone(), artwork::oversized_index(&index));
+        } else {
+            let payload = if case == "non-PNG" {
+                b"not a PNG".to_vec()
+            } else {
+                artwork::oversized_png()
+            };
+            let variant = &mut index["artworks"]["char_002_amiya#1"]["original"];
+            variant["bytes"] = json!(payload.len());
+            variant["sha256"] = json!(sha256_hex(&payload));
+            assets.insert(
+                shard.clone(),
+                zip_of(&[(variant["file"].as_str().unwrap(), &payload)]),
+            );
+            assets.insert(url.clone(), serde_json::to_vec(&index).unwrap());
+        }
+        let result = sync_images(&dir, &transport, opts(true)).await;
+        assert_eq!(
+            result.status.as_str(),
+            "offline_fallback",
+            "{case}: {result:?}"
+        );
+        assert_eq!(active_generation(&dir).unwrap(), active);
+        assert_eq!(load_meta(&dir).unwrap(), meta);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

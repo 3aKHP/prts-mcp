@@ -1,6 +1,5 @@
 //! Local AKDP-backed artwork backend — port of TS `data/artworkLocal.ts`.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -10,11 +9,11 @@ use super::format::{
 };
 use crate::config::RuntimeConfig;
 use crate::contracts::images::{
-    parse_index, ArtworkEntry, ImagesIndex, VariantMeta, INDEX_FILE, VARIANT_ORDER,
+    parse_index, ArtworkEntry, ImagesIndex, VariantMeta, VARIANT_ORDER,
 };
 use crate::domain::operator;
 use crate::domain::view::DataView;
-use crate::storage::images::{active_generation, contained_path};
+use crate::storage::images::{active_generation, contained_path, generation_index, verify_variant};
 use crate::storage::projection::Projection;
 use crate::storage::JsonStore;
 
@@ -135,40 +134,8 @@ fn verified_generation(config: &RuntimeConfig) -> Result<Option<PathBuf>, String
     Ok(contained_path(root, &generation))
 }
 
-// Local generations include original-resolution PNGs. The configurable
-// Wiki download limit applies only to remote images.
-const MAX_LOCAL_PNG_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
-
-fn contained_file(gen_dir: &Path, name: &str) -> Option<std::fs::File> {
-    use crate::storage::identity::{file_token, path_token};
-    let requested = crate::storage::DirectoryStore::new(gen_dir)
-        .resolve(name)
-        .ok()?;
-    let path = contained_path(gen_dir, &requested)?;
-    if !path.is_file() {
-        return None;
-    }
-    let token = path_token(&path)?;
-    let file = std::fs::File::open(&path).ok()?;
-    if file_token(&file)? != token || contained_path(gen_dir, &requested)? != path {
-        return None;
-    }
-    Some(file)
-}
-
 fn load_index(gen_dir: &Path) -> Option<ImagesIndex> {
-    let index = contained_file(gen_dir, INDEX_FILE)?;
-    if index.metadata().ok()?.len() > MAX_INDEX_BYTES {
-        return None;
-    }
-    let mut raw = Vec::new();
-    index.take(MAX_INDEX_BYTES + 1).read_to_end(&mut raw).ok()?;
-    if raw.len() as u64 > MAX_INDEX_BYTES {
-        return None;
-    }
-    let value: Value = serde_json::from_slice(&raw).ok()?;
-    parse_index(&value)
+    parse_index(&generation_index(gen_dir).ok()?)
 }
 
 fn available_variants(entry: &ArtworkEntry) -> Vec<&str> {
@@ -292,24 +259,8 @@ pub fn list_artworks_local(
 /// Bound the read even if the file grows, then authenticate the same
 /// bytes that will be encoded into the response.
 fn read_contained_png(gen_dir: &Path, variant: &VariantMeta) -> Result<Vec<u8>, String> {
-    let rel_file = &variant.file;
-    let file = contained_file(gen_dir, rel_file)
-        .ok_or_else(|| format!("图片文件缺失：{rel_file}。同步可能不完整，请稍后重试。"))?;
-    let invalid = || format!("图片文件校验失败：{rel_file}。请重新同步立绘。");
-    let len = file.metadata().map_err(|_| invalid())?.len();
-    if len > MAX_LOCAL_PNG_BYTES || len as f64 != variant.bytes {
-        return Err(invalid());
-    }
     let mut bytes = Vec::new();
-    file.take(len + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("读取图片文件失败：{err}"))?;
-    if bytes.len() as u64 != len
-        || !crate::wiki::client::image_magic_ok(&bytes, "image/png")
-        || !crate::storage::digest::hash_bytes(&bytes).eq_ignore_ascii_case(&variant.sha256)
-    {
-        return Err(invalid());
-    }
+    verify_variant(gen_dir, variant, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -418,7 +369,9 @@ fn format_number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    #[cfg(unix)]
+    use crate::contracts::images::INDEX_FILE;
+    use crate::storage::images::{MAX_ARTWORK_PNG_BYTES, PNG_SIGNATURE};
 
     #[test]
     fn char_id_shapes() {
@@ -454,22 +407,22 @@ mod tests {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("a.png");
-        let png = [PNG_SIGNATURE, b"test"].concat();
+        let png = [PNG_SIGNATURE.as_slice(), b"test"].concat();
         std::fs::write(&path, &png).unwrap();
         let mut meta = variant("a.png", &png);
         assert_eq!(read_contained_png(&dir, &meta).unwrap(), png);
         meta.bytes += 1.0;
         assert!(read_contained_png(&dir, &meta).is_err());
         meta.bytes -= 1.0;
-        std::fs::write(&path, [PNG_SIGNATURE, b"edit"].concat()).unwrap();
+        std::fs::write(&path, [PNG_SIGNATURE.as_slice(), b"edit"].concat()).unwrap();
         assert!(read_contained_png(&dir, &meta).is_err());
         std::fs::write(&path, b"wrong magic").unwrap();
         assert!(read_contained_png(&dir, &variant("a.png", b"wrong magic")).is_err());
         std::fs::File::create(&path)
             .unwrap()
-            .set_len(MAX_LOCAL_PNG_BYTES + 1)
+            .set_len(MAX_ARTWORK_PNG_BYTES + 1)
             .unwrap();
-        meta.bytes = (MAX_LOCAL_PNG_BYTES + 1) as f64;
+        meta.bytes = (MAX_ARTWORK_PNG_BYTES + 1) as f64;
         assert!(read_contained_png(&dir, &meta).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }

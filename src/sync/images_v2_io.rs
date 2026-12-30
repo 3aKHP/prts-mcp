@@ -1,7 +1,7 @@
 //! Blocking file work and candidate recovery for v2 image synchronization.
 use super::{images_meta, images_v2::Part};
-use crate::storage::digest::Sha256;
 use crate::storage::generation::RELEASES_DIR;
+use crate::storage::images::copy_verified_png;
 #[cfg(test)]
 use std::sync::Mutex;
 use std::{
@@ -57,37 +57,45 @@ pub(super) async fn blocking<T: Send + 'static>(
     .map_err(|e| e.to_string())?
 }
 
-/// Stream a regular file once, optionally copying it; a failed copy is removed.
-pub(super) fn checked(path: &Path, bytes: u64, sha: &str, copy: Option<&Path>) -> bool {
-    use std::io::{Read, Write};
-    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes) {
+fn regular_file(path: &Path, bytes: u64) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes)
+}
+
+/// Hash exactly the declared bytes plus at most one excess byte, including
+/// for discarded members of a part needed by the new generation.
+fn check_digest(input: impl std::io::Read, bytes: u64, sha: &str) -> Result<(), String> {
+    let limit = bytes.checked_add(1).ok_or("invalid member length")?;
+    let mut limited = input.take(limit);
+    let digest = crate::storage::digest::hash_reader(&mut limited)?;
+    match limited.limit() {
+        0 => Err("member exceeds declared length".into()),
+        1 if digest == sha => Ok(()),
+        _ => Err("member digest mismatch".into()),
+    }
+}
+
+pub(super) fn checked_archive(path: &Path, bytes: u64, sha: &str) -> bool {
+    regular_file(path, bytes)
+        && std::fs::File::open(path).is_ok_and(|file| check_digest(file, bytes, sha).is_ok())
+}
+
+pub(super) fn reuse_png(path: &Path, bytes: u64, sha: &str, copy: &Path) -> bool {
+    if !regular_file(path, bytes) {
         return false;
     }
-    let matched = (|| {
-        let mut f = std::fs::File::open(path)?;
-        let mut out = copy.map(std::fs::File::create).transpose()?;
-        let mut h = Sha256::new();
-        let mut total = 0;
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            h.update(&buf[..n]);
-            if let Some(out) = &mut out {
-                out.write_all(&buf[..n])?;
-            }
-        }
-        std::io::Result::Ok(total == bytes && h.finish() == sha)
-    })()
-    .unwrap_or(false);
-    if let Some(copy) = copy.filter(|_| !matched) {
+    let Ok(input) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(output) = std::fs::File::create(copy) else {
+        return false;
+    };
+    if copy_verified_png(input, output, bytes, sha).is_err() {
         let _ = std::fs::remove_file(copy);
+        return false;
     }
-    matched
+    true
 }
+
 pub(super) fn extract(
     archive: &Path,
     part: &Part,
@@ -100,40 +108,17 @@ pub(super) fn extract(
         .map_err(|e| e.to_string())?;
     let mut seen = BTreeSet::new();
     for i in 0..zip.len() {
-        use std::io::Read;
-        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
         let member = part.members.get(&name).ok_or("unexpected ZIP member")?;
         if !seen.insert(name.clone()) {
             return Err("duplicate ZIP member".into());
         }
-        let mut hash = Sha256::new();
-        let mut count = 0u64;
-        let mut buf = [0u8; 65536];
-        let mut out = if preserved.contains(&name) || !expected.contains_key(&name) {
-            None
+        if preserved.contains(&name) || !expected.contains_key(&name) {
+            check_digest(entry, member.bytes, &member.sha256)?;
         } else {
-            Some(std::fs::File::create(stage.join(&name)).map_err(|e| e.to_string())?)
-        };
-        loop {
-            let n = entry.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            count = count
-                .checked_add(n as u64)
-                .filter(|n| *n <= member.bytes)
-                .ok_or("member exceeds declared length")?;
-            hash.update(&buf[..n]);
-            if let Some(f) = &mut out {
-                use std::io::Write;
-                f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            }
-        }
-        if count != member.bytes || hash.finish() != member.sha256 {
-            return Err("member digest mismatch".into());
-        }
-        if out.is_some() {
+            let output = std::fs::File::create(stage.join(&name)).map_err(|e| e.to_string())?;
+            copy_verified_png(entry, output, member.bytes, &member.sha256)?;
             written.insert(name, (member.bytes, member.sha256.clone()));
         }
     }
@@ -210,6 +195,8 @@ mod tests {
         let archive = root.join("part.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
         zip.start_file("a.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(crate::storage::images::PNG_SIGNATURE)
             .unwrap();
         zip.write_all(&vec![0; 200_000]).unwrap();
         zip.finish().unwrap();
