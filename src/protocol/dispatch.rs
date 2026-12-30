@@ -477,11 +477,23 @@ pub async fn handle_stdio_message(
     app: &AppHandle,
     tools: &[ToolEntry],
 ) -> Option<Value> {
+    if envelope::validate_request_id(message).is_err() {
+        // SDK 2.0.0 `ReadBuffer.deserializeMessage` rejects invalid JSON-RPC
+        // request IDs (e.g. null, booleans, fractional or unsafe integers) and
+        // `StdioServerTransport` stays silent without writing a response.
+        return None;
+    }
     if jsonrpc::has_modern_envelope(message)
         || message
             .pointer("/params/_meta")
             .is_some_and(|meta| !meta.is_object())
     {
+        if validate_modern_jsonrpc_shape(message).is_err() {
+            // Malformed JSON-RPC frames (e.g. non-object `_meta` or `params`,
+            // extra top-level keys, invalid `progressToken`) fail stdio
+            // deserialization silently instead of returning an HTTP `-32600`.
+            return None;
+        }
         if let Err(error) = validate_modern_request(message, None) {
             return (!jsonrpc::is_notification(message)).then_some(error);
         }
@@ -737,13 +749,11 @@ mod tests {
         ] {
             call["id"] = id;
             let reply =
-                handle_stdio_message(&mut state, &call, OutputChannel::Content, &app, &tools)
-                    .await
-                    .unwrap();
-            assert_eq!(reply["error"]["code"], -32600);
-            if !call["id"].is_number() {
-                assert_eq!(reply["id"], Value::Null);
-            }
+                handle_stdio_message(&mut state, &call, OutputChannel::Content, &app, &tools).await;
+            assert!(
+                reply.is_none(),
+                "SDK 2.0.0 stdio stays silent on invalid JSON-RPC request IDs: {reply:?}"
+            );
             assert!(!state.modern_established);
         }
         let init = json!({"jsonrpc":"2.0","id":8,"method":"initialize","params":{"protocolVersion":"2025-03-26"}});
@@ -786,17 +796,19 @@ mod tests {
             json!(42),
             json!("bad"),
         ] {
-            let error = handle_stdio_message(
+            let reply = handle_stdio_message(
                 &mut state,
                 &request(value),
                 OutputChannel::Content,
                 &app,
                 &[],
             )
-            .await
-            .unwrap();
-            assert_eq!(error["error"]["code"], -32600);
-            assert_eq!(error["id"], 7);
+            .await;
+            assert!(
+                reply.is_none(),
+                "SDK 2.0.0 stdio stays silent on non-object params._meta: {reply:?}"
+            );
+            assert!(!state.modern_established);
         }
         for version in [
             json!(null),
