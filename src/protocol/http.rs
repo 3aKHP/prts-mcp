@@ -760,7 +760,10 @@ async fn handle_post(
         Ok(None) => return handle_legacy_post(shared, body, session_header, query, headers).await,
         Err(name) => {
             for message in messages {
-                if let Err(error) = dispatch::validate_request_id(message) {
+                if let Err(mut error) = dispatch::validate_modern_jsonrpc_shape(message) {
+                    if body.is_array() {
+                        error["id"] = Value::Null;
+                    }
                     return json_response(StatusCode::BAD_REQUEST, error);
                 }
             }
@@ -788,10 +791,14 @@ async fn handle_post(
                 return json_response(StatusCode::BAD_REQUEST, error);
             }
         }
-        // A modern revision cannot fall back to legacy. Distinguish a missing
-        // metadata object from an object missing specific reserved fields;
-        // whole-batch rejections keep null id.
-        let missing = match body.pointer("/params/_meta").and_then(Value::as_object) {
+        // A modern revision cannot fall back to legacy. Inspect the offending
+        // request element for missing-key diagnostics while keeping whole-batch
+        // response IDs null.
+        let target = messages
+            .iter()
+            .find(|m| !dispatch::is_http_notification(m))
+            .unwrap_or(&body);
+        let missing = match target.pointer("/params/_meta").and_then(Value::as_object) {
             None => vec!["_meta"],
             Some(meta) => dispatch::REQUIRED_META
                 .into_iter()

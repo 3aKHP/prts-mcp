@@ -330,11 +330,6 @@ fn execute(cli: &Cli) -> Result<(Option<Value>, i32), error::Failure> {
         Command::Config {
             command: ConfigCommand::Show { .. },
         } => {
-            if loaded.context.has_non_utf8_mirrors_env() {
-                crate::log_warn(
-                    "Ignoring GITHUB_MIRRORS environment value: contains undecodable non-UTF-8 data",
-                );
-            }
             let (_, warnings) =
                 crate::config::sync::filter_supported_mirrors(loaded.config.github_mirrors.clone());
             for warning in warnings {

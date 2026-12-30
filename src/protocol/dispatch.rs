@@ -4,7 +4,7 @@
 mod envelope;
 
 use envelope::validate_modern_envelope;
-pub(super) use envelope::{validate_modern_jsonrpc_shape, validate_request_id};
+pub(super) use envelope::validate_modern_jsonrpc_shape;
 use serde_json::{json, Value};
 
 use super::jsonrpc;

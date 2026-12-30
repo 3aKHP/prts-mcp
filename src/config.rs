@@ -316,10 +316,15 @@ fn excel_path_of(root: &Path) -> PathBuf {
     root.join("zh_CN").join("gamedata").join("excel")
 }
 
-/// An undecodable token must still override file settings. The replacement
-/// character cannot pass GitHubToken's ASCII validation.
+/// Undecodable token, mirror, and instance-name values must still override file
+/// settings. The U+FFFD replacement character cannot pass ASCII token, mirror,
+/// or instance-name validation, so strict validation rejects them while startup
+/// and `config show` emit redacted warnings for unsupported mirrors.
 pub(crate) fn environment_string(key: &str, value: std::ffi::OsString) -> Option<String> {
-    if key == "GITHUB_TOKEN" || (cfg!(windows) && key.eq_ignore_ascii_case("GITHUB_TOKEN")) {
+    let preserve_lossy = ["GITHUB_TOKEN", "GITHUB_MIRRORS", "PRTS_INSTANCE_NAME"]
+        .into_iter()
+        .any(|target| key == target || (cfg!(windows) && key.eq_ignore_ascii_case(target)));
+    if preserve_lossy {
         Some(value.to_string_lossy().into_owned())
     } else {
         value.into_string().ok()

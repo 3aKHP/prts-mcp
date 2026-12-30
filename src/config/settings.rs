@@ -107,7 +107,6 @@ pub struct Context {
     profile: String,
     network: crate::config::network::NetworkConfig,
     control_endpoint: Option<PathBuf>,
-    non_utf8_management_env: Vec<String>,
 }
 impl Context {
     #[cfg(test)]
@@ -124,7 +123,6 @@ impl Context {
                 .get("PRTS_CONTROL_ENDPOINT")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            non_utf8_management_env: Vec::new(),
             path: Some(path),
             required: true,
             env,
@@ -139,37 +137,26 @@ impl Context {
         required: bool,
         overrides: BTreeMap<String, String>,
     ) -> Self {
-        let mut env = BTreeMap::new();
-        let mut non_utf8_management_env = Vec::new();
-        for (k, v) in std::env::vars_os() {
-            let Ok(k) = k.into_string() else {
-                continue;
-            };
-            if k == "PRTS_CONTROL_ENDPOINT" {
-                env.insert(k, v.to_string_lossy().into_owned());
-                continue;
-            }
-            match crate::config::environment_string(&k, v) {
-                Some(value) => {
-                    env.insert(k, value);
-                }
-                None if is_strict_management_env_key(&k) => {
-                    non_utf8_management_env.push(k);
-                }
-                None => {}
-            }
-        }
         Self {
             profile: "prts-mcp".into(),
             network: crate::config::network::NetworkConfig::from_env(),
             control_endpoint: std::env::var_os("PRTS_CONTROL_ENDPOINT")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            non_utf8_management_env,
             path,
             required,
             overrides,
-            env,
+            env: std::env::vars_os()
+                .filter_map(|(k, v)| {
+                    let k = k.into_string().ok()?;
+                    let v = if k == "PRTS_CONTROL_ENDPOINT" {
+                        v.to_string_lossy().into_owned()
+                    } else {
+                        crate::config::environment_string(&k, v)?
+                    };
+                    Some((k, v))
+                })
+                .collect(),
             home: std::env::home_dir(),
             bundle: crate::config::resolve_bundle_root(),
         }
@@ -188,17 +175,8 @@ impl Context {
         self.resolve(self.file_values()?)
     }
 
-    pub(crate) fn has_non_utf8_mirrors_env(&self) -> bool {
-        self.non_utf8_management_env
-            .iter()
-            .any(|k| is_mirrors_env_key(k))
-    }
-
     /// Validate the same file snapshot we resolve, including masked mirrors.
     pub(crate) fn read_validated(&self) -> Result<Settings, String> {
-        if let Some(key) = self.non_utf8_management_env.first() {
-            return Err(format!("环境变量 {key} 包含无法解码的非 UTF-8 字符"));
-        }
         let file = self.file_values()?;
         if let Some(raw) = file.get("GITHUB_MIRRORS") {
             super::schema::validate_file_mirrors(raw)?;
@@ -299,20 +277,4 @@ pub(crate) fn load_context(
         })
         .transpose()?;
     Ok(Context::capture(path, explicit, overrides.clone()))
-}
-
-fn env_key_matches(actual: &str, canonical: &str) -> bool {
-    if cfg!(windows) {
-        actual.eq_ignore_ascii_case(canonical)
-    } else {
-        actual == canonical
-    }
-}
-
-fn is_mirrors_env_key(key: &str) -> bool {
-    env_key_matches(key, "GITHUB_MIRRORS")
-}
-
-fn is_strict_management_env_key(key: &str) -> bool {
-    is_mirrors_env_key(key) || env_key_matches(key, "PRTS_INSTANCE_NAME")
 }

@@ -147,6 +147,11 @@ fn describe_rejected_mirror(index: usize, raw: &str) -> String {
             "Ignoring GITHUB_MIRRORS entry #{index}: credentials in mirror URL are not allowed."
         );
     }
+    if raw.contains('\u{FFFD}') {
+        return format!(
+            "Ignoring GITHUB_MIRRORS entry #{index}: undecodable non-UTF-8 characters are not allowed."
+        );
+    }
     if !has_explicit_http_authority(raw) {
         return format!(
             "Ignoring GITHUB_MIRRORS entry #{index}: malformed URL (use https://<domain>[:port][/<prefix>] or loopback http://)."
@@ -169,7 +174,8 @@ fn describe_rejected_mirror(index: usize, raw: &str) -> String {
 }
 
 pub(crate) fn supported_mirror(raw: &str) -> bool {
-    has_explicit_http_authority(raw)
+    !raw.contains('\u{FFFD}')
+        && has_explicit_http_authority(raw)
         && Url::parse(raw).is_ok_and(|url| is_supported_mirror_url(&url))
 }
 

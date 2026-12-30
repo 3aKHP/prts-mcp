@@ -268,12 +268,16 @@ fn check_notification_meta(message: &Value) -> Result<(), Value> {
 /// fields before either missing-envelope diagnostics or modern dispatch.
 pub(crate) fn validate_modern_jsonrpc_shape(message: &Value) -> Result<(), Value> {
     validate_request_id(message)?;
-    let id = jsonrpc::request_id(message);
     let Some(obj) = message.as_object() else {
-        return Err(invalid_message_with_id(id));
+        return Err(invalid_message());
     };
+    // Match SDK `echoableRequestId`: only echo a valid request ID when the
+    // message actually carries a string `method`.
+    if obj.get("method").and_then(Value::as_str).is_none() {
+        return Err(invalid_message());
+    }
+    let id = jsonrpc::request_id(message);
     let valid_outer = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-        && obj.get("method").and_then(Value::as_str).is_some()
         && has_only_jsonrpc_keys(obj, true);
     if !valid_outer {
         return Err(invalid_message_with_id(id));
