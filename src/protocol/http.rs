@@ -814,23 +814,25 @@ impl OwnedModernHeaders {
 
 /// Join repeated HTTP header fields with `", "` and trim RFC 9110 OWS
 /// (`SP` / `HTAB`), matching Fetch / Node `Headers.get` semantics used by
-/// the pinned SDK. Returns `Err(name)` only if any header value is non-UTF-8.
-fn joined_header(headers: &HeaderMap, name: &'static str) -> Result<Option<String>, &'static str> {
+/// the pinned SDK (UTF-8 when valid, otherwise ISO-8859-1 byte mapping).
+fn joined_header(headers: &HeaderMap, name: &'static str) -> Option<String> {
     let mut values = headers.get_all(name).iter();
-    let Some(first) = values.next() else {
-        return Ok(None);
+    let first = values.next()?;
+    let decode = |v: &header::HeaderValue| match std::str::from_utf8(v.as_bytes()) {
+        Ok(s) => s.to_owned(),
+        Err(_) => v.as_bytes().iter().map(|&b| b as char).collect(),
     };
-    let mut combined = first.to_str().map_err(|_| name)?.to_owned();
+    let mut combined = decode(first);
     for next in values {
         combined.push_str(", ");
-        combined.push_str(next.to_str().map_err(|_| name)?);
+        combined.push_str(&decode(next));
     }
     let trimmed = combined.trim_matches([' ', '\t']);
-    Ok(Some(if trimmed.len() == combined.len() {
+    Some(if trimmed.len() == combined.len() {
         combined
     } else {
         trimmed.to_owned()
-    }))
+    })
 }
 
 fn missing_envelope_response(body: &Value, version: &str) -> Response {
@@ -858,23 +860,35 @@ fn missing_envelope_response(body: &Value, version: &str) -> Response {
 /// Extract modern routing headers using Fetch/RFC 9110 comma-joining and OWS
 /// trimming so ambiguous, combined, or empty headers flow through standard
 /// mismatch validation and emit structured `data.mismatch` diagnostics.
+/// `Mcp-Name` is decoded only when duplicated or consumed by a named method.
 fn modern_routing_headers(
     headers: &HeaderMap,
     has_envelope: bool,
-) -> Result<Option<OwnedModernHeaders>, &'static str> {
-    let version = joined_header(headers, "mcp-protocol-version")?;
+    method: Option<&str>,
+) -> Option<OwnedModernHeaders> {
+    let version = joined_header(headers, "mcp-protocol-version");
     let header_names_modern = version
         .as_deref()
         .is_some_and(|v| !v.is_empty() && v >= super::MODERN_PROTOCOL_VERSION);
     if !has_envelope && !header_names_modern {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(OwnedModernHeaders {
+    let duplicate_name = headers.get_all("mcp-name").iter().nth(1).is_some();
+    let needs_name = duplicate_name
+        || matches!(
+            method,
+            Some("tools/call" | "prompts/get" | "resources/read")
+        );
+    Some(OwnedModernHeaders {
         version,
-        method: joined_header(headers, "mcp-method")?,
-        name: joined_header(headers, "mcp-name")?,
-        duplicate_name: headers.get_all("mcp-name").iter().nth(1).is_some(),
-    }))
+        method: joined_header(headers, "mcp-method"),
+        name: if needs_name {
+            joined_header(headers, "mcp-name")
+        } else {
+            None
+        },
+        duplicate_name,
+    })
 }
 
 async fn handle_post(
@@ -888,23 +902,20 @@ async fn handle_post(
         if items.len() > MAX_JSONRPC_BATCH_LEN {
             return batch_error("Invalid Request: batch length exceeds limit");
         }
-        // SDK 2.0.0 `classifyBatch`: reject any JSON-RPC batch containing a
-        // modern envelope claim before dispatching elements (HTTP 400 / -32600 / id: null).
-        if items.iter().any(jsonrpc::has_modern_envelope) {
-            return batch_error(
-                "Bad Request: JSON-RPC batches may not contain requests for protocol revision 2026-07-28 or later",
-            );
-        }
         if items.is_empty() {
             return batch_error("Bad Request: empty JSON-RPC batch");
         }
-        // SDK 2.0.0 `classifyBatch`: validate every batch element against the
-        // JSON-RPC message union (requests, notifications, result/error
-        // responses) before session routing or tool dispatch.
+        // SDK 2.0.0 `classifyBatch`: inspect each element in order so an
+        // earlier invalid element reports the batch-invalid error rather than
+        // being shadowed by a later modern envelope claim.
         for message in items {
-            if let Err(mut error) = dispatch::validate_jsonrpc_message_union(message) {
-                error["id"] = Value::Null;
-                return json_response(StatusCode::BAD_REQUEST, error);
+            if jsonrpc::has_modern_envelope(message) {
+                return batch_error(
+                    "Bad Request: JSON-RPC batches may not contain requests for protocol revision 2026-07-28 or later",
+                );
+            }
+            if dispatch::validate_jsonrpc_message_union(message).is_err() {
+                return batch_error("Bad Request: JSON-RPC batch contains an invalid message");
             }
         }
         // Envelope-free JSON-RPC arrays (including notification-only arrays)
@@ -930,27 +941,9 @@ async fn handle_post(
     } else {
         jsonrpc::has_modern_envelope(&body)
     };
-    let routing = match modern_routing_headers(&headers, any_envelope) {
-        Ok(Some(routing)) => routing,
-        Ok(None) => return handle_legacy_post(shared, body, session_header, query, headers).await,
-        Err(name) => {
-            if let Err(error) = dispatch::validate_modern_jsonrpc_shape(&body) {
-                return json_response(StatusCode::BAD_REQUEST, error);
-            }
-            if any_envelope {
-                if let Err(error) = dispatch::validate_modern_envelope_before_header_error(&body) {
-                    return json_response(StatusCode::BAD_REQUEST, error);
-                }
-            }
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                dispatch::header_mismatch(
-                    &body,
-                    "(non-utf8)",
-                    format!("the {name} header is not valid UTF-8"),
-                ),
-            );
-        }
+    let Some(routing) = modern_routing_headers(&headers, any_envelope, jsonrpc::method_of(&body))
+    else {
+        return handle_legacy_post(shared, body, session_header, query, headers).await;
     };
     let routing_ref = routing.as_ref();
 
@@ -2619,6 +2612,70 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("2026-07-28"));
+
+        // Non-ASCII Mcp-Name on a nameless method is ignored on valid modern
+        // requests and never masks missing-envelope -32602 diagnostics.
+        let mut non_ascii_name = post_headers();
+        non_ascii_name.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        non_ascii_name.insert("mcp-method", "tools/list".parse().unwrap());
+        non_ascii_name.insert(
+            "mcp-name",
+            header::HeaderValue::from_bytes("é".as_bytes()).unwrap(),
+        );
+        let resp = post(&shared, non_ascii_name.clone(), &modern_list()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bare_list = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"});
+        let resp = post(&shared, non_ascii_name, &bare_list).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(resp).await["error"]["code"], -32602);
+
+        // Batch rejection checks elements in order: an earlier invalid element
+        // reports the batch-invalid error instead of a later modern element.
+        let ordered_batch = json!([null, modern_list()]);
+        let resp = post(&shared, post_headers(), &ordered_batch).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert_eq!(body["error"]["code"], -32600);
+        assert_eq!(body["id"], Value::Null);
+        assert_eq!(
+            body["error"]["message"],
+            "Bad Request: JSON-RPC batch contains an invalid message"
+        );
+
+        // Notification header mismatches emit notification-specific wording in
+        // both error.message and error.data.mismatch.body.
+        let modern_notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }
+        });
+        let mut notif_ver = post_headers();
+        notif_ver.insert("mcp-protocol-version", "2025-11-25".parse().unwrap());
+        let resp = post(&shared, notif_ver, &modern_notif).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert_eq!(body["error"]["code"], -32020);
+        assert_eq!(body["error"]["data"]["mismatch"]["header"], "2025-11-25");
+        assert_eq!(
+            body["error"]["data"]["mismatch"]["body"],
+            "the notification envelope names protocol version 2026-07-28 but the MCP-Protocol-Version header names 2025-11-25"
+        );
+        let mut notif_method = post_headers();
+        notif_method.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        notif_method.insert("mcp-method", "tools/list".parse().unwrap());
+        let resp = post(&shared, notif_method, &modern_notif).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert_eq!(body["error"]["code"], -32020);
+        assert_eq!(body["error"]["data"]["mismatch"]["header"], "tools/list");
+        assert_eq!(
+            body["error"]["data"]["mismatch"]["body"],
+            "the notification body names method notifications/initialized but the Mcp-Method header names tools/list"
+        );
     }
 
     #[tokio::test]

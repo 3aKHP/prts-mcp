@@ -462,21 +462,7 @@ pub(super) fn is_http_notification(message: &Value) -> bool {
     jsonrpc::is_notification(message) && jsonrpc::method_of(message).is_some()
 }
 
-/// Validate a modern envelope claim before surfacing malformed/ambiguous
-/// routing-header errors (`-32020`), preserving SDK 2.0.0's envelope-before-
-/// header precedence ladder (`-32602` precedes `-32020` for non-`initialize`
-/// requests and for notifications carrying an invalid `_meta` version claim).
-pub(super) fn validate_modern_envelope_before_header_error(message: &Value) -> Result<(), Value> {
-    if is_http_notification(message) {
-        envelope::notification_version(message, None).map(|_| ())
-    } else if jsonrpc::method_of(message) == Some("initialize") {
-        Ok(())
-    } else {
-        validate_modern_envelope(message).map(|_| ())
-    }
-}
-
-pub(super) fn header_mismatch(message: &Value, header: &str, body: String) -> Value {
+fn header_mismatch(message: &Value, header: &str, body: String) -> Value {
     jsonrpc::error(
         jsonrpc::request_id(message),
         -32020,
@@ -527,18 +513,34 @@ fn validate_modern_routing(
     headers: Option<&ModernHeaders<'_>>,
 ) -> Result<(), Value> {
     let method = jsonrpc::method_of(message).unwrap_or("");
+    let is_notification = jsonrpc::is_notification(message);
     let mismatch = |header: &str, body: String| header_mismatch(message, header, body);
     if let Some(header) = headers.and_then(|h| h.version).filter(|&v| v != version) {
-        return Err(mismatch(header, format!("the body envelope names protocol version {version} but the MCP-Protocol-Version header names {header}")));
+        let subject = if is_notification {
+            "the notification envelope"
+        } else {
+            "the body envelope"
+        };
+        return Err(mismatch(
+            header,
+            format!(
+                "{subject} names protocol version {version} but the MCP-Protocol-Version header names {header}"
+            ),
+        ));
     }
     // SDK 2.0.0 `classifyNotificationBody`: only cross-check `Mcp-Method` on
     // notifications when the claimed revision is modern; pre-2026 notifications
     // must still reach `-32022` (unsupported revision).
-    if !jsonrpc::is_notification(message) || version >= MODERN_PROTOCOL_VERSION {
+    if !is_notification || version >= MODERN_PROTOCOL_VERSION {
         if let Some(header) = headers.and_then(|h| h.method).filter(|&v| v != method) {
+            let subject = if is_notification {
+                "the notification body"
+            } else {
+                "the body"
+            };
             return Err(mismatch(
                 header,
-                format!("the body names method {method} but the Mcp-Method header names {header}"),
+                format!("{subject} names method {method} but the Mcp-Method header names {header}"),
             ));
         }
     }

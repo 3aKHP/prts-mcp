@@ -283,6 +283,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_bounds_permanently_backpressured_stdout_write() {
+        let app = AppHandle::from_config(&crate::config::RuntimeConfig::from_lookup(|_| None));
+        let (mut client_in, server_in) = tokio::io::duplex(4096);
+        // Tiny stdout pipe whose peer never reads, guaranteeing write_frame
+        // blocks permanently until teardown_timeout fires on shutdown.
+        let (server_out, _undrained_client_out) = tokio::io::duplex(64);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let large_tools = vec![ToolEntry {
+            name: "big",
+            declaration: json!({
+                "name": "big",
+                "description": "x".repeat(2048),
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            dispatch: |_, _| unreachable!(),
+        }];
+
+        let server = tokio::spawn(run_stdio_io(
+            tokio::io::BufReader::new(server_in),
+            server_out,
+            app,
+            large_tools,
+            OutputChannel::Content,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_millis(50),
+        ));
+
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": "stalled-write",
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+        client_in
+            .write_all(format!("{list_req}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+        // Give the server time to dispatch tools/list and stall in write_frame.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !server.is_finished(),
+            "server should be blocked writing the oversized response to the undrained pipe"
+        );
+
+        shutdown_tx.send(()).unwrap();
+        let exit = tokio::time::timeout(Duration::from_millis(500), server)
+            .await
+            .expect("shutdown must bound permanently backpressured stdout writes")
+            .unwrap();
+        assert_eq!(exit, 0);
+    }
+
+    #[tokio::test]
     async fn shutdown_during_pending_write_completes_response_and_subscription_teardown() {
         let app = AppHandle::from_config(&crate::config::RuntimeConfig::from_lookup(|_| None));
         let (mut client_in, server_in) = tokio::io::duplex(4096);

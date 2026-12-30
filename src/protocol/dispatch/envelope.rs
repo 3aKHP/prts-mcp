@@ -332,6 +332,7 @@ fn check_legacy_tasks_capability(tasks: &Value) -> Result<(), Issue> {
 /// unbounded allocations or multi-hundred-megabyte error serialization.
 const MAX_VALIDATION_ISSUES: usize = 64;
 const MAX_VALIDATION_ISSUE_BYTES: usize = 16 * 1024;
+const MAX_PATH_SEGMENT_BYTES: usize = 256;
 const LOG_LEVELS: [&str; 8] = [
     "debug",
     "info",
@@ -343,9 +344,24 @@ const LOG_LEVELS: [&str; 8] = [
     "emergency",
 ];
 
+fn bounded_path_segment(segment: &str) -> String {
+    if segment.len() <= MAX_PATH_SEGMENT_BYTES {
+        return segment.to_owned();
+    }
+    let mut end = MAX_PATH_SEGMENT_BYTES;
+    while end > 0 && !segment.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = String::with_capacity(end + 3);
+    truncated.push_str(&segment[..end]);
+    truncated.push('…');
+    truncated
+}
+
 struct IssueCollector {
     issues: Vec<Value>,
     approx_bytes: usize,
+    truncated: bool,
 }
 
 impl IssueCollector {
@@ -353,11 +369,13 @@ impl IssueCollector {
         Self {
             issues: Vec::new(),
             approx_bytes: 0,
+            truncated: false,
         }
     }
 
     fn is_full(&self) -> bool {
-        self.issues.len() >= MAX_VALIDATION_ISSUES
+        self.truncated
+            || self.issues.len() >= MAX_VALIDATION_ISSUES
             || self.approx_bytes >= MAX_VALIDATION_ISSUE_BYTES
     }
 
@@ -366,6 +384,17 @@ impl IssueCollector {
             return;
         }
         let len = serde_json::to_string(&issue).map_or(128, |s| s.len());
+        if self.approx_bytes.saturating_add(len) > MAX_VALIDATION_ISSUE_BYTES {
+            self.truncated = true;
+            if self.issues.is_empty() {
+                self.issues.push(json!({
+                    "code": "custom",
+                    "path": [],
+                    "message": "Invalid input: validation diagnostics exceeded size budget",
+                }));
+            }
+            return;
+        }
         self.approx_bytes = self.approx_bytes.saturating_add(len);
         self.issues.push(issue);
     }
@@ -455,10 +484,11 @@ fn collect_record_map(issues: &mut IssueCollector, parent: &Value, base: &[Value
         }
         if !entry_val.is_object() {
             // Preserve exact string record keys (e.g. `"org.example/a"`, `"0"`)
-            // as single string path segments rather than splitting on `.`.
+            // as single string path segments rather than splitting on `.`,
+            // capping pathological multi-kilobyte keys before cloning.
             push_type_issue(
                 issues,
-                path_with(&field_path, Value::String(entry_key.clone())),
+                path_with(&field_path, Value::String(bounded_path_segment(entry_key))),
                 "record",
                 Some(entry_val),
             );
@@ -1099,6 +1129,31 @@ mod tests {
         assert!(
             raw_err.len() < 32 * 1024,
             "bounded diagnostics must stay small, got {} bytes",
+            raw_err.len()
+        );
+    }
+
+    #[test]
+    fn legacy_initialize_large_record_key_respects_byte_budget() {
+        let huge_key = "k".repeat(1024 * 1024);
+        let mut extensions = serde_json::Map::new();
+        extensions.insert(huge_key, json!(1));
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": { "extensions": extensions },
+                "clientInfo": { "name": "c", "version": "1" }
+            }
+        });
+        let raw_err = validate_legacy_initialize_payload(&msg).unwrap_err();
+        let issues: Vec<Value> = serde_json::from_str(&raw_err).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert!(
+            raw_err.len() <= MAX_VALIDATION_ISSUE_BYTES,
+            "single large record key must stay within byte budget, got {} bytes",
             raw_err.len()
         );
     }
