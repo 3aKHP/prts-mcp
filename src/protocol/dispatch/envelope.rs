@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 const LOG_LEVEL: &str = "io.modelcontextprotocol/logLevel";
 const RELATED_TASK: &str = "io.modelcontextprotocol/related-task";
+const RESERVED_ENVELOPE_KEYS: [&str; 4] = [VERSION, INFO, CAPS, LOG_LEVEL];
 
 struct Issue {
     key: String,
@@ -326,31 +327,92 @@ fn check_legacy_tasks_capability(tasks: &Value) -> Result<(), Issue> {
     Ok(())
 }
 
-/// SDK 2.0.0 `isInitializeRequest` (`InitializeRequestSchema`): requires
+/// SDK 2.0.0 `isInitializeRequest` (`InitializeRequestSchema`): validates
 /// `method == "initialize"` and `params` containing string `protocolVersion`,
 /// valid `capabilities` (including legacy `tasks`), and valid `clientInfo`.
 /// Applies to both requests and ID-less frames (matching Zod's inner
 /// `InitializeRequestSchema`, used for established-session duplicate-init
 /// preflight).
-pub(crate) fn is_legacy_initialize_payload(message: &Value) -> bool {
+pub(crate) fn validate_legacy_initialize_payload(message: &Value) -> Result<(), String> {
     if jsonrpc::method_of(message) != Some("initialize") {
-        return false;
+        return Err("Invalid initialize request: method must be initialize".into());
     }
     if validate_modern_jsonrpc_shape(message).is_err() {
-        return false;
+        return Err("Invalid initialize request: invalid JSON-RPC message".into());
     }
     let Some(params) = message.get("params").and_then(Value::as_object) else {
-        return false;
+        return Err(super::invalid_request_issue(
+            "initialize",
+            "object",
+            &["params"],
+            js_received(message.get("params")),
+        ));
     };
-    params.get("protocolVersion").is_some_and(Value::is_string)
-        && params.get("capabilities").is_some_and(|c| {
-            check_capabilities(c).is_ok()
-                && c.get("tasks")
-                    .is_none_or(|t| check_legacy_tasks_capability(t).is_ok())
-        })
-        && params
-            .get("clientInfo")
-            .is_some_and(|i| check_client_info(i).is_ok())
+    if !params.get("protocolVersion").is_some_and(Value::is_string) {
+        return Err(super::invalid_request_issue(
+            "initialize",
+            "string",
+            &["params", "protocolVersion"],
+            js_received(params.get("protocolVersion")),
+        ));
+    }
+    let Some(caps) = params.get("capabilities") else {
+        return Err(super::invalid_request_issue(
+            "initialize",
+            "object",
+            &["params", "capabilities"],
+            "undefined",
+        ));
+    };
+    if !caps.is_object() {
+        return Err(super::invalid_request_issue(
+            "initialize",
+            "object",
+            &["params", "capabilities"],
+            js_received(Some(caps)),
+        ));
+    }
+    if let Err(issue) = check_capabilities(caps) {
+        return Err(format!(
+            "Invalid initialize request: params.capabilities.{}: {}",
+            issue.key, issue.problem
+        ));
+    }
+    if let Some(tasks) = caps.get("tasks") {
+        if let Err(issue) = check_legacy_tasks_capability(tasks) {
+            return Err(format!(
+                "Invalid initialize request: params.capabilities.{}: {}",
+                issue.key, issue.problem
+            ));
+        }
+    }
+    let Some(info) = params.get("clientInfo") else {
+        return Err(super::invalid_request_issue(
+            "initialize",
+            "object",
+            &["params", "clientInfo"],
+            "undefined",
+        ));
+    };
+    if !info.is_object() {
+        return Err(super::invalid_request_issue(
+            "initialize",
+            "object",
+            &["params", "clientInfo"],
+            js_received(Some(info)),
+        ));
+    }
+    if let Err(issue) = check_client_info(info) {
+        return Err(format!(
+            "Invalid initialize request: params.clientInfo.{}: {}",
+            issue.key, issue.problem
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_legacy_initialize_payload(message: &Value) -> bool {
+    validate_legacy_initialize_payload(message).is_ok()
 }
 
 /// Stricter ID-bearing legacy `initialize` check used for session allocation.
@@ -478,12 +540,25 @@ pub(super) fn validate_modern_envelope(message: &Value) -> Result<&str, Value> {
     request_version(message.pointer("/params/_meta")).map_err(|issue| issue.response(message))
 }
 
-/// SDK 2.0.0 pinned-modern codec `checkInboundEnvelope`: validates required
-/// envelope structure without re-running opening-phase revision negotiation
-/// (any string `protocolVersion` passes once the connection is pinned modern),
-/// returning `-32602` without `error.data`.
+fn has_reserved_envelope_key(message: &Value) -> bool {
+    message
+        .pointer("/params/_meta")
+        .and_then(Value::as_object)
+        .is_some_and(|meta| {
+            RESERVED_ENVELOPE_KEYS
+                .iter()
+                .any(|key| meta.contains_key(*key))
+        })
+}
+
+/// SDK 2.0.0 pinned-modern codec `checkInboundEnvelope`: lifts any of the four
+/// reserved envelope keys (`protocolVersion`, `clientInfo`, `clientCapabilities`,
+/// `logLevel`) and validates `RequestMetaEnvelopeSchema` without re-running
+/// opening-phase revision negotiation (any string `protocolVersion` passes once
+/// the connection is pinned modern), aggregating issues and returning `-32602`
+/// without `error.data`.
 pub(super) fn validate_pinned_modern_envelope(message: &Value) -> Result<(), Value> {
-    if !jsonrpc::has_modern_envelope(message) {
+    if !has_reserved_envelope_key(message) {
         return Err(jsonrpc::error(
             jsonrpc::request_id(message),
             -32602,
@@ -493,19 +568,64 @@ pub(super) fn validate_pinned_modern_envelope(message: &Value) -> Result<(), Val
             None,
         ));
     }
-    request_version(message.pointer("/params/_meta"))
-        .map(|_| ())
-        .map_err(|issue| {
-            jsonrpc::error(
-                jsonrpc::request_id(message),
-                -32602,
-                &format!(
-                    "Invalid _meta envelope for protocol revision {MODERN_PROTOCOL_VERSION}: {}: {}",
-                    issue.key, issue.problem
-                ),
-                None,
-            )
-        })
+    let fields = message
+        .pointer("/params/_meta")
+        .and_then(Value::as_object)
+        .expect("has_reserved_envelope_key confirmed _meta is an object");
+    let mut problems = Vec::new();
+    match fields.get(VERSION) {
+        Some(value) if value.is_string() => {}
+        other => problems.push(format!(
+            "{VERSION}: Invalid input: expected string, received {}",
+            js_received(other)
+        )),
+    }
+    if let Some(info) = fields.get(INFO) {
+        if let Err(issue) = check_client_info(info) {
+            problems.push(format!("{}: {}", issue.key, issue.problem));
+        }
+    }
+    match fields.get(CAPS) {
+        Some(caps) => {
+            if let Err(issue) = check_capabilities(caps) {
+                problems.push(format!("{}: {}", issue.key, issue.problem));
+            }
+        }
+        None => problems.push(format!(
+            "{CAPS}: Invalid input: expected object, received undefined"
+        )),
+    }
+    if let Some(level) = fields.get(LOG_LEVEL) {
+        if let Err(issue) = check_choice(
+            level,
+            LOG_LEVEL,
+            &[
+                "debug",
+                "info",
+                "notice",
+                "warning",
+                "error",
+                "critical",
+                "alert",
+                "emergency",
+            ],
+        ) {
+            problems.push(format!("{}: {}", issue.key, issue.problem));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(jsonrpc::error(
+            jsonrpc::request_id(message),
+            -32602,
+            &format!(
+                "Invalid _meta envelope for protocol revision {MODERN_PROTOCOL_VERSION}: {}",
+                problems.join("; ")
+            ),
+            None,
+        ))
+    }
 }
 
 /// SDK 2.0.0 stdio `tryServeListen`: validates the per-request envelope on

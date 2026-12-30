@@ -3,14 +3,13 @@
 
 mod envelope;
 
-use std::collections::HashSet;
-
 pub(super) use envelope::{
     is_legacy_initialize_payload, is_valid_jsonrpc_response, is_valid_legacy_initialize,
     validate_jsonrpc_message_union, validate_modern_jsonrpc_shape,
 };
 use envelope::{
-    validate_modern_envelope, validate_pinned_modern_envelope, validate_stdio_listen_envelope,
+    validate_legacy_initialize_payload, validate_modern_envelope, validate_pinned_modern_envelope,
+    validate_stdio_listen_envelope,
 };
 use serde_json::{json, Value};
 
@@ -56,9 +55,35 @@ pub struct ConnectionState {
     /// the modern codec; `server/discover` probes stay in the probe phase so
     /// subsequent invalid/unsupported envelopes still surface `-32602`/`-32022`.
     pub modern_pinned: bool,
-    /// Active stdio `subscriptions/listen` request IDs normalized with JS `Map`
-    /// key semantics (string vs safe-integer; capped at 1,024 per SDK 2.0.0).
-    stdio_subscriptions: HashSet<SubscriptionKey>,
+    /// Active stdio `subscriptions/listen` entries preserving insertion order
+    /// and verbatim wire request IDs, keyed with JS `Map` semantics (string vs
+    /// safe-integer; capped at 1,024 per SDK 2.0.0).
+    stdio_subscriptions: Vec<(SubscriptionKey, Value)>,
+}
+
+impl ConnectionState {
+    /// SDK 2.0.0 `StdioListenRouter.teardownAll`: drain all active uncancelled
+    /// subscriptions and return one graceful-close JSON-RPC result per entry
+    /// carrying `resultType: "complete"`, the subscription ID, and server info.
+    pub fn teardown_stdio_subscriptions(&mut self) -> Vec<Value> {
+        let info = server_info();
+        self.stdio_subscriptions
+            .drain(..)
+            .map(|(_, id)| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "resultType": "complete",
+                        "_meta": {
+                            SUBSCRIPTION_ID_META_KEY: id,
+                            "io.modelcontextprotocol/serverInfo": info
+                        }
+                    }
+                })
+            })
+            .collect()
+    }
 }
 
 const DEFAULT_MAX_SUBSCRIPTIONS: usize = 1024;
@@ -117,8 +142,8 @@ fn discover_result() -> Value {
     })
 }
 
-/// The SDK-level `Invalid tools/call request: [...]` pretty-printed zod issue.
-fn invalid_tools_call_issue(expected: &str, path: &[&str], received: &str) -> String {
+/// The SDK-level `Invalid <method> request: [...]` pretty-printed zod issue.
+fn invalid_request_issue(method: &str, expected: &str, path: &[&str], received: &str) -> String {
     let mut path_arr = Vec::new();
     for p in path {
         path_arr.push(json!(p));
@@ -130,9 +155,13 @@ fn invalid_tools_call_issue(expected: &str, path: &[&str], received: &str) -> St
         "message": format!("Invalid input: expected {expected}, received {received}"),
     });
     format!(
-        "Invalid tools/call request: {}",
+        "Invalid {method} request: {}",
         serde_json::to_string_pretty(&json!([issue])).unwrap_or_default()
     )
+}
+
+fn invalid_tools_call_issue(expected: &str, path: &[&str], received: &str) -> String {
+    invalid_request_issue("tools/call", expected, path, received)
 }
 
 fn js_received(value: Option<&Value>) -> &str {
@@ -160,12 +189,22 @@ fn handle_tools_list(
     tools: &[ToolEntry],
     modern: bool,
 ) -> Dispatched {
-    if params
+    if let Some(cursor) = params
         .and_then(|p| p.get("cursor"))
-        .is_some_and(|c| !c.is_string())
+        .filter(|c| !c.is_string())
     {
         return Dispatched {
-            outcome: WireOutcome::Response(jsonrpc::error(id, -32603, "Invalid params", None)),
+            outcome: WireOutcome::Response(jsonrpc::error(
+                id,
+                -32603,
+                &invalid_request_issue(
+                    "tools/list",
+                    "string",
+                    &["params", "cursor"],
+                    js_received(Some(cursor)),
+                ),
+                None,
+            )),
             status_hint: StatusHint::Ok,
         };
     }
@@ -342,14 +381,9 @@ async fn handle_legacy_message(
             status_hint: StatusHint::Ok,
         },
         "initialize" => {
-            if !is_valid_legacy_initialize(message) {
+            if let Err(err_msg) = validate_legacy_initialize_payload(message) {
                 return Dispatched {
-                    outcome: WireOutcome::Response(jsonrpc::error(
-                        id,
-                        -32603,
-                        "Invalid params",
-                        None,
-                    )),
+                    outcome: WireOutcome::Response(jsonrpc::error(id, -32603, &err_msg, None)),
                     status_hint: StatusHint::Ok,
                 };
             }
@@ -670,7 +704,15 @@ fn serve_stdio_listen(state: &mut ConnectionState, message: &Value) -> Value {
         honored.insert("toolsListChanged".into(), json!(true));
     }
     if let Some(key) = subscription_key(&id) {
-        state.stdio_subscriptions.insert(key);
+        if let Some(entry) = state
+            .stdio_subscriptions
+            .iter_mut()
+            .find(|(existing, _)| existing == &key)
+        {
+            entry.1 = id.clone();
+        } else {
+            state.stdio_subscriptions.push((key, id.clone()));
+        }
     }
     json!({
         "jsonrpc": "2.0",
@@ -716,7 +758,9 @@ pub async fn handle_stdio_message(
                     .pointer("/params/requestId")
                     .and_then(subscription_key)
                 {
-                    state.stdio_subscriptions.remove(&key);
+                    state
+                        .stdio_subscriptions
+                        .retain(|(existing, _)| existing != &key);
                 }
             }
             return None;
@@ -1650,12 +1694,30 @@ mod tests {
         assert_eq!(opening_listen_state.stdio_subscriptions.len(), 1);
         assert!(opening_listen_state
             .stdio_subscriptions
-            .contains(&SubscriptionKey::Str("1".into())));
+            .iter()
+            .any(|(k, _)| k == &SubscriptionKey::Str("1".into())));
+
+        // Graceful shutdown drains remaining uncancelled subscriptions with
+        // `resultType: "complete"`, subscriptionId, and serverInfo.
+        let mut teardown_state = opening_listen_state.clone();
+        let drained = teardown_state.teardown_stdio_subscriptions();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0]["id"], json!("1"));
+        assert_eq!(drained[0]["result"]["resultType"], "complete");
+        assert_eq!(
+            drained[0]["result"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+            json!("1")
+        );
+        assert_eq!(
+            drained[0]["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            crate::SERVER_NAME
+        );
+        assert!(teardown_state.stdio_subscriptions.is_empty());
 
         for idx in 0..(DEFAULT_MAX_SUBSCRIPTIONS as i64) {
             opening_listen_state
                 .stdio_subscriptions
-                .insert(SubscriptionKey::Int(idx));
+                .push((SubscriptionKey::Int(idx), json!(idx)));
         }
         let at_cap = handle_stdio_message(
             &mut opening_listen_state,
@@ -1805,6 +1867,41 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(err["error"]["code"], -32603);
+        let msg = err["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("cursor") && msg.contains("string") && msg.contains("number"),
+            "tools/list cursor error must include field-level diagnostics: {msg}"
+        );
+
+        // Partial envelope on pinned modern stdio (only `clientCapabilities`
+        // without `protocolVersion`) reports an invalid incomplete envelope
+        // rather than claiming the entire envelope is missing.
+        let partial_env_list = json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    ENVELOPE_CLIENT_CAPABILITIES: {}
+                }
+            }
+        });
+        let err = handle_stdio_message(
+            &mut opening_listen_state,
+            &partial_env_list,
+            OutputChannel::Content,
+            &app,
+            &tools,
+        )
+        .await
+        .unwrap();
+        assert_eq!(err["error"]["code"], -32602);
+        let msg = err["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.starts_with("Invalid _meta envelope for protocol revision 2026-07-28:")
+                && msg.contains(ENVELOPE_PROTOCOL_VERSION),
+            "partial envelope must report missing protocolVersion field: {msg}"
+        );
 
         // After `server/discover` -> bare `ping`, stdio pins legacy so a
         // subsequent modern `tools/list` returns legacy shape and a later

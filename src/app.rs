@@ -600,14 +600,13 @@ impl App {
                     .ready
                     .store(true, std::sync::atomic::Ordering::Release);
             }
-            let result = tokio::select! {
-                code = stdio::run_stdio(
+            let result = stdio::run_stdio(
                 self.handle,
                 (*self.tools).clone(),
                 self.config.output_channel,
-                ) => code,
-                _ = shutdown::wait(signals.receiver.clone()) => 0,
-            };
+                shutdown::wait(signals.receiver.clone()),
+            )
+            .await;
             ready.store(false, std::sync::atomic::Ordering::Release);
             shutdown::drain(&jobs).await;
             result
