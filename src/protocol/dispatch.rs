@@ -321,6 +321,33 @@ fn header_mismatch(message: &Value, header: &str, body: String) -> Value {
     )
 }
 
+/// SDK 2.0.0 `classifyRequestBody`: an `initialize` request without a valid
+/// modern envelope claim is classified as a legacy handshake; if sent with a
+/// modern `MCP-Protocol-Version` header, return `-32020` naming that version
+/// regardless of `Mcp-Method`.
+pub(super) fn initialize_modern_header_mismatch(
+    message: &Value,
+    headers: Option<&ModernHeaders<'_>>,
+) -> Option<Value> {
+    if jsonrpc::is_notification(message) || jsonrpc::method_of(message) != Some("initialize") {
+        return None;
+    }
+    let has_valid_modern_claim =
+        matches!(validate_modern_envelope(message), Ok(v) if v >= MODERN_PROTOCOL_VERSION);
+    if has_valid_modern_claim {
+        return None;
+    }
+    let header_version = headers
+        .and_then(|h| h.version)
+        .filter(|&v| v >= MODERN_PROTOCOL_VERSION)?;
+    Some(header_mismatch(
+        message,
+        header_version,
+        "an initialize request (legacy handshake) was sent with a modern MCP-Protocol-Version header"
+            .into(),
+    ))
+}
+
 fn validate_modern_routing(
     message: &Value,
     version: &str,
@@ -331,11 +358,16 @@ fn validate_modern_routing(
     if let Some(header) = headers.and_then(|h| h.version).filter(|&v| v != version) {
         return Err(mismatch(header, format!("the body envelope names protocol version {version} but the MCP-Protocol-Version header names {header}")));
     }
-    if let Some(header) = headers.and_then(|h| h.method).filter(|&v| v != method) {
-        return Err(mismatch(
-            header,
-            format!("the body names method {method} but the Mcp-Method header names {header}"),
-        ));
+    // SDK 2.0.0 `classifyNotificationBody`: only cross-check `Mcp-Method` on
+    // notifications when the claimed revision is modern; pre-2026 notifications
+    // must still reach `-32022` (unsupported revision).
+    if !jsonrpc::is_notification(message) || version >= MODERN_PROTOCOL_VERSION {
+        if let Some(header) = headers.and_then(|h| h.method).filter(|&v| v != method) {
+            return Err(mismatch(
+                header,
+                format!("the body names method {method} but the Mcp-Method header names {header}"),
+            ));
+        }
     }
     if version != MODERN_PROTOCOL_VERSION {
         return Err(unsupported_version(message, version));
@@ -348,43 +380,11 @@ fn validate_modern_request(
     headers: Option<&ModernHeaders<'_>>,
 ) -> Result<(), Value> {
     validate_modern_jsonrpc_shape(message)?;
+    if let Some(error) = initialize_modern_header_mismatch(message, headers) {
+        return Err(error);
+    }
     let method = jsonrpc::method_of(message).unwrap_or("");
-    let version = match validate_modern_envelope(message) {
-        Ok(version) => version,
-        Err(envelope_error) => {
-            // SDK 2.0.0 `classifyRequestBody`: `initialize` with an incomplete
-            // modern envelope is classified as a legacy handshake, so a
-            // conflicting modern header mismatch (-32020) precedes -32602.
-            if method == "initialize" {
-                if let Some(headers) = headers.filter(|_| !jsonrpc::is_notification(message)) {
-                    if headers
-                        .version
-                        .is_some_and(|v| v >= MODERN_PROTOCOL_VERSION)
-                    {
-                        if headers.method.is_none() {
-                            return Err(header_mismatch(
-                                message,
-                                "(missing)",
-                                format!(
-                                    "the body names method {method} but the required Mcp-Method header is absent"
-                                ),
-                            ));
-                        }
-                        if let Some(hm) = headers.method.filter(|&hm| hm != method) {
-                            return Err(header_mismatch(
-                                message,
-                                hm,
-                                format!(
-                                    "the body names method {method} but the Mcp-Method header names {hm}"
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-            return Err(envelope_error);
-        }
-    };
+    let version = validate_modern_envelope(message)?;
     validate_modern_routing(message, version, headers)?;
     let Some(headers) = headers.filter(|_| !jsonrpc::is_notification(message)) else {
         return Ok(());

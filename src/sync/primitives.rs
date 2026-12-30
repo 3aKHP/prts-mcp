@@ -26,10 +26,7 @@ fn uuid_nodash() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// Write JSON via tmp-file + atomic rename so readers never see a partial
-/// file. Byte shape matches the oracle: `JSON.stringify(data, null, 2)` with
-/// no trailing newline, tmp name `.<basename>.<uuid-nodash>.tmp`.
-pub fn atomic_write_json(path: &Path, data: &Value) -> Result<(), SyncError> {
+fn stage_atomic_write_json(path: &Path, data: &Value) -> Result<PathBuf, SyncError> {
     let tmp = path.with_file_name(format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -46,20 +43,92 @@ pub fn atomic_write_json(path: &Path, data: &Value) -> Result<(), SyncError> {
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        Ok(())
     })();
-    if result.is_err() {
+    if let Err(err) = result {
         let _ = std::fs::remove_file(&tmp);
+        return Err(SyncError::Io(err));
     }
-    result.map_err(SyncError::Io)
+    Ok(tmp)
 }
 
-/// Async wrapper keeping synchronous `file.sync_all()` + rename off Tokio
-/// worker threads at asynchronous sync/activation call sites.
+/// Write JSON via tmp-file + atomic rename so readers never see a partial
+/// file. Byte shape matches the oracle: `JSON.stringify(data, null, 2)` with
+/// no trailing newline, tmp name `.<basename>.<uuid-nodash>.tmp`.
+pub fn atomic_write_json(path: &Path, data: &Value) -> Result<(), SyncError> {
+    let tmp = stage_atomic_write_json(path, data)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(SyncError::Io(err));
+    }
+    Ok(())
+}
+
+enum AsyncStageState {
+    Pending,
+    Ready(PathBuf),
+    Cancelled,
+}
+
+struct AsyncStageGuard {
+    state: std::sync::Arc<std::sync::Mutex<AsyncStageState>>,
+    disarmed: bool,
+}
+
+impl Drop for AsyncStageGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            let prev = std::mem::replace(&mut *guard, AsyncStageState::Cancelled);
+            if let AsyncStageState::Ready(tmp) = prev {
+                let _ = std::fs::remove_file(tmp);
+            }
+        }
+    }
+}
+
+/// Async wrapper keeping synchronous temp-file write + `file.sync_all()` off
+/// Tokio worker threads while performing the final atomic rename synchronously
+/// on the caller's task. If the future is cancelled/dropped before awaiting
+/// completes, the caller's lease may drop without any detached worker ever
+/// renaming a stale file over a newer publication, and the staged temp file is
+/// cleaned up automatically.
 pub(crate) async fn atomic_write_json_async(path: PathBuf, data: Value) -> Result<(), SyncError> {
-    tokio::task::spawn_blocking(move || atomic_write_json(&path, &data))
-        .await
-        .map_err(|e| SyncError::message(format!("atomic_write_json worker failed: {e}")))?
+    let state = std::sync::Arc::new(std::sync::Mutex::new(AsyncStageState::Pending));
+    let mut guard = AsyncStageGuard {
+        state: std::sync::Arc::clone(&state),
+        disarmed: false,
+    };
+    let stage_path = path.clone();
+    let worker_state = std::sync::Arc::clone(&state);
+    let tmp = tokio::task::spawn_blocking(move || {
+        let tmp = stage_atomic_write_json(&stage_path, &data)?;
+        let mut s = worker_state.lock().expect("async stage lock");
+        match *s {
+            AsyncStageState::Cancelled => {
+                drop(s);
+                let _ = std::fs::remove_file(&tmp);
+                Err(SyncError::message("atomic_write_json cancelled"))
+            }
+            AsyncStageState::Pending | AsyncStageState::Ready(_) => {
+                *s = AsyncStageState::Ready(tmp.clone());
+                Ok(tmp)
+            }
+        }
+    })
+    .await
+    .map_err(|e| SyncError::message(format!("atomic_write_json worker failed: {e}")))??;
+
+    // Disarm cleanup guard and perform the final atomic rename on the caller's
+    // task while any caller-held publication lease is still alive.
+    guard.disarmed = true;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(SyncError::Io(err));
+    }
+    Ok(())
 }
 
 /// Delete non-kept entries older than the retention window (best-effort).
@@ -275,6 +344,33 @@ mod tests {
         // No tmp leftovers.
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn atomic_write_json_async_abort_does_not_overwrite_newer_publication() {
+        let dir = std::env::temp_dir().join(format!("prts-atomic-abort-{}", uuid_nodash()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("meta.json");
+        std::fs::write(&path, r#"{"gen":"newer"}"#).unwrap();
+
+        let handle = tokio::spawn(atomic_write_json_async(
+            path.clone(),
+            serde_json::json!({"gen": "stale"}),
+        ));
+        handle.abort();
+        let _ = handle.await;
+        // Wait briefly for any in-flight blocking worker to finish staging and
+        // clean up its cancelled temporary file.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"gen":"newer"}"#,
+            "aborted async write must never rename stale content over newer publication"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1, "cancelled temp file must be removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

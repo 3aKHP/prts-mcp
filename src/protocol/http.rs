@@ -734,8 +734,7 @@ fn modern_routing_headers(
         };
         let value = first.to_str().map_err(|_| name)?.trim_matches([' ', '\t']);
         if values.next().is_some()
-            || value.is_empty()
-            || (name != "mcp-name" && value.contains(','))
+            || (name != "mcp-name" && (value.is_empty() || value.contains(',')))
         {
             return Err(name);
         }
@@ -763,6 +762,13 @@ async fn handle_post(
     }
     let messages = messages_of(&body);
     let any_envelope = messages.iter().any(jsonrpc::has_modern_envelope);
+    // SDK 2.0.0 `classifyBatch`: reject any JSON-RPC batch containing a modern
+    // envelope claim before dispatching elements (HTTP 400 / -32600 / id: null).
+    if body.is_array() && any_envelope {
+        return batch_error(
+            "Bad Request: JSON-RPC batches may not contain requests for protocol revision 2026-07-28 or later",
+        );
+    }
     let routing = match modern_routing_headers(&headers, any_envelope) {
         Ok(Some(routing)) => routing,
         Ok(None) => return handle_legacy_post(shared, body, session_header, query, headers).await,
@@ -806,6 +812,13 @@ async fn handle_post(
             .iter()
             .find(|m| !dispatch::is_http_notification(m))
             .unwrap_or(&body);
+        if let Some(mut error) = dispatch::initialize_modern_header_mismatch(target, Some(&routing))
+        {
+            if body.is_array() {
+                error["id"] = Value::Null;
+            }
+            return json_response(StatusCode::BAD_REQUEST, error);
+        }
         let missing = match target.pointer("/params/_meta").and_then(Value::as_object) {
             None => vec!["_meta"],
             Some(meta) => dispatch::REQUIRED_META
@@ -826,28 +839,8 @@ async fn handle_post(
             ),
         );
     }
-    // Only batches with no routing headers and no named requests retain
-    // headerless dispatch; named calls must still satisfy Mcp-Method / Mcp-Name.
-    let has_named_request = messages.iter().any(|m| {
-        !jsonrpc::is_notification(m)
-            && matches!(
-                jsonrpc::method_of(m),
-                Some("tools/call" | "prompts/get" | "resources/read")
-            )
-    });
-    let headerless_batch = body.is_array()
-        && !has_named_request
-        && routing.version.is_none()
-        && routing.method.is_none()
-        && routing.name.is_none();
     let channel = resolve_channel(&query, &headers, shared.env_channel);
-    handle_modern(
-        shared,
-        &body,
-        channel,
-        (!headerless_batch).then_some(&routing),
-    )
-    .await
+    handle_modern(shared, &body, channel, Some(&routing)).await
 }
 
 async fn handle_get(
@@ -1511,42 +1504,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn modern_batches_enforce_supplied_routing_headers_on_each_message() {
-        let shared = shared();
+    async fn modern_batches_are_rejected_before_dispatch() {
+        let mut shared = shared();
+        Arc::get_mut(&mut shared).unwrap().tools = Arc::new(vec![ToolEntry {
+            name: "test",
+            declaration: json!({}),
+            dispatch: |_, _| panic!("modern batch must not invoke tools"),
+        }]);
         let mut headers = post_headers();
-        let batch = json!([modern_list()]);
-        assert_eq!(
-            post(&shared, headers.clone(), &batch).await.status(),
-            StatusCode::OK
-        );
+        for batch in [
+            json!([modern_list()]),
+            json!([modern_list(), modern_call()]),
+            json!([modern_call()]),
+        ] {
+            let response = post(&shared, headers.clone(), &batch).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = read_json(response).await;
+            assert_eq!(error["error"]["code"], -32600);
+            assert_eq!(error["id"], Value::Null);
+        }
 
+        // Even with matching routing headers and a modern tools/call element,
+        // batches claiming the modern envelope are rejected before dispatch.
         headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
-        let response = post(&shared, headers.clone(), &batch).await;
+        headers.insert("mcp-method", "tools/call".parse().unwrap());
+        headers.insert("mcp-name", "test".parse().unwrap());
+        let response = post(&shared, headers, &json!([modern_call()])).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let error = read_json(response).await;
-        assert_eq!(error["error"]["code"], -32020);
-        assert_eq!(error["error"]["data"]["mismatch"]["header"], "(missing)");
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["id"], Value::Null);
+    }
 
-        headers.insert("mcp-method", "tools/list".parse().unwrap());
-        let mixed = json!([modern_list(), modern_call()]);
-        let response = post(&shared, headers.clone(), &mixed).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let items = read_json(response).await;
-        assert!(items[0]["result"]["tools"].is_array());
-        assert_eq!(items[1]["error"]["code"], -32020);
+    #[tokio::test]
+    async fn empty_mcp_name_is_ignored_on_nameless_methods_and_checked_on_named_methods() {
+        let shared = shared();
+        for method in ["server/discover", "tools/list"] {
+            let mut body = modern_list();
+            body["method"] = json!(method);
+            let mut headers = post_headers();
+            headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+            headers.insert("mcp-method", method.parse().unwrap());
+            headers.insert("mcp-name", "".parse().unwrap());
+            let response = post(&shared, headers.clone(), &body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
 
-        let call = json!([modern_call()]);
-        headers.insert("mcp-method", "tools/call".parse().unwrap());
-        headers.insert("mcp-name", "wrong".parse().unwrap());
-        let response = post(&shared, headers.clone(), &call).await;
+            // Duplicate Mcp-Name headers are still rejected.
+            headers.append("mcp-name", "".parse().unwrap());
+            let dup = post(&shared, headers, &body).await;
+            assert_eq!(dup.status(), StatusCode::BAD_REQUEST, "{method} dup");
+            assert_eq!(read_json(dup).await["error"]["code"], -32020);
+        }
+
+        // Named methods still compare decoded empty Mcp-Name against body params.name.
+        let mut call_headers = post_headers();
+        call_headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        call_headers.insert("mcp-method", "tools/call".parse().unwrap());
+        call_headers.insert("mcp-name", "".parse().unwrap());
+        let response = post(&shared, call_headers, &modern_call()).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(read_json(response).await["error"]["code"], -32020);
+    }
 
-        headers.insert("mcp-name", "test".parse().unwrap());
-        headers.insert("mcp-protocol-version", "2025-03-26".parse().unwrap());
-        let response = post(&shared, headers, &call).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(read_json(response).await["error"]["code"], -32020);
+    #[tokio::test]
+    async fn initialize_with_invalid_or_missing_modern_envelope_and_modern_header_returns_32020() {
+        let shared = shared();
+        let invalid_envelope = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": null
+                }
+            }
+        });
+        let missing_envelope = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26"
+            }
+        });
+        for body in [&invalid_envelope, &missing_envelope] {
+            for with_method in [false, true] {
+                let mut headers = post_headers();
+                headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+                if with_method {
+                    headers.insert("mcp-method", "initialize".parse().unwrap());
+                }
+                let response = post(&shared, headers, body).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let actual = read_json(response).await;
+                assert_eq!(actual["error"]["code"], -32020);
+                assert_eq!(actual["error"]["data"]["mismatch"]["header"], "2026-07-28");
+                assert_eq!(actual["id"], body["id"]);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1698,7 +1755,9 @@ mod tests {
         }]);
         let response = post(&shared, post_headers(), &batch).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(read_json(response).await["error"]["code"], -32020);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["id"], Value::Null);
 
         // Wrapping a request with an invalid ID in a batch must still fail with
         // -32600 before early missing-envelope or duplicate-header errors.
@@ -1799,6 +1858,15 @@ mod tests {
         let unsupported = post(&shared, post_headers(), &body).await;
         assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
         assert_eq!(read_json(unsupported).await["error"]["code"], -32022);
+
+        // Pre-2026 notifications preserve -32022 even when Mcp-Method disagrees.
+        let mut legacy_notif_headers = post_headers();
+        legacy_notif_headers.insert("mcp-protocol-version", "2025-03-26".parse().unwrap());
+        legacy_notif_headers.insert("mcp-method", "notifications/progress".parse().unwrap());
+        body["params"]["_meta"][VERSION] = json!("2025-03-26");
+        let legacy_unsupported = post(&shared, legacy_notif_headers, &body).await;
+        assert_eq!(legacy_unsupported.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(legacy_unsupported).await["error"]["code"], -32022);
 
         body["params"]["_meta"] = json!({VERSION:MODERN});
         body["id"] = json!(1);
@@ -1932,7 +2000,7 @@ mod tests {
     async fn modern_status_matches_era_boundary_and_prioritizes_not_found() {
         let shared = shared();
         // era-boundary.json requests 112 (unsupported) and 113 (partial).
-        let mut valid = modern_list();
+        let valid = modern_list();
         let mut unsupported = valid.clone();
         unsupported["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] =
             json!("1999-01-01");
@@ -1953,15 +2021,14 @@ mod tests {
             assert_eq!(actual["error"]["code"], code);
             assert_eq!(actual["id"], body["id"]);
         }
-        for (method, status) in [
-            ("tools/list", StatusCode::BAD_REQUEST),
-            ("unknown", StatusCode::NOT_FOUND),
-        ] {
-            valid["method"] = json!(method);
-            let response = post(&shared, post_headers(), &json!([valid, invalid])).await;
-            assert_eq!(response.status(), status);
-            assert_eq!(read_json(response).await[1]["error"]["code"], -32602);
-        }
+        let mut unknown = valid.clone();
+        unknown["method"] = json!("unknown");
+        let mut unknown_headers = post_headers();
+        unknown_headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        unknown_headers.insert("mcp-method", "unknown".parse().unwrap());
+        let response = post(&shared, unknown_headers, &unknown).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(read_json(response).await["error"]["code"], -32601);
     }
 
     #[tokio::test]
