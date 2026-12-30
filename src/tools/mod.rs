@@ -151,6 +151,21 @@ pub(super) fn snapshot_for_tool(
     Ok(view)
 }
 
+/// Keep `DataView` destruction (parsed dataset caches, DB/ZIP handles) off the
+/// async transport executor if a queued request times out or disconnects while
+/// holding the last `Arc<DataView>` of an older generation.
+struct OffloadDrop<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> Drop for OffloadDrop<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || drop(value)));
+            }
+        }
+    }
+}
+
 /// Resolve `app.snapshot()` off the async transport thread inside the query
 /// deadline, route to point vs scan slots from that single snapshot, and run
 /// `query` with the same resolved `DataView`.
@@ -191,7 +206,9 @@ pub(crate) async fn blocking_dispatch_with_snapshot(
                 }
             }
         };
+        let mut view = OffloadDrop(Some(view));
         let permit = slots.acquire().await.expect("query semaphore remains open");
+        let view = view.0.take().expect("view retained until permit acquired");
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _scope = crate::text::cancellation::Scope::enter(token);

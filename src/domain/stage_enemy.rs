@@ -268,13 +268,10 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     continue;
                 };
                 let path = level_path(level_id);
-                match store.exists(&path) {
-                    Ok(false) => {
-                        state.completed.insert(ordinal, Vec::new());
-                        continue;
-                    }
-                    Err(_) => continue,
-                    Ok(true) => {}
+                // Leave negative probes and transient I/O errors uncheckpointed
+                // so a storage hiccup followed by cancellation is retried.
+                if !store.exists(&path).unwrap_or(false) {
+                    continue;
                 }
                 // Reverse lookup only counts wave actions. Map tiles, routes,
                 // and enemy attribute overrides are used by other tools, not
@@ -294,6 +291,10 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     .collect();
                 state.completed.insert(ordinal, counts);
             }
+            // Recheck cancellation after the final stage so a timeout during a
+            // failed trailing read preserves the checkpoint instead of publishing
+            // an incomplete index.
+            crate::text::cancellation::check()?;
             let completed = std::mem::take(&mut state.completed);
             let mut index = AppearanceIndex::new();
             for (ordinal, (stage_id, _)) in entries.iter().enumerate() {

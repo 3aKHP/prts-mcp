@@ -45,13 +45,13 @@ impl StorySearchIndex {
     }
 }
 
+#[derive(Default)]
 struct SharedIndex {
-    descriptor: String,
-    index: Arc<StorySearchIndex>,
+    current: Option<(String, Arc<StorySearchIndex>)>,
     builds: u64,
 }
 
-static INDEX_CACHE: OnceLock<Mutex<Option<SharedIndex>>> = OnceLock::new();
+static INDEX_CACHE: OnceLock<Mutex<SharedIndex>> = OnceLock::new();
 
 type JobManifestEntry = (String, String, String, String);
 
@@ -68,8 +68,8 @@ struct PartialStoryIndex {
 
 type PartialStoryIndexSlot = Mutex<Option<PartialStoryIndex>>;
 
-fn cache() -> &'static Mutex<Option<SharedIndex>> {
-    INDEX_CACHE.get_or_init(|| Mutex::new(None))
+fn cache() -> &'static Mutex<SharedIndex> {
+    INDEX_CACHE.get_or_init(|| Mutex::new(SharedIndex::default()))
 }
 
 /// `zip:{path}:{size}:{mtime_ns}` — the TS ZipStore descriptor.
@@ -97,12 +97,7 @@ pub fn zip_descriptor(zip_path: &Path) -> Option<String> {
 
 /// Total index builds since process start (diagnostics/bench evidence).
 pub fn index_build_count() -> u64 {
-    cache()
-        .lock()
-        .expect("story index lock")
-        .as_ref()
-        .map(|s| s.builds)
-        .unwrap_or(0)
+    cache().lock().expect("story index lock").builds
 }
 
 /// The shared index: cached by opened archive identity, rebuilt once per archive generation.
@@ -126,12 +121,18 @@ pub(crate) fn story_search_index_with_datasets(
     let mut guard = cache().lock().expect("story index lock");
     cancellation::check()?;
     let identity = store.opened_identity()?;
-    if let Some(shared) = guard.as_ref() {
-        if identity.is_some() && Some(&shared.descriptor) == identity.as_ref() {
+    if let Some((descriptor, index)) = guard.current.as_ref() {
+        if identity.is_some() && Some(descriptor) == identity.as_ref() {
             crate::diagnostics::record_hit(SLOT);
-            crate::diagnostics::record_loaded(SLOT, shared.index.chapters.len() as u64);
-            return Ok(Arc::clone(&shared.index));
+            crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
+            return Ok(Arc::clone(index));
         }
+    }
+    // Evict any obsolete generation's index before starting a potentially
+    // interrupted rebuild so we never retain both an old complete index and a
+    // new partial checkpoint simultaneously.
+    if guard.current.take().is_some() {
+        crate::diagnostics::record_loaded(SLOT, 0);
     }
     crate::diagnostics::record_miss(SLOT);
     let identity_key = identity.unwrap_or_default();
@@ -142,13 +143,9 @@ pub(crate) fn story_search_index_with_datasets(
         (!identity_key.is_empty()).then_some(identity_key.as_str()),
         partial_slot.as_deref(),
     )?);
-    let builds = guard.as_ref().map(|s| s.builds + 1).unwrap_or(1);
+    guard.builds += 1;
     crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
-    *guard = Some(SharedIndex {
-        descriptor: identity_key,
-        index: Arc::clone(&index),
-        builds,
-    });
+    guard.current = Some((identity_key, Arc::clone(&index)));
     Ok(index)
 }
 
