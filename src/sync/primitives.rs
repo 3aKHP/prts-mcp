@@ -54,6 +54,14 @@ pub fn atomic_write_json(path: &Path, data: &Value) -> Result<(), SyncError> {
     result.map_err(SyncError::Io)
 }
 
+/// Async wrapper keeping synchronous `file.sync_all()` + rename off Tokio
+/// worker threads at asynchronous sync/activation call sites.
+pub(crate) async fn atomic_write_json_async(path: PathBuf, data: Value) -> Result<(), SyncError> {
+    tokio::task::spawn_blocking(move || atomic_write_json(&path, &data))
+        .await
+        .map_err(|e| SyncError::message(format!("atomic_write_json worker failed: {e}")))?
+}
+
 /// Delete non-kept entries older than the retention window (best-effort).
 /// `skip_hidden` keeps dot-prefixed entries — the in-flight staging dirs of a
 /// concurrent sync in the same release tree.

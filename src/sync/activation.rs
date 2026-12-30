@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::primitives::{atomic_write_json, mtime_ms, now_ms, prune_old_trees, random_suffix};
+use super::primitives::{
+    atomic_write_json, atomic_write_json_async, mtime_ms, now_ms, prune_old_trees, random_suffix,
+};
 use super::types::{ReleaseArchiveSpec, SyncError};
 use crate::storage::generation::{resolve_inside, EXTRACT_META, RELEASES_DIR};
 
@@ -256,6 +258,22 @@ pub fn save_extract_meta(
             "data_root": relative,
         }),
     )
+}
+
+pub(crate) async fn save_extract_meta_async(
+    spec: &ReleaseArchiveSpec,
+    commit_sha: &str,
+    data_root: &Path,
+) -> Result<(), SyncError> {
+    let relative = pathdiff_lite(&spec.local_root, data_root);
+    atomic_write_json_async(
+        extract_meta_path(spec),
+        json!({
+            "commit_sha": commit_sha,
+            "data_root": relative,
+        }),
+    )
+    .await
 }
 
 /// TS `relative(from, to).replaceAll("\\", "/")` — both paths live under the

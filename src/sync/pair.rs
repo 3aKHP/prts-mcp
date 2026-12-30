@@ -13,9 +13,10 @@ use serde_json::{json, Value};
 
 use super::activation::{
     archive_files_present, load_extract_meta, prune_release_trees, releases_path,
-    save_extract_meta, stage_release_tree, with_archive_activation_lock, LockTiming, StagedTree,
+    save_extract_meta_async, stage_release_tree, with_archive_activation_lock, LockTiming,
+    StagedTree,
 };
-use super::primitives::{atomic_write_json, now_ms};
+use super::primitives::{atomic_write_json_async, now_ms};
 use super::release::sync_release;
 use super::transport::Transport;
 use super::types::{ReleaseArchiveSpec, SyncError, SyncResult, SyncStatus};
@@ -105,7 +106,7 @@ fn relative_or_dot(from: &Path, to: &Path) -> String {
 
 /// `saveGamedataPair` with the no-op-write short-circuit: an unchanged pair
 /// (same sha, same real roots) is not rewritten.
-fn save_gamedata_pair(
+async fn save_gamedata_pair(
     excel_spec: &ReleaseArchiveSpec,
     levels_spec: &ReleaseArchiveSpec,
     commit_sha: &str,
@@ -131,20 +132,21 @@ fn save_gamedata_pair(
     if unchanged {
         return Ok(());
     }
-    atomic_write_json(
-        &path,
-        &json!({
+    atomic_write_json_async(
+        path,
+        json!({
             "commit_sha": commit_sha,
             "excel_data_root": relative_or_dot(&excel_spec.local_root, excel_root),
             "levels_data_root": relative_or_dot(&levels_spec.local_root, levels_root),
         }),
     )
+    .await
 }
 
 /// `initializeGamedataPair`: rebuild a missing pair from the extract metas —
 /// legacy (both absent) or provably same-generation. Mixed generations are
 /// left alone (no pair is written).
-fn initialize_gamedata_pair(
+async fn initialize_gamedata_pair(
     excel_spec: &ReleaseArchiveSpec,
     levels_spec: &ReleaseArchiveSpec,
 ) -> Result<(), SyncError> {
@@ -179,6 +181,7 @@ fn initialize_gamedata_pair(
         &excel_root,
         &levels_root,
     )
+    .await
 }
 
 /// TS `utimes(path, now, now)` — refresh both times; best-effort.
@@ -281,7 +284,7 @@ async fn extract_and_activate(
                 touch(&current_root);
             }
         }
-        save_extract_meta(spec, &activation_sha, &staged.activated)?;
+        save_extract_meta_async(spec, &activation_sha, &staged.activated).await?;
         prune_release_trees(
             spec,
             &HashSet::from([current_root, staged.activated.clone()]),
@@ -379,7 +382,7 @@ pub async fn sync_release_archive_pair(
                     .await
                     .map_err(SyncError::Message)?;
             }
-            initialize_gamedata_pair(excel_spec, levels_spec)?;
+            initialize_gamedata_pair(excel_spec, levels_spec).await?;
             if let Some(current) = load_gamedata_pair(excel_spec, levels_spec)? {
                 touch(&current.excel_root);
                 touch(&current.levels_root);
@@ -399,7 +402,8 @@ pub async fn sync_release_archive_pair(
                         &excel_meta.commit_sha,
                         &excel_meta.data_root,
                         &levels_meta.data_root,
-                    )?;
+                    )
+                    .await?;
                 }
             }
             Ok((excel_result, levels_result))

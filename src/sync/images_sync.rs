@@ -18,8 +18,8 @@ use serde_json::Value;
 use super::activation::safe_extract_zip;
 use super::discovery::{asset_url_with_mirrors, list_releases, list_releases_paginated};
 use super::images_meta::{
-    active_generation, generation_meta, load_meta, parse_index, save_meta, version_hash,
-    ImagesIndex, IMAGES_META,
+    active_generation, generation_meta, load_meta, parse_index, version_hash, ImagesIndex,
+    IMAGES_META,
 };
 use super::primitives::{prune_old_trees, random_suffix};
 use super::transport::Transport;
@@ -493,7 +493,7 @@ async fn sync_images_locked(
         // Authoritative index.json bytes + generation meta.
         tokio::fs::write(staging.join(INDEX_FILE), &index_bytes).await?;
         let gen_meta = generation_meta(&baseline_version, &current_version, shard_keys);
-        save_meta(&staging, &gen_meta)?;
+        super::images_meta::save_meta_async(&staging, gen_meta.clone()).await?;
 
         // Atomic activation.
         let _ = tokio::fs::remove_dir_all(&activated).await;
@@ -504,7 +504,7 @@ async fn sync_images_locked(
         let mut top_meta = gen_meta;
         top_meta["generation_root"] =
             Value::String(pathdiff_rel(image_dir, &activated).unwrap_or_else(|| ".".to_string()));
-        save_meta(image_dir, &top_meta)?;
+        super::images_meta::save_meta_async(image_dir, top_meta).await?;
 
         // pruneGenerations: keep the active tree, 24h retention, skip hidden.
         prune_old_trees(

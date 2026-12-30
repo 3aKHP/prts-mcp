@@ -714,6 +714,19 @@ fn modern_routing_headers(
     headers: &HeaderMap,
     has_envelope: bool,
 ) -> Result<Option<dispatch::ModernHeaders<'_>>, &'static str> {
+    // Preserve legacy classification when there is no modern envelope and no
+    // modern protocol version claim (including empty or repeated legacy
+    // MCP-Protocol-Version headers, matching frozen SDK `isLegacyRequest`).
+    let any_modern_version = headers.get_all("mcp-protocol-version").iter().any(|h| {
+        h.to_str().ok().is_some_and(|raw| {
+            raw.split(',')
+                .map(|part| part.trim_matches([' ', '\t']))
+                .any(|v| !v.is_empty() && v >= super::MODERN_PROTOCOL_VERSION)
+        })
+    });
+    if !has_envelope && !any_modern_version {
+        return Ok(None);
+    }
     let single = |name: &'static str| {
         let mut values = headers.get_all(name).iter();
         let Some(first) = values.next() else {
@@ -728,13 +741,8 @@ fn modern_routing_headers(
         }
         Ok(Some(value))
     };
-    let version = single("mcp-protocol-version")?;
-    // Mcp-Method and Mcp-Name have no routing meaning in the legacy era.
-    if !has_envelope && version.is_none_or(|v| v < super::MODERN_PROTOCOL_VERSION) {
-        return Ok(None);
-    }
     Ok(Some(dispatch::ModernHeaders {
-        version,
+        version: single("mcp-protocol-version")?,
         method: single("mcp-method")?,
         name: single("mcp-name")?,
     }))

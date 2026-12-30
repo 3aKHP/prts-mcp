@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use super::activation::{with_archive_activation_lock, LockTiming};
 use super::discovery::{check_latest_release, parse_release_suffix, tag_suffix};
-use super::primitives::{atomic_write_json, now_iso, now_ms, parse_iso_ms, random_suffix};
+use super::primitives::{atomic_write_json_async, now_iso, now_ms, parse_iso_ms, random_suffix};
 use super::transport::Transport;
 use super::types::{ReleaseSpec, SyncError, SyncResult, SyncStatus, CACHE_TTL_SECONDS};
 use crate::sync::transport::TransportError;
@@ -71,10 +71,10 @@ fn load_release_meta(spec: &ReleaseSpec) -> Option<CacheMeta> {
     })
 }
 
-fn save_release_meta(spec: &ReleaseSpec, meta: &CacheMeta) -> Result<(), SyncError> {
-    atomic_write_json(
-        &release_cache_path(spec),
-        &json!({
+async fn save_release_meta(spec: &ReleaseSpec, meta: &CacheMeta) -> Result<(), SyncError> {
+    atomic_write_json_async(
+        release_cache_path(spec),
+        json!({
             "repo": meta.repo,
             "branch": meta.branch,
             "commit_sha": meta.commit_sha,
@@ -82,6 +82,7 @@ fn save_release_meta(spec: &ReleaseSpec, meta: &CacheMeta) -> Result<(), SyncErr
             "files": meta.files,
         }),
     )
+    .await
 }
 
 fn cache_is_fresh(cache: &CacheMeta) -> bool {
@@ -200,7 +201,8 @@ pub async fn download_release_asset(
                 fetched_at: now_iso(),
                 files: vec![spec.asset_name.clone()],
             },
-        )?;
+        )
+        .await?;
         Ok(())
     }
     .await;
@@ -419,7 +421,8 @@ async fn sync_release_locked(
                     fetched_at: now_iso(),
                     ..cache.clone()
                 },
-            )?;
+            )
+            .await?;
             // Report the *installed* sha: this branch also covers refused
             // downgrades, where upstream is older than installed.
             return Ok(SyncResult::new(

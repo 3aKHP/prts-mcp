@@ -347,9 +347,45 @@ fn validate_modern_request(
     message: &Value,
     headers: Option<&ModernHeaders<'_>>,
 ) -> Result<(), Value> {
-    let version = validate_modern_envelope(message)?;
-    validate_modern_routing(message, version, headers)?;
+    validate_modern_jsonrpc_shape(message)?;
     let method = jsonrpc::method_of(message).unwrap_or("");
+    let version = match validate_modern_envelope(message) {
+        Ok(version) => version,
+        Err(envelope_error) => {
+            // SDK 2.0.0 `classifyRequestBody`: `initialize` with an incomplete
+            // modern envelope is classified as a legacy handshake, so a
+            // conflicting modern header mismatch (-32020) precedes -32602.
+            if method == "initialize" {
+                if let Some(headers) = headers.filter(|_| !jsonrpc::is_notification(message)) {
+                    if headers
+                        .version
+                        .is_some_and(|v| v >= MODERN_PROTOCOL_VERSION)
+                    {
+                        if headers.method.is_none() {
+                            return Err(header_mismatch(
+                                message,
+                                "(missing)",
+                                format!(
+                                    "the body names method {method} but the required Mcp-Method header is absent"
+                                ),
+                            ));
+                        }
+                        if let Some(hm) = headers.method.filter(|&hm| hm != method) {
+                            return Err(header_mismatch(
+                                message,
+                                hm,
+                                format!(
+                                    "the body names method {method} but the Mcp-Method header names {hm}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            return Err(envelope_error);
+        }
+    };
+    validate_modern_routing(message, version, headers)?;
     let Some(headers) = headers.filter(|_| !jsonrpc::is_notification(message)) else {
         return Ok(());
     };
