@@ -114,8 +114,14 @@ const OTHER_SLOTS: [&str; 2] = [
 ];
 
 #[derive(Default)]
+struct CacheRegistryState {
+    slots: BTreeMap<String, Arc<CacheSlot>>,
+    generation_floor: u64,
+}
+
+#[derive(Default)]
 struct CacheRegistry {
-    slots: Mutex<BTreeMap<String, Arc<CacheSlot>>>,
+    state: Mutex<CacheRegistryState>,
 }
 
 fn registry() -> &'static CacheRegistry {
@@ -123,108 +129,106 @@ fn registry() -> &'static CacheRegistry {
     REGISTRY.get_or_init(CacheRegistry::default)
 }
 
-fn slot(name: &str) -> Arc<CacheSlot> {
-    let mut slots = registry().slots.lock().expect("cache registry lock");
-    slots
-        .entry(name.to_string())
-        .or_insert_with(|| Arc::new(CacheSlot::default()))
-        .clone()
-}
-
-/// A slot was served from cache.
-pub fn record_hit(name: &str) {
-    slot(name).hits.fetch_add(1, Ordering::Relaxed);
-}
-
-/// A slot had no cached value; the caller is about to load.
-pub fn record_miss(name: &str) {
-    slot(name).misses.fetch_add(1, Ordering::Relaxed);
-}
-
-/// A load succeeded — `count` is the value's entry count (TS `count`
-/// semantics: array length / object key count / loader override).
-pub fn record_loaded(name: &str, count: u64) {
-    let s = slot(name);
-    let _gate = s.generation_gate.lock().expect("cache slot gate lock");
-    s.loaded.store(true, Ordering::Relaxed);
-    s.count.store(count, Ordering::Relaxed);
-}
-
-/// Generation-aware variant of [`record_loaded`]: ignores stale updates from
-/// an older generation after a newer generation or activation swap has taken
-/// ownership of the slot's current-state diagnostics.
-pub fn record_loaded_for_generation(name: &str, count: u64, generation: u64) {
-    let s = slot(name);
-    let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
-    if generation < *owner {
-        return;
+impl CacheRegistry {
+    fn slot(&self, name: &str) -> Arc<CacheSlot> {
+        let mut state = self.state.lock().expect("cache registry lock");
+        let floor = state.generation_floor;
+        state
+            .slots
+            .entry(name.to_string())
+            .or_insert_with(|| {
+                Arc::new(CacheSlot {
+                    generation_gate: Mutex::new(floor),
+                    ..CacheSlot::default()
+                })
+            })
+            .clone()
     }
-    *owner = generation;
-    s.loaded.store(true, Ordering::Relaxed);
-    s.count.store(count, Ordering::Relaxed);
-}
 
-/// A load failed — the slot stays empty so the next call retries (the
-/// loader contract); the miss was already counted by `record_miss`.
-pub fn record_load_failed(name: &str) {
-    let s = slot(name);
-    let _gate = s.generation_gate.lock().expect("cache slot gate lock");
-    s.loaded.store(false, Ordering::Relaxed);
-    s.count.store(0, Ordering::Relaxed);
-}
-
-/// Generation-aware variant of [`record_load_failed`]: ignores stale failures
-/// from an older generation once a newer generation owns the slot.
-pub fn record_load_failed_for_generation(name: &str, generation: u64) {
-    let s = slot(name);
-    let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
-    if generation < *owner {
-        return;
+    fn record_hit(&self, name: &str) {
+        self.slot(name).hits.fetch_add(1, Ordering::Relaxed);
     }
-    *owner = generation;
-    s.loaded.store(false, Ordering::Relaxed);
-    s.count.store(0, Ordering::Relaxed);
-}
 
-/// A load succeeded but cached an ABSENT value (TS loaded-null contract:
-/// `{loaded: false, count: 0}` — absence is not a load, yet it is cached).
-pub fn record_loaded_absent(name: &str) {
-    let s = slot(name);
-    let _gate = s.generation_gate.lock().expect("cache slot gate lock");
-    s.loaded.store(false, Ordering::Relaxed);
-    s.count.store(0, Ordering::Relaxed);
-}
-
-/// Generation-aware variant of [`record_loaded_absent`]: ignores stale updates
-/// from an older generation once a newer generation owns the slot.
-pub fn record_loaded_absent_for_generation(name: &str, generation: u64) {
-    let s = slot(name);
-    let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
-    if generation < *owner {
-        return;
+    fn record_miss(&self, name: &str) {
+        self.slot(name).misses.fetch_add(1, Ordering::Relaxed);
     }
-    *owner = generation;
-    s.loaded.store(false, Ordering::Relaxed);
-    s.count.store(0, Ordering::Relaxed);
-}
 
-/// A byte-bearing slot's current footprint (MediaWiki image LRU). Marks the
-/// slot loaded per TS `snapshot(_imageCache.size > 0, …)` semantics.
-pub fn record_bytes(name: &str, bytes: u64, count: u64) {
-    let s = slot(name);
-    s.bytes.store(bytes, Ordering::Relaxed);
-    s.count.store(count, Ordering::Relaxed);
-    s.loaded.store(count > 0, Ordering::Relaxed);
-}
+    fn record_loaded(&self, name: &str, count: u64) {
+        let s = self.slot(name);
+        let _gate = s.generation_gate.lock().expect("cache slot gate lock");
+        s.loaded.store(true, Ordering::Relaxed);
+        s.count.store(count, Ordering::Relaxed);
+    }
 
-/// Advance dataset diagnostics ownership to a newly installed snapshot
-/// generation, resetting current-generation `loaded`/`count` state and
-/// incrementing `clears` while preserving lifetime hit/miss totals so late
-/// loads from superseded snapshots cannot overwrite newer diagnostics.
-pub fn advance_activation_generation(generation: u64) {
-    let slots = registry().slots.lock().expect("cache registry lock");
-    for name in DATASET_SLOTS.iter() {
-        if let Some(s) = slots.get(*name) {
+    fn record_loaded_for_generation(&self, name: &str, count: u64, generation: u64) {
+        let s = self.slot(name);
+        let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
+        if generation < *owner {
+            return;
+        }
+        *owner = generation;
+        s.loaded.store(true, Ordering::Relaxed);
+        s.count.store(count, Ordering::Relaxed);
+    }
+
+    fn record_load_failed(&self, name: &str) {
+        let s = self.slot(name);
+        let _gate = s.generation_gate.lock().expect("cache slot gate lock");
+        s.loaded.store(false, Ordering::Relaxed);
+        s.count.store(0, Ordering::Relaxed);
+    }
+
+    fn record_load_failed_for_generation(&self, name: &str, generation: u64) {
+        let s = self.slot(name);
+        let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
+        if generation < *owner {
+            return;
+        }
+        *owner = generation;
+        s.loaded.store(false, Ordering::Relaxed);
+        s.count.store(0, Ordering::Relaxed);
+    }
+
+    fn record_loaded_absent(&self, name: &str) {
+        let s = self.slot(name);
+        let _gate = s.generation_gate.lock().expect("cache slot gate lock");
+        s.loaded.store(false, Ordering::Relaxed);
+        s.count.store(0, Ordering::Relaxed);
+    }
+
+    fn record_loaded_absent_for_generation(&self, name: &str, generation: u64) {
+        let s = self.slot(name);
+        let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
+        if generation < *owner {
+            return;
+        }
+        *owner = generation;
+        s.loaded.store(false, Ordering::Relaxed);
+        s.count.store(0, Ordering::Relaxed);
+    }
+
+    fn record_bytes(&self, name: &str, bytes: u64, count: u64) {
+        let s = self.slot(name);
+        s.bytes.store(bytes, Ordering::Relaxed);
+        s.count.store(count, Ordering::Relaxed);
+        s.loaded.store(count > 0, Ordering::Relaxed);
+    }
+
+    fn advance_activation_generation(&self, generation: u64) {
+        let mut state = self.state.lock().expect("cache registry lock");
+        if generation > state.generation_floor {
+            state.generation_floor = generation;
+        }
+        for name in DATASET_SLOTS.iter() {
+            state
+                .slots
+                .entry((*name).to_string())
+                .or_insert_with(|| Arc::new(CacheSlot::default()));
+        }
+        for (name, s) in state.slots.iter() {
+            if OTHER_SLOTS.contains(&name.as_str()) {
+                continue;
+            }
             let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
             if generation > *owner {
                 *owner = generation;
@@ -234,16 +238,20 @@ pub fn advance_activation_generation(generation: u64) {
             }
         }
     }
-}
 
-/// An activation swap replaced the per-generation caches: lifetime hit/miss
-/// counters survive, current-state fields reset and `clears` increments —
-/// the observable counterpart of TS `registerActivationListener(clear…)`.
-pub fn on_activation_change() {
-    let swap_generation = next_cache_generation();
-    let slots = registry().slots.lock().expect("cache registry lock");
-    for name in DATASET_SLOTS.iter().chain(OTHER_SLOTS.iter()) {
-        if let Some(s) = slots.get(*name) {
+    fn on_activation_change(&self) {
+        let swap_generation = next_cache_generation();
+        let mut state = self.state.lock().expect("cache registry lock");
+        if swap_generation > state.generation_floor {
+            state.generation_floor = swap_generation;
+        }
+        for name in DATASET_SLOTS.iter().chain(OTHER_SLOTS.iter()) {
+            state
+                .slots
+                .entry((*name).to_string())
+                .or_insert_with(|| Arc::new(CacheSlot::default()));
+        }
+        for s in state.slots.values() {
             let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
             if swap_generation > *owner {
                 *owner = swap_generation;
@@ -253,117 +261,191 @@ pub fn on_activation_change() {
             s.count.store(0, Ordering::Relaxed);
         }
     }
+
+    fn cache_snapshot(&self) -> Value {
+        let mut state = self.state.lock().expect("cache registry lock");
+        let floor = state.generation_floor;
+        for name in DATASET_SLOTS.iter().chain(OTHER_SLOTS.iter()) {
+            state.slots.entry((*name).to_string()).or_insert_with(|| {
+                Arc::new(CacheSlot {
+                    generation_gate: Mutex::new(floor),
+                    ..CacheSlot::default()
+                })
+            });
+        }
+        let slots = &state.slots;
+        let empty_stat = || {
+            let mut obj = Map::new();
+            obj.insert("loaded".into(), json!(false));
+            obj.insert("count".into(), json!(0));
+            obj.insert("hits".into(), json!(0));
+            obj.insert("misses".into(), json!(0));
+            obj.insert("clears".into(), json!(0));
+            Value::Object(obj)
+        };
+        let pick = |full: &str| {
+            slots
+                .get(full)
+                .map(|s| s.stat_json())
+                .unwrap_or_else(empty_stat)
+        };
+        let domain = |entries: &[(&str, &str)]| {
+            let mut obj = Map::new();
+            for (key, full) in entries {
+                obj.insert((*key).to_string(), pick(full));
+            }
+            Value::Object(obj)
+        };
+        let mut out = Map::new();
+        out.insert(
+            "operator".into(),
+            domain(&[
+                ("character_table", "operator:character_table"),
+                ("handbook_table", "operator:handbook_table"),
+                ("charword_table", "operator:charword_table"),
+                ("name_to_id", "operator:name_to_id"),
+            ]),
+        );
+        out.insert(
+            "enemy".into(),
+            domain(&[
+                ("enemy_handbook", "enemy:enemy_handbook"),
+                ("enemy_database", "enemy:enemy_database"),
+                ("enemy_name_to_id", "enemy:enemy_name_to_id"),
+                ("enemy_search_records", "enemy:enemy_search_records"),
+            ]),
+        );
+        out.insert(
+            "stage".into(),
+            domain(&[
+                ("stage_table", "stage:stage_table"),
+                ("zone_table", "stage:zone_table"),
+                ("stages_map", "stage:stages_map"),
+                ("stage_search_records", "stage:stage_search_records"),
+            ]),
+        );
+        out.insert(
+            "stage_enemy".into(),
+            domain(&[(
+                "enemy_appearance_index",
+                "stage_enemy:enemy_appearance_index",
+            )]),
+        );
+        out.insert(
+            "item".into(),
+            domain(&[
+                ("items", "item:items"),
+                ("item_lookup", "item:item_lookup"),
+                ("item_search_records", "item:item_search_records"),
+            ]),
+        );
+        out.insert(
+            "search".into(),
+            domain(&[("search_records", "search:search_records")]),
+        );
+        out.insert(
+            "building".into(),
+            domain(&[
+                ("building_table", "building:building_table"),
+                ("building_skill_records", "building:building_skill_records"),
+            ]),
+        );
+        out.insert(
+            "skill".into(),
+            domain(&[
+                ("skill_table", "skill:skill_table"),
+                ("skill_search_records", "skill:skill_search_records"),
+            ]),
+        );
+        out.insert(
+            "story_search".into(),
+            domain(&[("story_search_index", "story_search:story_search_index")]),
+        );
+        out.insert(
+            "images".into(),
+            domain(&[("char_skins", "images:char_skins")]),
+        );
+        out.insert(
+            "artwork_mediawiki".into(),
+            domain(&[("image_cache", "artwork_mediawiki:image_cache")]),
+        );
+        Value::Object(out)
+    }
+}
+
+/// A slot was served from cache.
+pub fn record_hit(name: &str) {
+    registry().record_hit(name);
+}
+
+/// A slot had no cached value; the caller is about to load.
+pub fn record_miss(name: &str) {
+    registry().record_miss(name);
+}
+
+/// A load succeeded — `count` is the value's entry count (TS `count`
+/// semantics: array length / object key count / loader override).
+pub fn record_loaded(name: &str, count: u64) {
+    registry().record_loaded(name, count);
+}
+
+/// Generation-aware variant of [`record_loaded`]: ignores stale updates from
+/// an older generation after a newer generation or activation swap has taken
+/// ownership of the slot's current-state diagnostics.
+pub fn record_loaded_for_generation(name: &str, count: u64, generation: u64) {
+    registry().record_loaded_for_generation(name, count, generation);
+}
+
+/// A load failed — the slot stays empty so the next call retries (the
+/// loader contract); the miss was already counted by `record_miss`.
+pub fn record_load_failed(name: &str) {
+    registry().record_load_failed(name);
+}
+
+/// Generation-aware variant of [`record_load_failed`]: ignores stale failures
+/// from an older generation once a newer generation owns the slot.
+pub fn record_load_failed_for_generation(name: &str, generation: u64) {
+    registry().record_load_failed_for_generation(name, generation);
+}
+
+/// A load succeeded but cached an ABSENT value (TS loaded-null contract:
+/// `{loaded: false, count: 0}` — absence is not a load, yet it is cached).
+pub fn record_loaded_absent(name: &str) {
+    registry().record_loaded_absent(name);
+}
+
+/// Generation-aware variant of [`record_loaded_absent`]: ignores stale updates
+/// from an older generation once a newer generation owns the slot.
+pub fn record_loaded_absent_for_generation(name: &str, generation: u64) {
+    registry().record_loaded_absent_for_generation(name, generation);
+}
+
+/// A byte-bearing slot's current footprint (MediaWiki image LRU). Marks the
+/// slot loaded per TS `snapshot(_imageCache.size > 0, …)` semantics.
+pub fn record_bytes(name: &str, bytes: u64, count: u64) {
+    registry().record_bytes(name, bytes, count);
+}
+
+/// Advance dataset diagnostics ownership to a newly installed snapshot
+/// generation, resetting current-generation `loaded`/`count` state and
+/// incrementing `clears` while preserving lifetime hit/miss totals so late
+/// loads from superseded snapshots cannot overwrite newer diagnostics.
+pub fn advance_activation_generation(generation: u64) {
+    registry().advance_activation_generation(generation);
+}
+
+/// An activation swap replaced the per-generation caches: lifetime hit/miss
+/// counters survive, current-state fields reset and `clears` increments —
+/// the observable counterpart of TS `registerActivationListener(clear…)`.
+pub fn on_activation_change() {
+    registry().on_activation_change();
 }
 
 /// The `/debug/cache` projection: 11 domains in the oracle's fixed order,
 /// inner keys in the oracle's per-domain order (plus the documented
 /// Rust-only `stage:stages_map` addition).
 pub fn cache_snapshot() -> Value {
-    {
-        let mut slots = registry().slots.lock().expect("cache registry lock");
-        for name in DATASET_SLOTS.iter().chain(OTHER_SLOTS.iter()) {
-            slots
-                .entry(name.to_string())
-                .or_insert_with(|| Arc::new(CacheSlot::default()));
-        }
-    }
-    let slots = registry().slots.lock().expect("cache registry lock");
-    let empty_stat = || {
-        let mut obj = Map::new();
-        obj.insert("loaded".into(), json!(false));
-        obj.insert("count".into(), json!(0));
-        obj.insert("hits".into(), json!(0));
-        obj.insert("misses".into(), json!(0));
-        obj.insert("clears".into(), json!(0));
-        Value::Object(obj)
-    };
-    let pick = |full: &str| {
-        slots
-            .get(full)
-            .map(|s| s.stat_json())
-            .unwrap_or_else(empty_stat)
-    };
-    let domain = |entries: &[(&str, &str)]| {
-        let mut obj = Map::new();
-        for (key, full) in entries {
-            obj.insert((*key).to_string(), pick(full));
-        }
-        Value::Object(obj)
-    };
-    let mut out = Map::new();
-    out.insert(
-        "operator".into(),
-        domain(&[
-            ("character_table", "operator:character_table"),
-            ("handbook_table", "operator:handbook_table"),
-            ("charword_table", "operator:charword_table"),
-            ("name_to_id", "operator:name_to_id"),
-        ]),
-    );
-    out.insert(
-        "enemy".into(),
-        domain(&[
-            ("enemy_handbook", "enemy:enemy_handbook"),
-            ("enemy_database", "enemy:enemy_database"),
-            ("enemy_name_to_id", "enemy:enemy_name_to_id"),
-            ("enemy_search_records", "enemy:enemy_search_records"),
-        ]),
-    );
-    out.insert(
-        "stage".into(),
-        domain(&[
-            ("stage_table", "stage:stage_table"),
-            ("zone_table", "stage:zone_table"),
-            ("stages_map", "stage:stages_map"),
-            ("stage_search_records", "stage:stage_search_records"),
-        ]),
-    );
-    out.insert(
-        "stage_enemy".into(),
-        domain(&[(
-            "enemy_appearance_index",
-            "stage_enemy:enemy_appearance_index",
-        )]),
-    );
-    out.insert(
-        "item".into(),
-        domain(&[
-            ("items", "item:items"),
-            ("item_lookup", "item:item_lookup"),
-            ("item_search_records", "item:item_search_records"),
-        ]),
-    );
-    out.insert(
-        "search".into(),
-        domain(&[("search_records", "search:search_records")]),
-    );
-    out.insert(
-        "building".into(),
-        domain(&[
-            ("building_table", "building:building_table"),
-            ("building_skill_records", "building:building_skill_records"),
-        ]),
-    );
-    out.insert(
-        "skill".into(),
-        domain(&[
-            ("skill_table", "skill:skill_table"),
-            ("skill_search_records", "skill:skill_search_records"),
-        ]),
-    );
-    out.insert(
-        "story_search".into(),
-        domain(&[("story_search_index", "story_search:story_search_index")]),
-    );
-    out.insert(
-        "images".into(),
-        domain(&[("char_skins", "images:char_skins")]),
-    );
-    out.insert(
-        "artwork_mediawiki".into(),
-        domain(&[("image_cache", "artwork_mediawiki:image_cache")]),
-    );
-    Value::Object(out)
+    registry().cache_snapshot()
 }
 
 // ---------------------------------------------------------------------------
@@ -777,11 +859,12 @@ mod tests {
 
     #[test]
     fn counters_track_real_activity() {
-        record_miss("search:search_records");
-        record_loaded("search:search_records", 7);
-        record_hit("search:search_records");
-        record_hit("search:search_records");
-        let snapshot = cache_snapshot();
+        let reg = CacheRegistry::default();
+        reg.record_miss("search:search_records");
+        reg.record_loaded("search:search_records", 7);
+        reg.record_hit("search:search_records");
+        reg.record_hit("search:search_records");
+        let snapshot = reg.cache_snapshot();
         let stat = &snapshot["search"]["search_records"];
         assert_eq!(stat["loaded"], json!(true));
         assert_eq!(stat["count"], json!(7));
@@ -789,8 +872,8 @@ mod tests {
         assert_eq!(stat["misses"], json!(1));
         assert_eq!(stat["clears"], json!(0));
 
-        on_activation_change();
-        let snapshot = cache_snapshot();
+        reg.on_activation_change();
+        let snapshot = reg.cache_snapshot();
         let stat = &snapshot["search"]["search_records"];
         assert_eq!(stat["loaded"], json!(false));
         assert_eq!(stat["count"], json!(0));
@@ -798,6 +881,32 @@ mod tests {
         // Lifetime counters survive the swap.
         assert_eq!(stat["hits"], json!(2));
         assert_eq!(stat["misses"], json!(1));
+    }
+
+    #[test]
+    fn advance_activation_generation_gates_unused_slots_and_increments_clears() {
+        let reg = CacheRegistry::default();
+        // Advance before `/debug/cache` or any dataset access has registered slots.
+        reg.advance_activation_generation(10);
+
+        // Late load from older generation 5 on an unused fixed slot must be ignored.
+        reg.record_miss("operator:character_table");
+        reg.record_loaded_for_generation("operator:character_table", 99, 5);
+        let snap = reg.cache_snapshot();
+        assert_eq!(snap["operator"]["character_table"]["loaded"], json!(false));
+        assert_eq!(snap["operator"]["character_table"]["count"], json!(0));
+        assert_eq!(snap["operator"]["character_table"]["clears"], json!(1));
+
+        // Late load from older generation 5 on a newly created dynamic slot must
+        // also inherit the generation floor and be ignored.
+        reg.record_loaded_for_generation("mode:dynamic", 42, 5);
+        assert!(!reg.slot("mode:dynamic").loaded.load(Ordering::Relaxed));
+
+        // Current generation 10 succeeds.
+        reg.record_loaded_for_generation("operator:character_table", 123, 10);
+        let snap = reg.cache_snapshot();
+        assert_eq!(snap["operator"]["character_table"]["loaded"], json!(true));
+        assert_eq!(snap["operator"]["character_table"]["count"], json!(123));
     }
 
     #[test]

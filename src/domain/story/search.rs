@@ -51,6 +51,7 @@ const STORY_INDEX_WAIT_POLL: Duration = Duration::from_millis(20);
 #[derive(Default)]
 struct SharedIndex {
     current: Option<(String, Arc<StorySearchIndex>)>,
+    owner_state_id: u64,
     owner_generation: u64,
     builds: u64,
     building: bool,
@@ -149,7 +150,7 @@ pub(crate) fn story_search_index_with_datasets(
     let cache = cache();
     cancellation::check()?;
     let identity = store.opened_identity()?;
-    let snapshot_generation = datasets.map(Datasets::generation);
+    let snapshot_lineage = datasets.map(Datasets::lineage);
     // Probe on-disk identity outside the process-global index mutex so slow
     // storage never blocks other waiters or publishers on the mutex.
     let mut build_superseded = store.is_superseded();
@@ -164,10 +165,15 @@ pub(crate) fn story_search_index_with_datasets(
                     return Ok(Arc::clone(index));
                 }
             }
-            // A delayed reader holding an older snapshot generation (e.g., a
-            // bundled story ZIP after switching to a downloaded ZIP at another
-            // path) must never evict or overwrite a newer generation's index.
-            if snapshot_generation.is_some_and(|gen| gen < guard.owner_generation) {
+            // A delayed reader holding an older snapshot generation from the
+            // SAME DataState lineage (e.g., a bundled story ZIP after switching
+            // to a downloaded ZIP at another path) must never evict or
+            // overwrite a newer generation's index. Independent DataState
+            // instances keep separate lineages so they do not suppress each
+            // other's index caching or resumable checkpoints.
+            if snapshot_lineage.is_some_and(|(state_id, gen)| {
+                state_id != 0 && guard.owner_state_id == state_id && gen < guard.owner_generation
+            }) {
                 build_superseded = true;
             }
             if build_superseded {
@@ -227,10 +233,16 @@ pub(crate) fn story_search_index_with_datasets(
     {
         let mut guard = cache.state.lock().expect("story index lock");
         guard.builds += 1;
-        let stale_generation = snapshot_generation.is_some_and(|gen| gen < guard.owner_generation);
+        let stale_generation = snapshot_lineage.is_some_and(|(state_id, gen)| {
+            state_id != 0 && guard.owner_state_id == state_id && gen < guard.owner_generation
+        });
         if !superseded_after && !stale_generation {
-            if let Some(gen) = snapshot_generation {
-                guard.owner_generation = guard.owner_generation.max(gen);
+            if let Some((state_id, gen)) = snapshot_lineage {
+                guard.owner_state_id = state_id;
+                guard.owner_generation = gen;
+            } else {
+                guard.owner_state_id = 0;
+                guard.owner_generation = 0;
             }
             crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
             guard.current = Some((identity_key, Arc::clone(&index)));
@@ -1016,6 +1028,42 @@ mod tests {
         assert!(
             Arc::ptr_eq(&first, &second),
             "repeated index lookups on unchanged lazy SQLite store must hit cache"
+        );
+        assert_eq!(index_build_count(), before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_data_states_do_not_classify_earlier_generation_as_superseded() {
+        let _test_guard = STORY_INDEX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("prts-independent-lineage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_a = dir.join("a.zip");
+        let zip_b = dir.join("b.zip");
+        for path in [&zip_a, &zip_b] {
+            crate::storage::write_zip_entries(
+                path,
+                &[("zh_CN/gamedata/excel/story_review_table.json", b"{}")],
+            )
+            .unwrap();
+        }
+        let store_a = ZipStore::new(&zip_a);
+        let store_b = ZipStore::new(&zip_b);
+        let datasets_a = Datasets::with_lineage(101, 1);
+        let datasets_b = Datasets::with_lineage(202, 2);
+
+        let _ = story_search_index_with_datasets(&zip_b, &store_b, Some(&datasets_b)).unwrap();
+        let before = index_build_count();
+        let a_first =
+            story_search_index_with_datasets(&zip_a, &store_a, Some(&datasets_a)).unwrap();
+        let a_second =
+            story_search_index_with_datasets(&zip_a, &store_a, Some(&datasets_a)).unwrap();
+        assert!(
+            Arc::ptr_eq(&a_first, &a_second),
+            "independent DataState with lower generation must still cache its story index"
         );
         assert_eq!(index_build_count(), before + 1);
         let _ = std::fs::remove_dir_all(&dir);

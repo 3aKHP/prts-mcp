@@ -206,7 +206,10 @@ struct CachedView {
     view: Arc<SnapshotSlot>,
 }
 
+static DATA_STATE_ID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct DataState {
+    state_id: u64,
     config: Arc<RuntimeConfig>,
     cache: Mutex<Option<CachedView>>,
 }
@@ -214,6 +217,7 @@ pub struct DataState {
 impl DataState {
     pub fn new(config: Arc<RuntimeConfig>) -> Self {
         Self {
+            state_id: DATA_STATE_ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             config,
             cache: Mutex::new(None),
         }
@@ -289,7 +293,7 @@ impl DataState {
         let generation = entry.generation;
         drop(cache);
         let resolved = slot.get_or_init(cancellable, || {
-            let view = Arc::new(resolve_view(&self.config).with_generation(generation));
+            let view = Arc::new(resolve_view(&self.config).with_lineage(self.state_id, generation));
             crate::log_info(&format!(
                 "Data backend preference={:?}, effective={}, JSON fallback permitted={}",
                 self.config.data_backend,

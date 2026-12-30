@@ -207,14 +207,25 @@ impl Metadata {
                 row.enemy_id = meta.enemy_id.clone().filter(|v| !v.is_empty());
                 row.handbook_enemy_id = meta.handbook_enemy_id.clone().filter(|v| !v.is_empty());
             }
-            let name = row.handbook_enemy_id.as_ref().and_then(|eid| {
-                let book = enemy::handbook(view).ok()?;
-                let info = book.get("enemyData")?.get(eid)?;
-                if info.get("enemyId")?.as_str()? != eid {
-                    return None;
+            let name = match row.handbook_enemy_id.as_deref() {
+                Some(eid) => {
+                    let book = match enemy::handbook(view) {
+                        Ok(book) => Some(book),
+                        Err(err) if crate::text::cancellation::check().is_err() => {
+                            return Err(err);
+                        }
+                        Err(_) => None,
+                    };
+                    book.and_then(|book| {
+                        let info = book.get("enemyData")?.get(eid)?;
+                        if info.get("enemyId")?.as_str()? != eid {
+                            return None;
+                        }
+                        nonempty(info.get("name")?.as_str()).map(str::to_owned)
+                    })
                 }
-                nonempty(info.get("name")?.as_str()).map(str::to_owned)
-            });
+                None => None,
+            };
             append_field(&mut body, "战斗敌人", row.enemy_id.as_deref());
             // Index all HP rows without copying the full table into each search result.
             let summary_end = body.len();

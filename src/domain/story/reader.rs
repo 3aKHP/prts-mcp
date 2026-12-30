@@ -157,6 +157,20 @@ pub(crate) fn load_event_table_for_index(
     })
 }
 
+/// Errors indicating an optional story supplement or chapter entry is
+/// permanently absent or malformed (missing entry, bad JSON, unsupported zip
+/// compression, bad CRC, or decompressed entry over the safety limit) rather
+/// than a transient storage I/O failure.
+fn is_permanent_story_entry_error(err: &crate::storage::StoreError) -> bool {
+    match err {
+        crate::storage::StoreError::NotFound(_)
+        | crate::storage::StoreError::ZipEntryNotFound(_)
+        | crate::storage::StoreError::BadJson { .. } => true,
+        crate::storage::StoreError::Io(io_err) => io_err.kind() == std::io::ErrorKind::InvalidData,
+        _ => false,
+    }
+}
+
 fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<String, Value>, String> {
     // Caller caches by descriptor; this is the raw build.
     let table = store
@@ -167,11 +181,7 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
     };
     let has_supplement = match store.exists(STORY_SUPPLEMENT) {
         Ok(exists) => exists,
-        Err(
-            crate::storage::StoreError::NotFound(_)
-            | crate::storage::StoreError::ZipEntryNotFound(_)
-            | crate::storage::StoreError::BadJson { .. },
-        ) => false,
+        Err(err) if is_permanent_story_entry_error(&err) => false,
         Err(error) if strict => return Err(error.to_string()),
         Err(_) => false,
     };
@@ -180,11 +190,7 @@ fn load_event_table_uncached(store: &ZipStore, strict: bool) -> Result<Map<Strin
     }
     let raw = match store.read_json(STORY_SUPPLEMENT) {
         Ok(raw) => raw,
-        Err(
-            crate::storage::StoreError::NotFound(_)
-            | crate::storage::StoreError::ZipEntryNotFound(_)
-            | crate::storage::StoreError::BadJson { .. },
-        ) => return Ok(merged),
+        Err(err) if is_permanent_story_entry_error(&err) => return Ok(merged),
         Err(error) if strict => return Err(error.to_string()),
         Err(_) => return Ok(merged),
     };
@@ -664,16 +670,13 @@ pub(crate) fn read_story_for_index(
     let inner_path = story_zip_path(story_key);
     match store.exists(&inner_path) {
         Ok(false) => return Ok(None),
+        Err(err) if is_permanent_story_entry_error(&err) => return Ok(None),
         Err(err) => return Err(err.to_string()),
         Ok(true) => {}
     }
     let raw = match store.read_json(&inner_path) {
         Ok(raw) => raw,
-        Err(
-            crate::storage::StoreError::NotFound(_)
-            | crate::storage::StoreError::ZipEntryNotFound(_)
-            | crate::storage::StoreError::BadJson { .. },
-        ) => return Ok(None),
+        Err(err) if is_permanent_story_entry_error(&err) => return Ok(None),
         Err(err) => return Err(err.to_string()),
     };
     let lines = parse_story_list(raw.get("storyList").unwrap_or(&Value::Null), true);

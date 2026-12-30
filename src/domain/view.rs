@@ -17,8 +17,9 @@ pub struct DataView {
 }
 
 impl DataView {
-    pub(crate) fn with_generation(mut self, generation: u64) -> Self {
-        self.datasets = Arc::new(crate::domain::datasets::Datasets::with_generation(
+    pub(crate) fn with_lineage(mut self, owner_state_id: u64, generation: u64) -> Self {
+        self.datasets = Arc::new(crate::domain::datasets::Datasets::with_lineage(
+            owner_state_id,
             generation,
         ));
         self

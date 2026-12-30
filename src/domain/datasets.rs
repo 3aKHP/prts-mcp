@@ -47,6 +47,7 @@ impl Drop for LoadGuard<'_> {
 }
 
 pub struct Datasets {
+    owner_state_id: u64,
     generation: u64,
     slots: Mutex<HashMap<String, Arc<DatasetSlot>>>,
 }
@@ -59,18 +60,19 @@ impl Default for Datasets {
 
 impl Datasets {
     pub fn new() -> Self {
-        Self::with_generation(crate::diagnostics::next_cache_generation())
+        Self::with_lineage(0, crate::diagnostics::next_cache_generation())
     }
 
-    pub(crate) fn with_generation(generation: u64) -> Self {
+    pub(crate) fn with_lineage(owner_state_id: u64, generation: u64) -> Self {
         Self {
+            owner_state_id,
             generation,
             slots: Mutex::new(HashMap::new()),
         }
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
+    pub(crate) fn lineage(&self) -> (u64, u64) {
+        (self.owner_state_id, self.generation)
     }
 
     /// `get_or_load`: return the cached parse, or run `load` once and cache
