@@ -257,33 +257,9 @@ async fn extract_and_activate(
     let _ = transport; // validation is local; downloads happened in sync_release
     let activation_sha =
         super::activation::archive_activation_sha(spec, release_result.commit_sha.as_deref())?;
-    struct UnpublishedDirGuard(Option<PathBuf>);
-    impl UnpublishedDirGuard {
-        async fn cleanup_now(mut self) {
-            if let Some(dir) = self.0.take() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = std::fs::remove_dir_all(dir);
-                })
-                .await;
-            }
-        }
-    }
-    impl Drop for UnpublishedDirGuard {
-        fn drop(&mut self) {
-            let Some(dir) = self.0.take() else { return };
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn_blocking(move || {
-                    let _ = std::fs::remove_dir_all(dir);
-                });
-            } else {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-        }
-    }
-
     let staged: StagedTree = stage_release_tree(spec, &activation_sha)?;
     let staging = staged.staging.clone();
-    let mut unpublished_guard = UnpublishedDirGuard(Some(staging.clone()));
+    let mut unpublished_guard = super::primitives::UnpublishedDirGuard::new(Some(staging.clone()));
     let current_meta = load_extract_meta(spec);
     let current_root = current_meta
         .as_ref()
@@ -307,7 +283,7 @@ async fn extract_and_activate(
         unpublished_guard.cleanup_now().await;
         return Err(err.into());
     }
-    unpublished_guard.0 = Some(staged.activated.clone());
+    unpublished_guard.replace(staged.activated.clone());
     if let Ok(releases) = releases_path(spec) {
         if current_root.parent() == Some(releases.as_path()) {
             touch(&current_root);
@@ -317,7 +293,7 @@ async fn extract_and_activate(
         unpublished_guard.cleanup_now().await;
         return Err(err);
     }
-    unpublished_guard.0 = None;
+    unpublished_guard.disarm();
     prune_release_trees(
         spec,
         &HashSet::from([current_root, staged.activated.clone()]),

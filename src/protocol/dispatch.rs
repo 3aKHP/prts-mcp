@@ -333,6 +333,21 @@ fn unsupported_version(message: &Value, version: &str) -> Value {
     )
 }
 
+/// SDK 2.0.0 `modernOnlyStrictRejection`: omit `requested` and report that no
+/// version was named when a rejected legacy handshake has no string
+/// `params.protocolVersion`.
+fn unsupported_version_optional(message: &Value, version: Option<&str>) -> Value {
+    match version {
+        Some(version) => unsupported_version(message, version),
+        None => jsonrpc::error(
+            jsonrpc::request_id(message),
+            -32022,
+            "Unsupported protocol version: the request did not name a protocol version",
+            Some(json!({ "supported": [MODERN_PROTOCOL_VERSION] })),
+        ),
+    }
+}
+
 /// HTTP routing headers apply to every message in the request body.
 pub(super) struct ModernHeaders<'a> {
     pub version: Option<&'a str>,
@@ -635,9 +650,8 @@ pub async fn handle_stdio_message(
             let requested = message
                 .get("params")
                 .and_then(|p| p.get("protocolVersion"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            return Some(unsupported_version(message, requested));
+                .and_then(|v| v.as_str());
+            return Some(unsupported_version_optional(message, requested));
         }
         if jsonrpc::is_notification(message) {
             if jsonrpc::method_of(message) == Some("notifications/cancelled") {
@@ -1597,6 +1611,35 @@ mod tests {
         .unwrap();
         assert_eq!(at_cap["error"]["code"], -32603);
         assert_eq!(at_cap["error"]["message"], "Subscription limit reached");
+
+        // Pinned modern stdio `initialize` without string `protocolVersion`
+        // omits `requested` and uses SDK 2.0.0's no-version message.
+        let nameless_init = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "initialize",
+            "params": {
+                "_meta": { ENVELOPE_PROTOCOL_VERSION: "2025-03-26" }
+            }
+        });
+        let rejected = handle_stdio_message(
+            &mut opening_listen_state,
+            &nameless_init,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(rejected["error"]["code"], -32022);
+        assert_eq!(
+            rejected["error"]["message"],
+            "Unsupported protocol version: the request did not name a protocol version"
+        );
+        assert_eq!(
+            rejected["error"]["data"],
+            json!({ "supported": [MODERN_PROTOCOL_VERSION] })
+        );
 
         // After `server/discover` -> bare `ping`, stdio pins legacy so a
         // subsequent modern `tools/list` returns legacy shape and a later

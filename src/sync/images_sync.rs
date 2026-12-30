@@ -424,30 +424,15 @@ async fn sync_images_locked(
 
     // --- Rebuild a new generation ---------------------------------------
     // RAII directory guard owns `staging` from creation and transfers cleanly
-    // to `activated` across the synchronous rename so cancellation or failure
-    // during any metadata await cleans up the unpublished generation off Tokio
-    // worker threads.
-    struct UnpublishedDirGuard(Option<PathBuf>);
-    impl Drop for UnpublishedDirGuard {
-        fn drop(&mut self) {
-            let Some(dir) = self.0.take() else { return };
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn_blocking(move || {
-                    let _ = std::fs::remove_dir_all(dir);
-                });
-            } else {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-        }
-    }
-
+    // to `activated` across the synchronous rename so cancellation, runtime
+    // shutdown, or failure cleans up the unpublished generation without leaks.
     let generation = format!("{}-{}", version_hash(&current_version), random_suffix());
     let staging = rel_dir.join(format!(".{generation}.tmp"));
     let activated = rel_dir.join(&generation);
-    let mut unpublished_guard = UnpublishedDirGuard(None);
+    let mut unpublished_guard = super::primitives::UnpublishedDirGuard::new(None);
     let result = async {
         tokio::fs::create_dir_all(&staging).await?;
-        unpublished_guard.0 = Some(staging.clone());
+        unpublished_guard.replace(staging.clone());
 
         if baseline_unchanged {
             let Some(prior) = gen_dir.as_ref() else {
@@ -518,14 +503,14 @@ async fn sync_images_locked(
         // no cancellable gap while transferring cleanup ownership to `activated`.
         let _ = tokio::fs::remove_dir_all(&activated).await;
         std::fs::rename(&staging, &activated)?;
-        unpublished_guard.0 = Some(activated.clone());
+        unpublished_guard.replace(activated.clone());
 
         // Top-level meta points at the active generation.
         let mut top_meta = gen_meta;
         top_meta["generation_root"] =
             Value::String(pathdiff_rel(image_dir, &activated).unwrap_or_else(|| ".".to_string()));
         super::images_meta::save_meta_async(image_dir, top_meta).await?;
-        unpublished_guard.0 = None;
+        unpublished_guard.disarm();
 
         // pruneGenerations: keep the active tree, 24h retention, skip hidden.
         prune_old_trees(
@@ -546,9 +531,7 @@ async fn sync_images_locked(
     match result {
         Ok(r) => r,
         Err(err) => {
-            if let Some(dir) = unpublished_guard.0.take() {
-                let _ = tokio::fs::remove_dir_all(dir).await;
-            }
+            unpublished_guard.cleanup_now().await;
             offline_or_no_data(image_dir, &err.to_string())
         }
     }
