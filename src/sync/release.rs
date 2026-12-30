@@ -182,6 +182,46 @@ impl Drop for TempFileGuard {
 
 const ROLLBACK_FAILED_PREFIX: &str = "release publication rollback failed";
 
+fn rollback_backup_path(local_zip: &Path) -> PathBuf {
+    let dir = local_zip
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    dir.join(format!(".{}.rollback-pending.bak", zip_basename(local_zip)))
+}
+
+/// Reconcile a leftover rollback backup from a previously interrupted or
+/// failed metadata commit under `.release.lock` before trusting the cached
+/// archive or metadata. Preserves the backup if restoration still fails.
+fn reconcile_pending_rollback(spec: &ReleaseSpec) -> Result<(), SyncError> {
+    let pending_path = rollback_backup_path(&spec.local_zip);
+    match std::fs::symlink_metadata(&pending_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(SyncError::Io(err)),
+        Ok(_) => {}
+    }
+    match std::fs::rename(&pending_path, &spec.local_zip) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(SyncError::Message(format!(
+            "{ROLLBACK_FAILED_PREFIX}: pending rollback backup at {} could not be restored ({err})",
+            pending_path.display()
+        ))),
+    }
+}
+
+fn remove_committed_rollback_backup(path: &Path) {
+    for attempt in 0..4 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 /// Recognize hard-link errors that warrant a copy-based backup fallback:
 /// cross-platform `Unsupported` / `PermissionDenied` (`EPERM`), plus Windows
 /// `ERROR_INVALID_FUNCTION` (1) and `ERROR_NOT_SUPPORTED` (50) which Rust maps
@@ -305,13 +345,21 @@ async fn prepare_zip_backup_async(local_zip: &Path) -> Result<Option<TempFileGua
 /// with no intervening `.await` cancellation points while preserving atomic
 /// visibility of `local_zip` for concurrent readers (no window where the live
 /// path disappears). If metadata publication fails after replacing the ZIP,
-/// atomically restores the previous ZIP from `backup`.
+/// atomically restores the previous ZIP from `backup`, or leaves the backup at
+/// the deterministic rollback-pending path so subsequent syncs reconcile it
+/// under `.release.lock` instead of trusting a mismatched ZIP/metadata pair.
 fn commit_release_pair(
     tmp_zip: &mut TempFileGuard,
     local_zip: &Path,
-    backup: Option<TempFileGuard>,
+    mut backup: Option<TempFileGuard>,
     staged_meta: StagedJsonFile,
 ) -> Result<(), SyncError> {
+    if let Some(backup_guard) = backup.as_mut() {
+        let pending_path = rollback_backup_path(local_zip);
+        std::fs::rename(backup_guard.path(), &pending_path)?;
+        backup_guard.0 = Some(pending_path);
+    }
+
     let tmp_path = tmp_zip.path().to_path_buf();
     std::fs::rename(&tmp_path, local_zip)?;
     let _ = tmp_zip.disarm();
@@ -325,9 +373,9 @@ fn commit_release_pair(
                 }
                 Err(restore_err) => {
                     // Never delete the only remaining copy of the previous ZIP
-                    // if rollback failed; disarm the cleanup guard and surface
-                    // an explicit rollback error so callers do not treat the
-                    // inconsistent pair as a usable offline fallback.
+                    // if rollback failed; leave it at the deterministic pending
+                    // rollback path so subsequent sync attempts reconcile it
+                    // before trusting the cache.
                     let _ = backup_guard.disarm();
                     return Err(SyncError::Message(format!(
                         "{ROLLBACK_FAILED_PREFIX}: metadata commit failed ({err}); restoring previous archive failed ({restore_err}); backup preserved at {}",
@@ -335,13 +383,20 @@ fn commit_release_pair(
                     )));
                 }
             }
-        } else {
-            let _ = std::fs::remove_file(local_zip);
+        } else if let Err(remove_err) = std::fs::remove_file(local_zip) {
+            if remove_err.kind() != std::io::ErrorKind::NotFound {
+                return Err(SyncError::Message(format!(
+                    "{ROLLBACK_FAILED_PREFIX}: metadata commit failed ({err}); removing uncommitted archive failed ({remove_err})"
+                )));
+            }
         }
         return Err(err);
     }
 
-    // `backup` Drop removes the temporary hard link / backup now that both files committed.
+    if let Some(mut backup_guard) = backup {
+        let backup_path = backup_guard.disarm();
+        remove_committed_rollback_backup(&backup_path);
+    }
     Ok(())
 }
 
@@ -519,6 +574,14 @@ async fn sync_release_locked(
     spec: &ReleaseSpec,
     force_check: bool,
 ) -> Result<SyncResult, SyncError> {
+    if let Err(err) = reconcile_pending_rollback(spec) {
+        return Ok(SyncResult::new(
+            SyncStatus::NoData,
+            None,
+            Some(err.to_string()),
+        ));
+    }
+
     let cache = load_release_meta(spec);
     let zip_error = release_zip_error(spec);
     let zip_ok = zip_error.is_none();
@@ -714,6 +777,9 @@ async fn sync_release_guarded(
     match result {
         Ok(result) => result,
         Err(err) => {
+            if rollback_backup_path(&spec.local_zip).exists() {
+                return SyncResult::new(SyncStatus::NoData, None, Some(err.to_string()));
+            }
             let cache = load_release_meta(spec);
             let status = if release_zip_error(spec).is_none() {
                 SyncStatus::OfflineFallback
@@ -1925,6 +1991,84 @@ mod tests {
             entries,
             vec!["zh_CN.zip"],
             "no temp or backup files should remain"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_rollback_blocks_stale_cache_until_restored() {
+        let (dir, spec) = temp_spec("pending-rollback-reconcile");
+        std::fs::create_dir_all(spec.local_zip.parent().unwrap()).unwrap();
+        let old_zip = story_zip_bytes();
+        let mut new_zip = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut cursor = std::io::Cursor::new(&mut new_zip);
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options: zip::write::SimpleFileOptions = zip::write::FileOptions::default();
+            zip.start_file("zh_CN/gamedata/excel/story_review_table.json", options)
+                .unwrap();
+            zip.write_all(br#"{"newer":true}"#).unwrap();
+            zip.start_file("zh_CN/gamedata/story/a.json", options)
+                .unwrap();
+            zip.write_all(br#"{"newer":true}"#).unwrap();
+            zip.finish().unwrap();
+        }
+
+        // Fresh metadata still describes the old generation while a pending
+        // rollback backup holds the old ZIP.
+        save_release_meta(
+            &spec,
+            &CacheMeta {
+                repo: spec.repo_slug(),
+                branch: "releases".into(),
+                commit_sha: VID.into(),
+                fetched_at: now_iso(),
+                files: vec![spec.asset_name.clone()],
+            },
+        )
+        .await
+        .unwrap();
+        let pending_path = rollback_backup_path(&spec.local_zip);
+        std::fs::write(&pending_path, &old_zip).unwrap();
+
+        // While local_zip cannot be replaced (non-empty directory), subsequent
+        // sync attempts must fail closed and keep the backup preserved.
+        std::fs::create_dir_all(&spec.local_zip).unwrap();
+        std::fs::write(spec.local_zip.join("blocker"), b"x").unwrap();
+        let transport = FakeTransport::new(vec![]);
+        let blocked = sync_release(&transport, &spec, false).await;
+        assert_eq!(blocked.status, SyncStatus::NoData);
+        assert_eq!(blocked.commit_sha, None);
+        assert!(
+            blocked
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(ROLLBACK_FAILED_PREFIX)),
+            "unexpected error: {:?}",
+            blocked.error
+        );
+        assert!(
+            pending_path.is_file(),
+            "pending rollback backup must remain preserved while restoration fails"
+        );
+
+        // Once local_zip is replaceable (holding the mismatched newer ZIP),
+        // the next sync reconciles the backup first and restores the old ZIP
+        // before trusting the fresh metadata.
+        std::fs::remove_dir_all(&spec.local_zip).unwrap();
+        std::fs::write(&spec.local_zip, &new_zip).unwrap();
+        let recovered = sync_release(&transport, &spec, false).await;
+        assert_eq!(recovered.status, SyncStatus::UpToDate);
+        assert_eq!(recovered.commit_sha.as_deref(), Some(VID));
+        assert_eq!(
+            std::fs::read(&spec.local_zip).unwrap(),
+            old_zip,
+            "reconciled archive must match the restored previous generation"
+        );
+        assert!(
+            !pending_path.exists(),
+            "pending rollback backup must be cleared after restoration"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

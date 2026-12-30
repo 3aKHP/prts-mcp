@@ -11,7 +11,7 @@ mod github;
 #[path = "../../tests/support/sync_wire.rs"]
 mod wire_tests;
 use crate::config::sync::{
-    anonymous, filter_supported_mirrors, is_valid_https_domain, loopback_http,
+    anonymous, filter_supported_mirrors_with_dropped, is_valid_https_domain, loopback_http,
 };
 pub use crate::config::sync::{parse_mirrors, GitHubToken};
 use crate::config::DataSource;
@@ -329,6 +329,15 @@ impl ReqwestTransport {
         token: Option<GitHubToken>,
         network: &crate::config::network::NetworkConfig,
     ) -> Result<Self, String> {
+        Self::with_network_and_dropped(mirrors, &[], token, network)
+    }
+
+    pub(crate) fn with_network_and_dropped(
+        mirrors: Vec<String>,
+        dropped_indices: &[usize],
+        token: Option<GitHubToken>,
+        network: &crate::config::network::NetworkConfig,
+    ) -> Result<Self, String> {
         let builder = network.client_builder().redirect(Policy::none());
         // Unit tests also exercise plain HTTP through a local authenticated
         // proxy with reserved .invalid names. The URL checks below still apply.
@@ -339,7 +348,7 @@ impl ReqwestTransport {
             .build()
             .map_err(|_| "无法构建同步 HTTP 客户端")?;
         let api = ReleaseApi::new(network.client_builder(), token)?;
-        let (mirrors, warnings) = filter_supported_mirrors(mirrors);
+        let (mirrors, warnings) = filter_supported_mirrors_with_dropped(mirrors, dropped_indices);
         for warning in warnings {
             crate::log_warn(&warning);
         }
@@ -1045,7 +1054,8 @@ mod tests {
             "not-a-valid-url-secret-token",
         ]
         .join(",");
-        let (accepted, warnings) = filter_supported_mirrors(parse_mirrors(&raw_env));
+        let (accepted, warnings) =
+            filter_supported_mirrors_with_dropped(parse_mirrors(&raw_env), &[]);
         assert_eq!(
             accepted,
             vec![

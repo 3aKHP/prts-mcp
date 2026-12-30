@@ -88,7 +88,8 @@ impl Configuration {
         immutable.auto_sync_interval_ms = applied.config.auto_sync_interval_ms;
         immutable.github_token = applied.config.github_token.clone();
         immutable.github_mirrors = applied.config.github_mirrors.clone();
-        immutable.github_mirrors_raw = applied.config.github_mirrors_raw.clone();
+        immutable.github_mirror_dropped_indices =
+            applied.config.github_mirror_dropped_indices.clone();
         // HTTP port spellings that bind the same port are equivalent.
         if crate::config::ts_bind_port(
             immutable
@@ -117,8 +118,9 @@ impl Configuration {
         }
         let mut report = json!({"schema_version":1,"revision":applied.revision,"restart_required":restart,"changes":changes,"applied":false});
         if expected.is_some() {
-            let transport = ReqwestTransport::with_network(
-                candidate.config.github_mirrors_raw.clone(),
+            let transport = ReqwestTransport::with_network_and_dropped(
+                candidate.config.github_mirrors.clone(),
+                &candidate.config.github_mirror_dropped_indices,
                 candidate.config.github_token.clone(),
                 &candidate.config.network,
             )?;
@@ -167,10 +169,15 @@ mod tests {
             let config = Arc::new(settings.config);
             let jobs = Coordinator::new(
                 config.clone(),
-                Arc::new(ReqwestTransport::new(
-                    config.github_mirrors_raw.clone(),
-                    config.github_token.clone(),
-                )),
+                Arc::new(
+                    ReqwestTransport::with_network_and_dropped(
+                        config.github_mirrors.clone(),
+                        &config.github_mirror_dropped_indices,
+                        config.github_token.clone(),
+                        &config.network,
+                    )
+                    .expect("test transport"),
+                ),
             );
             (
                 Configuration::new(

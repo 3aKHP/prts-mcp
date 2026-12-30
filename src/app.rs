@@ -298,8 +298,9 @@ impl App {
     /// Spawned on the ambient runtime; cancelled when the process exits.
     fn sync_coordinator(&self) -> std::io::Result<Arc<Coordinator>> {
         let transport = Arc::new(
-            ReqwestTransport::with_network(
-                self.config.github_mirrors_raw.clone(),
+            ReqwestTransport::with_network_and_dropped(
+                self.config.github_mirrors.clone(),
+                &self.config.github_mirror_dropped_indices,
                 self.config.github_token.clone(),
                 &self.config.network,
             )
@@ -635,5 +636,34 @@ mod tests {
         assert!(state.snapshot().database.is_none());
         assert!(state.snapshot().story_zip.is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_coordinator_uses_mutated_runtime_config_github_mirrors() {
+        let mut config = RuntimeConfig::from_lookup(|name| match name {
+            "GITHUB_MIRRORS" => Some("https://old.example,///".into()),
+            _ => None,
+        });
+        config.github_mirrors = vec!["https://new.example".into()];
+        let app = App::with_config(config);
+        let coordinator = app.sync_coordinator().expect("sync coordinator builds");
+        assert_eq!(
+            coordinator.snapshot().transport.mirrors(),
+            vec!["https://new.example".to_string()]
+        );
+
+        let mut cleared = RuntimeConfig::from_lookup(|name| match name {
+            "GITHUB_MIRRORS" => Some("https://old.example".into()),
+            _ => None,
+        });
+        cleared.github_mirrors.clear();
+        let cleared_coordinator = App::with_config(cleared)
+            .sync_coordinator()
+            .expect("sync coordinator builds");
+        assert!(cleared_coordinator
+            .snapshot()
+            .transport
+            .mirrors()
+            .is_empty());
     }
 }

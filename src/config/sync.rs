@@ -74,29 +74,35 @@ pub fn parse_mirrors(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse raw `GITHUB_MIRRORS` entries while preserving nonempty slash-only
-/// entries such as `"///"` so strict validation and redacted startup/CLI
-/// warnings report them instead of silently dropping them.
-pub(crate) fn parse_mirrors_strict(raw: &str) -> Vec<String> {
-    raw.split(',')
+/// Parse `GITHUB_MIRRORS` identically to `parse_mirrors` while also recording
+/// the 1-based positions of nonempty slash-only tokens (such as `"///"`) that
+/// trailing-slash normalization dropped, so strict management validation and
+/// redacted diagnostics report them without maintaining a second mirror list.
+pub(crate) fn parse_mirrors_with_dropped(raw: &str) -> (Vec<String>, Vec<usize>) {
+    let mut mirrors = Vec::new();
+    let mut dropped = Vec::new();
+    for (idx, entry) in raw
+        .split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            let stripped = entry.trim_end_matches('/');
-            if stripped.is_empty() {
-                entry.to_string()
-            } else {
-                stripped.to_string()
-            }
-        })
-        .collect()
+        .enumerate()
+    {
+        let stripped = entry.trim_end_matches('/');
+        if stripped.is_empty() {
+            dropped.push(idx + 1);
+        } else {
+            mirrors.push(stripped.to_string());
+        }
+    }
+    (mirrors, dropped)
 }
 
 /// Strict validation of a raw `GITHUB_MIRRORS` string before destructive
 /// trailing-slash normalization: nonempty slash-only entries such as `"///"`
 /// are preserved and rejected instead of silently vanishing.
 pub(crate) fn validate_mirrors_raw(raw: &str) -> Result<(), String> {
-    validate_mirrors(&parse_mirrors_strict(raw))
+    let (mirrors, dropped) = parse_mirrors_with_dropped(raw);
+    validate_mirrors_with_dropped(&mirrors, &dropped)
 }
 
 pub(crate) fn loopback_http(url: &Url) -> bool {
@@ -204,25 +210,64 @@ pub(crate) fn supported_mirror(raw: &str) -> bool {
         && Url::parse(raw).is_ok_and(|url| is_supported_mirror_url(&url))
 }
 
-pub(crate) fn validate_mirrors(mirrors: &[String]) -> Result<(), String> {
-    if let Some(index) = mirrors.iter().position(|mirror| !supported_mirror(mirror)) {
-        return Err(format!(
-            "GITHUB_MIRRORS 第 {} 项不是受支持的镜像地址",
-            index + 1
-        ));
+pub(crate) fn validate_mirrors_with_dropped(
+    mirrors: &[String],
+    dropped_indices: &[usize],
+) -> Result<(), String> {
+    let mut dropped_pos = 0;
+    let mut mirror_iter = mirrors.iter();
+    let mut raw_idx = 1;
+    loop {
+        if dropped_indices.get(dropped_pos).copied() == Some(raw_idx) {
+            return Err(format!(
+                "GITHUB_MIRRORS 第 {raw_idx} 项不是受支持的镜像地址"
+            ));
+        }
+        let Some(mirror) = mirror_iter.next() else {
+            break;
+        };
+        if !supported_mirror(mirror) {
+            return Err(format!(
+                "GITHUB_MIRRORS 第 {raw_idx} 项不是受支持的镜像地址"
+            ));
+        }
+        raw_idx += 1;
+        while dropped_indices
+            .get(dropped_pos)
+            .is_some_and(|&d| d < raw_idx)
+        {
+            dropped_pos += 1;
+        }
+    }
+    if let Some(&d) = dropped_indices.get(dropped_pos) {
+        return Err(format!("GITHUB_MIRRORS 第 {d} 项不是受支持的镜像地址"));
     }
     Ok(())
 }
 
-pub(crate) fn filter_supported_mirrors(mirrors: Vec<String>) -> (Vec<String>, Vec<String>) {
+pub(crate) fn filter_supported_mirrors_with_dropped(
+    mirrors: Vec<String>,
+    dropped_indices: &[usize],
+) -> (Vec<String>, Vec<String>) {
     let mut accepted = Vec::with_capacity(mirrors.len());
     let mut warnings = Vec::new();
-    for (idx, mirror) in mirrors.into_iter().enumerate() {
+    let mut dropped_pos = 0;
+    let mut raw_idx = 1;
+    for mirror in mirrors {
+        while dropped_indices.get(dropped_pos).copied() == Some(raw_idx) {
+            warnings.push(describe_rejected_mirror(raw_idx, "///"));
+            dropped_pos += 1;
+            raw_idx += 1;
+        }
         if supported_mirror(&mirror) {
             accepted.push(mirror);
         } else {
-            warnings.push(describe_rejected_mirror(idx + 1, &mirror));
+            warnings.push(describe_rejected_mirror(raw_idx, &mirror));
         }
+        raw_idx += 1;
+    }
+    for &idx in &dropped_indices[dropped_pos..] {
+        warnings.push(describe_rejected_mirror(idx, "///"));
     }
     (accepted, warnings)
 }

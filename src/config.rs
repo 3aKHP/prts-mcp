@@ -5,7 +5,7 @@
 //! not exist here — dynamic generation-pointer resolution lives in
 //! `app::DataState`, and `config` stays free of downstream imports.
 
-use self::sync::{parse_mirrors, resolve_auto_sync_interval_ms, GitHubToken};
+use self::sync::{resolve_auto_sync_interval_ms, GitHubToken};
 use crate::contracts::output::{parse_channel, OutputChannel};
 use std::path::{Path, PathBuf};
 
@@ -119,12 +119,12 @@ pub struct RuntimeConfig {
     pub auto_sync_interval_ms: u64,
     /// Only used for direct GitHub Release list requests.
     pub github_token: Option<GitHubToken>,
-    /// GITHUB_MIRRORS parsed at startup.
+    /// GITHUB_MIRRORS parsed at startup (single authoritative runtime mirror list).
     pub github_mirrors: Vec<String>,
-    /// Pre-normalization mirror entries (preserving nonempty slash-only tokens
-    /// such as `"///"`) used for strict management validation and redacted CLI
-    /// warnings without altering legacy `parse_mirrors` startup compatibility.
-    pub(crate) github_mirrors_raw: Vec<String>,
+    /// 1-based positions of nonempty slash-only `GITHUB_MIRRORS` entries (such
+    /// as `"///"`) discarded by `parse_mirrors`, retained solely for strict
+    /// management validation and redacted diagnostics.
+    pub(crate) github_mirror_dropped_indices: Vec<usize>,
     /// SESSION_IDLE_TIMEOUT_MS: None disables idle eviction (`<= 0` sentinel);
     /// unset defaults to 24h. Fractional seconds are legal (positive finite
     /// decimal), so this stays f64.
@@ -349,7 +349,10 @@ impl RuntimeConfig {
         {
             return Err("配置值无效: PRTS_CONTROL_ENDPOINT".into());
         }
-        sync::validate_mirrors(&self.github_mirrors_raw)
+        sync::validate_mirrors_with_dropped(
+            &self.github_mirrors,
+            &self.github_mirror_dropped_indices,
+        )
     }
 
     pub fn from_env() -> Self {
@@ -454,6 +457,8 @@ impl RuntimeConfig {
             is_custom_gamedata || !story_sync_enabled,
             DataBackend::Sqlite,
         )?;
+        let (github_mirrors, github_mirror_dropped_indices) =
+            sync::parse_mirrors_with_dropped(lookup("GITHUB_MIRRORS").as_deref().unwrap_or(""));
         Ok(Self {
             network: network::NetworkConfig::from_lookup(&lookup),
             control_endpoint: lookup("PRTS_CONTROL_ENDPOINT")
@@ -488,10 +493,8 @@ impl RuntimeConfig {
                 .filter(|t| !t.is_empty())
                 .map(|t| t.parse())
                 .transpose()?,
-            github_mirrors: parse_mirrors(lookup("GITHUB_MIRRORS").as_deref().unwrap_or("")),
-            github_mirrors_raw: sync::parse_mirrors_strict(
-                lookup("GITHUB_MIRRORS").as_deref().unwrap_or(""),
-            ),
+            github_mirrors,
+            github_mirror_dropped_indices,
             session_idle_timeout_ms: match lookup("SESSION_IDLE_TIMEOUT_MS") {
                 None => Some(86_400_000.0),
                 Some(raw) => parse_session_idle_timeout(&raw),
