@@ -55,7 +55,7 @@ impl Configuration {
         if expected.is_some_and(|revision| revision != applied.revision) {
             return Err("配置 revision 已变化，请重新 diff".into());
         }
-        let mut candidate = self.context.read_validated()?;
+        let mut candidate = self.context.read()?;
         candidate.config.bundle_root = applied.config.bundle_root.clone();
         let mut changes = Vec::new();
         let before = applied.report["fields"]
@@ -88,8 +88,6 @@ impl Configuration {
         immutable.auto_sync_interval_ms = applied.config.auto_sync_interval_ms;
         immutable.github_token = applied.config.github_token.clone();
         immutable.github_mirrors = applied.config.github_mirrors.clone();
-        immutable.github_mirror_dropped_indices =
-            applied.config.github_mirror_dropped_indices.clone();
         // HTTP port spellings that bind the same port are equivalent.
         if crate::config::ts_bind_port(
             immutable
@@ -111,6 +109,13 @@ impl Configuration {
         if restart && !changes.iter().any(|v| v["action"] == "restart") {
             changes.push(json!({"key":"derived_configuration","action":"restart"}));
         }
+        for mirror in &candidate.config.github_mirrors {
+            let url =
+                reqwest::Url::parse(mirror).map_err(|_| "GITHUB_MIRRORS 必须为有效 HTTP(S) URL")?;
+            if !["http", "https"].contains(&url.scheme()) || url.host_str().is_none() {
+                return Err("GITHUB_MIRRORS 必须为有效 HTTP(S) URL".into());
+            }
+        }
         if expected.is_some() && restart {
             return Err(
                 "候选配置包含需要重启的变更；整批未应用，请先运行 runtime config diff".into(),
@@ -118,9 +123,8 @@ impl Configuration {
         }
         let mut report = json!({"schema_version":1,"revision":applied.revision,"restart_required":restart,"changes":changes,"applied":false});
         if expected.is_some() {
-            let transport = ReqwestTransport::with_network_and_dropped(
+            let transport = ReqwestTransport::with_network(
                 candidate.config.github_mirrors.clone(),
-                &candidate.config.github_mirror_dropped_indices,
                 candidate.config.github_token.clone(),
                 &candidate.config.network,
             )?;
@@ -169,15 +173,10 @@ mod tests {
             let config = Arc::new(settings.config);
             let jobs = Coordinator::new(
                 config.clone(),
-                Arc::new(
-                    ReqwestTransport::with_network_and_dropped(
-                        config.github_mirrors.clone(),
-                        &config.github_mirror_dropped_indices,
-                        config.github_token.clone(),
-                        &config.network,
-                    )
-                    .expect("test transport"),
-                ),
+                Arc::new(ReqwestTransport::new(
+                    config.github_mirrors.clone(),
+                    config.github_token.clone(),
+                )),
             );
             (
                 Configuration::new(
@@ -196,53 +195,6 @@ mod tests {
             let _ = std::fs::remove_file(&self.path);
         }
     }
-    #[tokio::test]
-    async fn unsupported_mirrors_reject_diff_and_reload_without_disclosure() {
-        let fixture = Fixture::new();
-        fixture.write("GITHUB_MIRRORS='https://mirror.example'\n");
-        let (configuration, jobs) = fixture.load(BTreeMap::new(), BTreeMap::new());
-        let initial = jobs.snapshot();
-        for mirror in [
-            "http://mirror.example/private",
-            "https://user:private@mirror.example",
-            "https://mirror.example/?private",
-            "https://mirror.example/#private",
-            "https://127.0.0.1/private",
-            "https://[::1]/private",
-            "https://localhost/private",
-            "https://mirror..example/private",
-            r"https://mirror.example/prefix\private",
-        ] {
-            fixture.write(&format!(
-                "GITHUB_MIRRORS='https://mirror.example,{mirror}'\n"
-            ));
-            for revision in [None, Some(1)] {
-                let error = configuration.evaluate(revision).unwrap_err();
-                assert!(error.contains("GITHUB_MIRRORS"));
-                assert!(!error.contains("private") && !error.contains("mirror.example"));
-                assert_eq!(configuration.show()["revision"], 1);
-                assert!(Arc::ptr_eq(&initial.transport, &jobs.snapshot().transport));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn masked_invalid_file_mirror_blocks_diff_and_reload() {
-        let fixture = Fixture::new();
-        fixture.write("");
-        let env = BTreeMap::from([("GITHUB_MIRRORS".into(), "https://valid.example".into())]);
-        let (configuration, jobs) = fixture.load(env, BTreeMap::new());
-        fixture.write(
-            "GITHUB_MIRRORS='http://bad.example/private'\nPRTS_AUTO_SYNC_INTERVAL_SECONDS=120\n",
-        );
-        for expected in [None, Some(1)] {
-            let error = configuration.evaluate(expected).unwrap_err();
-            assert!(error.contains("GITHUB_MIRRORS"));
-            assert!(!error.contains("bad.example") && !error.contains("private"));
-            assert_eq!(jobs.snapshot().revision, 1);
-        }
-    }
-
     #[tokio::test]
     async fn reload_is_atomic_revision_checked_and_redacted() {
         let fixture = Fixture::new();
@@ -361,20 +313,5 @@ mod tests {
             true
         );
         assert!(configuration.evaluate(Some(1)).is_err());
-    }
-    #[tokio::test]
-    async fn repairing_invalid_mirror_hot_reloads_without_spurious_restart() {
-        let fixture = Fixture::new();
-        fixture.write("GITHUB_MIRRORS='///'\n");
-        let (configuration, jobs) = fixture.load(BTreeMap::new(), BTreeMap::new());
-        fixture.write("GITHUB_MIRRORS='https://mirror.example'\n");
-        let diff = configuration.evaluate(None).unwrap();
-        assert_eq!(diff["restart_required"], false);
-        let applied = configuration.evaluate(Some(1)).unwrap();
-        assert_eq!(applied["applied"], true);
-        assert_eq!(
-            jobs.snapshot().config.github_mirrors,
-            vec!["https://mirror.example".to_string()]
-        );
     }
 }

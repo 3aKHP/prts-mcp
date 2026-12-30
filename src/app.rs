@@ -396,15 +396,7 @@ impl App {
         }
         let mut report = self.startup_report.clone().unwrap_or_else(|| {
             let env = std::env::vars_os()
-                .filter_map(|(k, v)| {
-                    let k = k.into_string().ok()?;
-                    let v = if k == "PRTS_CONTROL_ENDPOINT" {
-                        v.to_string_lossy().into_owned()
-                    } else {
-                        crate::config::environment_string(&k, v)?
-                    };
-                    Some((k, v))
-                })
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                 .collect();
             crate::config::report::configuration(
                 &self.config,
@@ -450,9 +442,8 @@ impl App {
     /// Spawned on the ambient runtime; cancelled when the process exits.
     fn sync_coordinator(&self) -> std::io::Result<Arc<Coordinator>> {
         let transport = Arc::new(
-            ReqwestTransport::with_network_and_dropped(
+            ReqwestTransport::with_network(
                 self.config.github_mirrors.clone(),
-                &self.config.github_mirror_dropped_indices,
                 self.config.github_token.clone(),
                 &self.config.network,
             )
@@ -600,13 +591,14 @@ impl App {
                     .ready
                     .store(true, std::sync::atomic::Ordering::Release);
             }
-            let result = stdio::run_stdio(
+            let result = tokio::select! {
+                code = stdio::run_stdio(
                 self.handle,
                 (*self.tools).clone(),
                 self.config.output_channel,
-                shutdown::wait(signals.receiver.clone()),
-            )
-            .await;
+                ) => code,
+                _ = shutdown::wait(signals.receiver.clone()) => 0,
+            };
             ready.store(false, std::sync::atomic::Ordering::Release);
             shutdown::drain(&jobs).await;
             result
@@ -808,35 +800,6 @@ mod tests {
         assert!(state.snapshot().database.is_none());
         assert!(state.snapshot().story_zip.is_none());
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn sync_coordinator_uses_mutated_runtime_config_github_mirrors() {
-        let mut config = RuntimeConfig::from_lookup(|name| match name {
-            "GITHUB_MIRRORS" => Some("https://old.example,///".into()),
-            _ => None,
-        });
-        config.github_mirrors = vec!["https://new.example".into()];
-        let app = App::with_config(config);
-        let coordinator = app.sync_coordinator().expect("sync coordinator builds");
-        assert_eq!(
-            coordinator.snapshot().transport.mirrors(),
-            vec!["https://new.example".to_string()]
-        );
-
-        let mut cleared = RuntimeConfig::from_lookup(|name| match name {
-            "GITHUB_MIRRORS" => Some("https://old.example".into()),
-            _ => None,
-        });
-        cleared.github_mirrors.clear();
-        let cleared_coordinator = App::with_config(cleared)
-            .sync_coordinator()
-            .expect("sync coordinator builds");
-        assert!(cleared_coordinator
-            .snapshot()
-            .transport
-            .mirrors()
-            .is_empty());
     }
 
     #[test]

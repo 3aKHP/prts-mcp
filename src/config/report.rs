@@ -84,7 +84,6 @@ fn effective(c: &RuntimeConfig, transport: &str, key: &str) -> Value {
         "GITHUB_MIRRORS" => json!(c
             .github_mirrors
             .iter()
-            .filter(|mirror| super::sync::supported_mirror(mirror))
             .map(|_| "[redacted]")
             .collect::<Vec<_>>()),
         "PRTS_AUTO_SYNC_INTERVAL_SECONDS" => json!(c.auto_sync_interval_ms / 1000),

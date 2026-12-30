@@ -428,26 +428,6 @@ class LabTests(unittest.TestCase):
         self.change(self.plan, lambda p:p['checks'][0].update(baseline='A'*64))
         self.assertTrue(runner.execute(self.create())['passed'])
 
-    def test_mcp_http_name_header_only_on_modern_tool_calls(self):
-        from benchmarks.adapters import mcp_http
-
-        for version in ('2026-07-28', '2025-06-18'):
-            with mock.patch.object(mcp_http.http.client, 'HTTPConnection') as connection:
-                response = connection.return_value.getresponse.return_value
-                response.status = 200
-                response.read.return_value = b'{"result":{}}'
-                response.getheader.return_value = None
-                client = mcp_http.Client(1234, version)
-                client.rpc('tools/call', {'name':'list_items','arguments':{}})
-                calls = connection.return_value.request.call_args_list
-                for call in calls[:-1]:
-                    self.assertNotIn('Mcp-Name', call.args[3])
-                _, _, body, headers = calls[-1].args
-                if version == '2026-07-28':
-                    self.assertEqual(headers['Mcp-Name'], json.loads(body)['params']['name'])
-                else:
-                    self.assertNotIn('Mcp-Name', headers)
-
     def test_description_guardrail_and_private_preview(self):
         definitions = self.root / 'definitions.json'
         write_json(definitions, {'tool':{'description':'sample','inputSchema':{

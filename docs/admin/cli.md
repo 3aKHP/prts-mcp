@@ -70,7 +70,7 @@ prtsctl serve
 | 子命令 | 功能说明 |
 | --- | --- |
 | `config show [--sources]` | 显示本次调用的最终生效配置、各字段来源及配置联动说明 |
-| `config validate` | 校验 TOML 配置文件及管理关键项（严格拒绝不支持的 `GITHUB_MIRRORS` 环境变量条目及非法 `PRTS_INSTANCE_NAME` / `PRTS_CONTROL_ENDPOINT`，失败返回退出码 `2`）；其余普通环境变量沿用运行时回退规则，服务启动与 `config show` 对 `GITHUB_MIRRORS` 环境变量保留脱敏告警并跳过 |
+| `config validate` | 校验 TOML 配置文件与合并后的最终配置；环境变量继续遵循既有的解析与回退规则 |
 | `config init [--force] [--dry-run]` | 在目标路径创建带注释的 TOML 配置模板；覆盖已有文件须显式加 `--force` |
 | `config set <key> <value> [--dry-run]` | 修改已有配置文件中的指定字段（保留原有注释与排版） |
 | `config unset <key> [--dry-run]` | 从配置文件中删除指定字段；若字段原本不存在也视为成功 |
@@ -171,7 +171,7 @@ LOCAL_IMAGE = false
 编写与修改配置文件时请注意：
 
 - **字段命名与范围**：`[runtime]` 表下的键名直接沿用[运行时环境变量完整参考](environment-variables.md)中的业务变量名，涵盖运行参数、网络代理（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`，环境变量兼容小写别名且优先级更高）、Wiki 附加 CA（`NODE_EXTRA_CA_CERTS`）及本机管理设置（`PRTS_CONTROL_ENDPOINT`、`PRTS_INSTANCE_NAME`）。操作系统基础目录发现（如 `XDG_DATA_HOME`、`LOCALAPPDATA`）、容器内部布局标记（`PRTS_MCP_ROOT`）以及内部启动桥参数不属于配置文件字段。
-- **强类型与管理校验边界**：TOML 文件中的全部字段均执行严格校验——布尔开关必须使用原生布尔字面量 `true` / `false`，端口与同步间隔秒数使用整数，会话超时毫秒数允许有限数值，路径必须为非空字符串，未知字段名、非法枚举值或互相冲突的配置组合均会被拒绝。`config set` / `config unset` 仅针对待写入的 TOML 文件内容做全量校验（不受当前进程环境变量覆盖影响）；`config validate` 与 `runtime config diff` / `reload` 则校验合并后的管理配置，在普通运行时环境变量（如 `PORT`、`PRTS_TRANSPORT`）继续沿用宽松回退解析的同时，严格拒绝来自文件或环境变量的不受支持 `GITHUB_MIRRORS` 条目（含非 UTF-8 值）与非法 `PRTS_INSTANCE_NAME` / `PRTS_CONTROL_ENDPOINT`（`config validate` 退出码 `2`）；而服务启动与 `config show` 不会因不受支持的 `GITHUB_MIRRORS` 终止，而是向 `stderr` 输出脱敏序号告警并跳过无效条目。部署预检脚本应留意上述区别。
+- **强类型校验**：不同于环境变量的宽松回退，TOML 文件中的字段执行严格校验——布尔开关必须使用原生布尔字面量 `true` / `false`，端口与同步间隔秒数使用整数，会话超时毫秒数允许有限数值，路径必须为非空字符串。未知字段名、非法枚举值或互相冲突的配置组合均会被拒绝。
 - **切勿盲目取消所有注释**：模板中被注释掉的高级选项具有特定联动语义。例如，显式写入 `PRTS_DATA_BACKEND = "sqlite"` 会关闭首次同步完成前的默认 JSON 备用回退；写入 `GAMEDATA_PATH` 则会直接关闭对应的 JSON 自动同步。只需取消注释你需要修改的字段即可。
 
 ### 3.3 使用命令行安全编辑配置（`config set` / `unset`）

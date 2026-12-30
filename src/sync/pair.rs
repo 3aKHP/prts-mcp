@@ -13,10 +13,9 @@ use serde_json::{json, Value};
 
 use super::activation::{
     archive_files_present, load_extract_meta, prune_release_trees, releases_path,
-    save_extract_meta_async, stage_release_tree, with_archive_activation_lock, LockTiming,
-    StagedTree,
+    save_extract_meta, stage_release_tree, with_archive_activation_lock, LockTiming, StagedTree,
 };
-use super::primitives::{atomic_write_json_async, now_ms};
+use super::primitives::{atomic_write_json, now_ms};
 use super::release::sync_release;
 use super::transport::Transport;
 use super::types::{ReleaseArchiveSpec, SyncError, SyncResult, SyncStatus};
@@ -106,7 +105,7 @@ fn relative_or_dot(from: &Path, to: &Path) -> String {
 
 /// `saveGamedataPair` with the no-op-write short-circuit: an unchanged pair
 /// (same sha, same real roots) is not rewritten.
-async fn save_gamedata_pair(
+fn save_gamedata_pair(
     excel_spec: &ReleaseArchiveSpec,
     levels_spec: &ReleaseArchiveSpec,
     commit_sha: &str,
@@ -132,21 +131,20 @@ async fn save_gamedata_pair(
     if unchanged {
         return Ok(());
     }
-    atomic_write_json_async(
-        path,
-        json!({
+    atomic_write_json(
+        &path,
+        &json!({
             "commit_sha": commit_sha,
             "excel_data_root": relative_or_dot(&excel_spec.local_root, excel_root),
             "levels_data_root": relative_or_dot(&levels_spec.local_root, levels_root),
         }),
     )
-    .await
 }
 
 /// `initializeGamedataPair`: rebuild a missing pair from the extract metas —
 /// legacy (both absent) or provably same-generation. Mixed generations are
 /// left alone (no pair is written).
-async fn initialize_gamedata_pair(
+fn initialize_gamedata_pair(
     excel_spec: &ReleaseArchiveSpec,
     levels_spec: &ReleaseArchiveSpec,
 ) -> Result<(), SyncError> {
@@ -181,7 +179,6 @@ async fn initialize_gamedata_pair(
         &excel_root,
         &levels_root,
     )
-    .await
 }
 
 /// TS `utimes(path, now, now)` — refresh both times; best-effort.
@@ -259,50 +256,47 @@ async fn extract_and_activate(
         super::activation::archive_activation_sha(spec, release_result.commit_sha.as_deref())?;
     let staged: StagedTree = stage_release_tree(spec, &activation_sha)?;
     let staging = staged.staging.clone();
-    let mut unpublished_guard = super::primitives::UnpublishedDirGuard::new(Some(staging.clone()));
-    let current_meta = load_extract_meta(spec);
-    let current_root = current_meta
-        .as_ref()
-        .map(|m| m.data_root.clone())
-        .unwrap_or_else(|| spec.local_root.clone());
-    if current_meta
-        .as_ref()
-        .is_some_and(|m| m.commit_sha == activation_sha)
-        && archive_files_present(spec, &current_root)
-    {
-        // #152 idempotency guard: already at this activation sha.
-        // Complete off-thread cleanup of `staging` before returning.
-        unpublished_guard.cleanup_now().await;
-        return Ok(SyncResult::new(
-            SyncStatus::UpToDate,
+    let result = async {
+        let current_meta = load_extract_meta(spec);
+        let current_root = current_meta
+            .as_ref()
+            .map(|m| m.data_root.clone())
+            .unwrap_or_else(|| spec.local_root.clone());
+        if current_meta
+            .as_ref()
+            .is_some_and(|m| m.commit_sha == activation_sha)
+            && archive_files_present(spec, &current_root)
+        {
+            // #152 idempotency guard: already at this activation sha.
+            let _ = std::fs::remove_dir_all(&staging);
+            return Ok(SyncResult::new(
+                SyncStatus::UpToDate,
+                Some(activation_sha),
+                None,
+            ));
+        }
+        std::fs::rename(&staging, &staged.activated)?;
+        if let Ok(releases) = releases_path(spec) {
+            if current_root.parent() == Some(releases.as_path()) {
+                touch(&current_root);
+            }
+        }
+        save_extract_meta(spec, &activation_sha, &staged.activated)?;
+        prune_release_trees(
+            spec,
+            &HashSet::from([current_root, staged.activated.clone()]),
+        );
+        Ok(SyncResult::new(
+            SyncStatus::Updated,
             Some(activation_sha),
             None,
-        ));
+        ))
     }
-    if let Err(err) = std::fs::rename(&staging, &staged.activated) {
-        unpublished_guard.cleanup_now().await;
-        return Err(err.into());
+    .await;
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
     }
-    unpublished_guard.replace(staged.activated.clone());
-    if let Ok(releases) = releases_path(spec) {
-        if current_root.parent() == Some(releases.as_path()) {
-            touch(&current_root);
-        }
-    }
-    if let Err(err) = save_extract_meta_async(spec, &activation_sha, &staged.activated).await {
-        unpublished_guard.cleanup_now().await;
-        return Err(err);
-    }
-    unpublished_guard.disarm();
-    prune_release_trees(
-        spec,
-        &HashSet::from([current_root, staged.activated.clone()]),
-    );
-    Ok(SyncResult::new(
-        SyncStatus::Updated,
-        Some(activation_sha),
-        None,
-    ))
+    result
 }
 
 /// `syncReleaseArchive`: publish and activate one release archive under the
@@ -385,7 +379,7 @@ pub async fn sync_release_archive_pair(
                     .await
                     .map_err(SyncError::Message)?;
             }
-            initialize_gamedata_pair(excel_spec, levels_spec).await?;
+            initialize_gamedata_pair(excel_spec, levels_spec)?;
             if let Some(current) = load_gamedata_pair(excel_spec, levels_spec)? {
                 touch(&current.excel_root);
                 touch(&current.levels_root);
@@ -405,8 +399,7 @@ pub async fn sync_release_archive_pair(
                         &excel_meta.commit_sha,
                         &excel_meta.data_root,
                         &levels_meta.data_root,
-                    )
-                    .await?;
+                    )?;
                 }
             }
             Ok((excel_result, levels_result))
