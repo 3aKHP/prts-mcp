@@ -69,6 +69,9 @@ pub fn list_stories(app: &AppHandle, arguments: &Value) -> DispatchResult {
             data,
         )),
         Err(message) => {
+            if crate::text::cancellation::check().is_err() {
+                return DispatchResult::RpcError(-32603, message);
+            }
             if message.contains("not found") {
                 return DispatchResult::Outcome(ToolOutcome::text(format!(
                     "未找到活动：\"{event_id}\"。请先调用 list_story_events 确认活动 ID。"

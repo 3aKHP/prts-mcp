@@ -52,8 +52,10 @@ struct SharedIndex {
 static INDEX_CACHE: OnceLock<Mutex<Option<SharedIndex>>> = OnceLock::new();
 
 struct PartialStoryIndex {
-    descriptor: String,
-    completed: std::collections::BTreeMap<usize, Result<StorySearchChapter, String>>,
+    identity: String,
+    /// Some(chapter) = loaded chapter; None = deterministic skip (missing/corrupt JSON).
+    /// Transient I/O failures are never saved so retries re-read them.
+    completed: std::collections::BTreeMap<usize, Option<StorySearchChapter>>,
 }
 
 static PARTIAL_INDEX_CACHE: OnceLock<Mutex<Option<PartialStoryIndex>>> = OnceLock::new();
@@ -99,32 +101,32 @@ pub fn index_build_count() -> u64 {
         .unwrap_or(0)
 }
 
-/// The shared index: cached by descriptor, rebuilt once per zip identity.
+/// The shared index: cached by opened archive identity, rebuilt once per archive generation.
 pub fn story_search_index(
-    zip_path: &Path,
+    _zip_path: &Path,
     store: &ZipStore,
 ) -> Result<Arc<StorySearchIndex>, String> {
     const SLOT: &str = "story_search:story_search_index";
-    let descriptor = zip_descriptor(zip_path);
     let mut guard = cache().lock().expect("story index lock");
     cancellation::check()?;
+    let identity = store.opened_identity()?;
     if let Some(shared) = guard.as_ref() {
-        if Some(&shared.descriptor) == descriptor.as_ref() {
+        if identity.is_some() && Some(&shared.descriptor) == identity.as_ref() {
             crate::diagnostics::record_hit(SLOT);
             crate::diagnostics::record_loaded(SLOT, shared.index.chapters.len() as u64);
             return Ok(Arc::clone(&shared.index));
         }
     }
     crate::diagnostics::record_miss(SLOT);
-    let descriptor_key = descriptor.unwrap_or_default();
+    let identity_key = identity.unwrap_or_default();
     let index = Arc::new(build_story_search_index_resumable(
         store,
-        (!descriptor_key.is_empty()).then_some(descriptor_key.as_str()),
+        (!identity_key.is_empty()).then_some(identity_key.as_str()),
     )?);
     let builds = guard.as_ref().map(|s| s.builds + 1).unwrap_or(1);
     crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
     *guard = Some(SharedIndex {
-        descriptor: descriptor_key,
+        descriptor: identity_key,
         index: Arc::clone(&index),
         builds,
     });
@@ -189,15 +191,15 @@ type ChapterJob<'a> = (&'a str, &'a str, &'a Value);
 fn load_index_chapters(
     store: &ZipStore,
     jobs: &[ChapterJob<'_>],
-    descriptor: Option<&str>,
+    identity: Option<&str>,
 ) -> Result<Vec<StorySearchChapter>, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let mut completed_map = descriptor
+    let mut completed_map = identity
         .and_then(|key| {
             let mut partial = partial_cache().lock().expect("partial story index lock");
             partial
                 .take()
-                .filter(|entry| entry.descriptor == key)
+                .filter(|entry| entry.identity == key)
                 .map(|entry| entry.completed)
         })
         .unwrap_or_default();
@@ -210,7 +212,7 @@ fn load_index_chapters(
         .min(remaining.len());
     let next = AtomicUsize::new(0);
     let token = cancellation::current();
-    let results = std::thread::scope(|scope| {
+    let mut results = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
@@ -250,30 +252,46 @@ fn load_index_chapters(
             .flat_map(|h| h.join().expect("story index reader panicked"))
             .collect::<Vec<_>>()
     });
+    results.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+    let mut first_error: Option<String> = None;
     for (ordinal, result) in results {
-        completed_map.insert(ordinal, result);
+        match result {
+            Ok(chapter) => {
+                completed_map.insert(ordinal, Some(chapter));
+            }
+            Err(message)
+                if message.contains("not found") || message.contains("JSON parse failure") =>
+            {
+                completed_map.insert(ordinal, None);
+            }
+            Err(message) => {
+                if first_error.is_none() {
+                    first_error = Some(message);
+                }
+            }
+        }
     }
-    // An interrupted build preserves completed chapters privately and never
-    // publishes a partial index.
+    // An interrupted build preserves only loaded chapters and deterministic
+    // skips (never transient errors) keyed to the opened archive identity.
     if let Err(error) = cancellation::check() {
-        if let Some(key) = descriptor {
+        if let Some(key) = identity {
             if !completed_map.is_empty() {
                 *partial_cache().lock().expect("partial story index lock") =
                     Some(PartialStoryIndex {
-                        descriptor: key.to_owned(),
+                        identity: key.to_owned(),
                         completed: completed_map,
                     });
             }
         }
         return Err(error);
     }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
     let mut chapters = Vec::with_capacity(completed_map.len());
-    for (_, result) in completed_map {
-        match result {
-            Ok(chapter) => chapters.push(chapter),
-            Err(message)
-                if message.contains("not found") || message.contains("JSON parse failure") => {}
-            Err(message) => return Err(message),
+    for (_, entry) in completed_map {
+        if let Some(chapter) = entry {
+            chapters.push(chapter);
         }
     }
     Ok(chapters)

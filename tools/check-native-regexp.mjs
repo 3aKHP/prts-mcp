@@ -95,13 +95,16 @@ static void check_heap_limit(void) {
  }
  assert(boundary_hits > 0);
  /* Exercise compilation cancellation callback in disjunction and
-    character-class loops independently (thresholds force the targeted loop to
-    poll rather than exiting in the outer alternative loop). */
- CancelAt disj = {0, 2};
+    character-class loops independently. "||||||" has 7 empty alternatives
+    (so alternative-only polling reaches at most 7); threshold 8 can only fire
+    when the disjunction loop itself polls. "[a-z0-9A-Z]" polls once in
+    re_parse_alternative before entering the class loop, so threshold 3 forces
+    cancellation inside re_parse_nested_class. */
+ CancelAt disj = {0, 8};
  error[0] = 0;
  assert(!prts_re_compile("||||||", 6, 18, &length, error, 256, cancel_at, &disj));
  assert(strcmp(error, "Regular expression compilation cancelled") == 0);
- assert(disj.calls == 2);
+ assert(disj.calls == 8);
  CancelAt cls = {0, 3};
  error[0] = 0;
  assert(!prts_re_compile("[a-z0-9A-Z]", 11, 18, &length, error, 256, cancel_at, &cls));

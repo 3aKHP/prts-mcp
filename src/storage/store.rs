@@ -407,7 +407,7 @@ impl JsonStore for DirectoryStore {
     }
 }
 
-type ZipCache = Mutex<Option<ZipArchive<std::fs::File>>>;
+type ZipCache = Mutex<Option<(ZipArchive<std::fs::File>, Option<String>)>>;
 
 pub struct ZipStore {
     zip_path: PathBuf,
@@ -481,6 +481,27 @@ impl ZipStore {
         &self.zip_path
     }
 
+    /// Identity token of the actual opened ZIP file handle (or SQLite database),
+    /// binding caches to the opened archive generation rather than a racy path stat.
+    pub(crate) fn opened_identity(&self) -> Result<Option<String>, String> {
+        if let Some(db) = self.database_handle()? {
+            return Ok(Some(format!(
+                "db:{}:{:p}",
+                db.path.display(),
+                Arc::as_ptr(&db)
+            )));
+        }
+        let mut guard = self.cache.lock().expect("ZipStore lock");
+        if guard.is_none() {
+            let file = std::fs::File::open(&self.zip_path).map_err(|e| e.to_string())?;
+            let token = super::identity::file_token(&file)
+                .map(|token| format!("zip:{}:{token}", self.zip_path.display()));
+            let archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+            *guard = Some((archive, token));
+        }
+        Ok(guard.as_ref().expect("archive just opened").1.clone())
+    }
+
     fn with_archive<T>(
         &self,
         run: impl FnOnce(&mut ZipArchive<std::fs::File>) -> Result<T, StoreError>,
@@ -488,11 +509,13 @@ impl ZipStore {
         let mut guard = self.cache.lock().expect("ZipStore lock");
         if guard.is_none() {
             let file = std::fs::File::open(&self.zip_path).map_err(StoreError::Io)?;
+            let token = super::identity::file_token(&file)
+                .map(|token| format!("zip:{}:{token}", self.zip_path.display()));
             let archive = ZipArchive::new(file)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-            *guard = Some(archive);
+            *guard = Some((archive, token));
         }
-        let archive = guard.as_mut().expect("archive just opened");
+        let (archive, _) = guard.as_mut().expect("archive just opened");
         run(archive)
     }
 

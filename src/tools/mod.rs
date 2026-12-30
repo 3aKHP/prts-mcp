@@ -149,13 +149,19 @@ pub(crate) async fn blocking_dispatch_with_snapshot(
     choose_slots: fn(&crate::domain::view::DataView) -> &'static Semaphore,
     query: impl FnOnce(Arc<crate::domain::view::DataView>) -> DispatchResult + Send + 'static,
 ) -> DispatchResult {
+    static SNAPSHOT_SLOTS: Semaphore = Semaphore::const_new(2);
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let token = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(Arc::clone(&token));
         let view = {
+            let snap_permit = SNAPSHOT_SLOTS
+                .acquire()
+                .await
+                .expect("snapshot semaphore remains open");
             let app = app.clone();
             let token = Arc::clone(&token);
             match tokio::task::spawn_blocking(move || {
+                let _snap_permit = snap_permit;
                 let _scope = crate::text::cancellation::Scope::enter(token);
                 crate::text::cancellation::check()?;
                 Ok(app.snapshot())

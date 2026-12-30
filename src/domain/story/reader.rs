@@ -527,26 +527,27 @@ pub fn build_stories_listing(
             }
         }
     }
-    let chapter_values: Vec<Value> = chapters
-        .iter()
-        .map(|ch| {
-            let mut obj = Map::new();
-            obj.insert("story_code".into(), json!(ch.story_code));
-            obj.insert("story_name".into(), json!(ch.story_name));
-            obj.insert("story_key".into(), json!(ch.story_key));
+    let mut chapter_values = Vec::with_capacity(chapters.len());
+    for ch in &chapters {
+        if include_summaries {
+            crate::text::cancellation::check()?;
+        }
+        let mut obj = Map::new();
+        obj.insert("story_code".into(), json!(ch.story_code));
+        obj.insert("story_name".into(), json!(ch.story_name));
+        obj.insert("story_key".into(), json!(ch.story_key));
+        obj.insert(
+            "avg_tag".into(),
+            ch.avg_tag.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        if include_summaries {
             obj.insert(
-                "avg_tag".into(),
-                ch.avg_tag.clone().map(Value::String).unwrap_or(Value::Null),
+                "summary".into(),
+                json!(chapter_summary(store, &ch.story_key, &chapter_summaries)),
             );
-            if include_summaries {
-                obj.insert(
-                    "summary".into(),
-                    json!(chapter_summary(store, &ch.story_key, &chapter_summaries)),
-                );
-            }
-            Value::Object(obj)
-        })
-        .collect();
+        }
+        chapter_values.push(Value::Object(obj));
+    }
     let mut payload = Map::new();
     payload.insert("event_id".into(), json!(event_id));
     payload.insert("total".into(), json!(chapters.len()));
