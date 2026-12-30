@@ -157,12 +157,15 @@ impl CacheRegistry {
 
     fn on_activation_change(&self) {
         let mut slots = self.slots.lock().expect("cache registry lock");
-        for name in DATASET_SLOTS.iter().chain(OTHER_SLOTS.iter()) {
+        for name in DATASET_SLOTS {
             slots
-                .entry((*name).to_string())
+                .entry(name.to_string())
                 .or_insert_with(|| Arc::new(CacheSlot::default()));
         }
-        for s in slots.values() {
+        for (name, s) in slots.iter() {
+            if OTHER_SLOTS.contains(&name.as_str()) {
+                continue;
+            }
             s.clears.fetch_add(1, Ordering::Relaxed);
             s.loaded.store(false, Ordering::Relaxed);
             s.count.store(0, Ordering::Relaxed);
