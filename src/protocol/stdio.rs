@@ -127,18 +127,36 @@ where
             resp = dispatch::handle_stdio_message(&mut state, &message, channel, &app, &tools) => resp,
         };
         if let Some(response) = response {
-            tokio::select! {
-                biased;
-                () = &mut shutdown => {
-                    // Output write was interrupted mid-frame (e.g., stalled
-                    // peer); exit promptly without appending partial bytes.
-                    return 0;
-                }
-                res = write_frame(&mut writer, &response) => {
-                    if res.is_err() {
-                        return 1;
+            let mut interrupted_deadline = None;
+            {
+                let write_fut = write_frame(&mut writer, &response);
+                tokio::pin!(write_fut);
+                let interrupted = tokio::select! {
+                    biased;
+                    () = &mut shutdown => true,
+                    res = &mut write_fut => {
+                        if res.is_err() {
+                            return 1;
+                        }
+                        false
+                    }
+                };
+                if interrupted {
+                    let deadline = tokio::time::Instant::now() + teardown_timeout;
+                    if matches!(
+                        tokio::time::timeout_at(deadline, write_fut).await,
+                        Ok(Ok(()))
+                    ) {
+                        interrupted_deadline = Some(deadline);
+                    } else {
+                        return 0;
                     }
                 }
+            }
+            if let Some(deadline) = interrupted_deadline {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                drain_teardown(&mut writer, &mut state, remaining).await;
+                return 0;
             }
         }
     }
@@ -262,5 +280,99 @@ mod tests {
             .expect("shutdown must interrupt slow dispatch and stalled stdout")
             .unwrap();
         assert_eq!(exit, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_pending_write_completes_response_and_subscription_teardown() {
+        let app = AppHandle::from_config(&crate::config::RuntimeConfig::from_lookup(|_| None));
+        let (mut client_in, server_in) = tokio::io::duplex(4096);
+        // Small stdout buffer so a large tools/list response blocks inside
+        // write_frame until the peer starts draining.
+        let (server_out, mut client_out) = tokio::io::duplex(256);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let large_tools = vec![ToolEntry {
+            name: "big",
+            declaration: json!({
+                "name": "big",
+                "description": "x".repeat(1024),
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            dispatch: |_, _| unreachable!(),
+        }];
+
+        let server = tokio::spawn(run_stdio_io(
+            tokio::io::BufReader::new(server_in),
+            server_out,
+            app,
+            large_tools,
+            OutputChannel::Content,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(2),
+        ));
+
+        let listen = json!({
+            "jsonrpc": "2.0",
+            "id": "sub-pending-write",
+            "method": "subscriptions/listen",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                },
+                "notifications": { "toolsListChanged": true }
+            }
+        });
+        client_in
+            .write_all(format!("{listen}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut reader = tokio::io::BufReader::new(&mut client_out);
+        let mut ack_line = String::new();
+        reader.read_line(&mut ack_line).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&ack_line).unwrap()["method"],
+            "notifications/subscriptions/acknowledged"
+        );
+
+        // Request the large tools/list without draining yet so write_frame parks.
+        let list = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+        client_in
+            .write_all(format!("{list}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Fire shutdown while write_frame is blocked, then drain as a healthy peer.
+        shutdown_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let mut list_line = String::new();
+        reader.read_line(&mut list_line).await.unwrap();
+        let list_resp: Value = serde_json::from_str(&list_line).unwrap();
+        assert_eq!(list_resp["id"], 7);
+        assert!(list_resp["result"]["tools"].is_array());
+
+        let mut close_line = String::new();
+        reader.read_line(&mut close_line).await.unwrap();
+        let close: Value = serde_json::from_str(&close_line).unwrap();
+        assert_eq!(close["id"], "sub-pending-write");
+        assert_eq!(close["result"]["resultType"], "complete");
+        assert_eq!(server.await.unwrap(), 0);
     }
 }

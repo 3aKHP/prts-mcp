@@ -120,6 +120,23 @@ impl UnpublishedDirGuard {
         }
     }
 
+    pub(super) async fn with_dir_blocking<F, T>(&self, f: F) -> Result<T, SyncError>
+    where
+        F: FnOnce(&Path) -> Result<T, SyncError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let slot = std::sync::Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(dir) = guard.as_deref() else {
+                return Err(SyncError::message("staging cancelled"));
+            };
+            f(dir)
+        })
+        .await
+        .map_err(|err| SyncError::message(format!("staging task failed: {err}")))?
+    }
+
     pub(super) async fn cleanup_now(self) {
         let slot = std::sync::Arc::clone(&self.0);
         let _ = tokio::task::spawn_blocking(move || {
@@ -620,6 +637,54 @@ mod tests {
             "queued cleanup_now staging dir must be removed before runtime shutdown returns"
         );
         let _ = release_tx.send(());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unpublished_dir_guard_skips_queued_dir_creation_after_cancellation() {
+        let root =
+            std::env::temp_dir().join(format!("prts-create-cancel-{}", uuid::Uuid::new_v4()));
+        let staged = root.join(".staging.tmp");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.recv().unwrap();
+
+        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+        let staged_for_task = staged.clone();
+        let handle = runtime.spawn(async move {
+            let guard = UnpublishedDirGuard::new(Some(staged_for_task));
+            let _ = queued_tx.send(());
+            let _ = guard
+                .with_dir_blocking(|dir| {
+                    std::fs::create_dir_all(dir)?;
+                    Ok(())
+                })
+                .await;
+        });
+        queued_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        handle.abort();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Now release the blocking thread so the queued creation task runs and
+        // must observe the cancelled guard without creating `staged`.
+        let _ = release_tx.send(());
+        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+        assert!(
+            !staged.exists(),
+            "cancelled with_dir_blocking must not recreate staging dir after Drop"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

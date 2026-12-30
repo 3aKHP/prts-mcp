@@ -429,19 +429,32 @@ async fn sync_images_locked(
     let generation = format!("{}-{}", version_hash(&current_version), random_suffix());
     let staging = rel_dir.join(format!(".{generation}.tmp"));
     let activated = rel_dir.join(&generation);
-    let mut unpublished_guard = super::primitives::UnpublishedDirGuard::new(None);
+    let mut unpublished_guard = super::primitives::UnpublishedDirGuard::new(Some(staging.clone()));
     let result = async {
-        tokio::fs::create_dir_all(&staging).await?;
-        unpublished_guard.replace(staging.clone());
-
-        if baseline_unchanged {
+        // Coordinate staging directory creation and optional prior-generation
+        // copy under the guard lock so cancellation cannot race with an
+        // in-flight worker recreating `staging` after Drop cleanup.
+        let prior_copy = if baseline_unchanged {
             let Some(prior) = gen_dir.as_ref() else {
                 unreachable!("baseline_unchanged implies a prior generation");
             };
-            copy_tree(prior, &staging).await?;
-            let _ = tokio::fs::remove_file(staging.join(INDEX_FILE)).await;
-            let _ = tokio::fs::remove_file(staging.join(IMAGES_META)).await;
+            Some(prior.clone())
         } else {
+            None
+        };
+        unpublished_guard
+            .with_dir_blocking(move |dir| {
+                std::fs::create_dir_all(dir)?;
+                if let Some(prior) = prior_copy {
+                    copy_tree_sync(&prior, dir)?;
+                    let _ = std::fs::remove_file(dir.join(INDEX_FILE));
+                    let _ = std::fs::remove_file(dir.join(IMAGES_META));
+                }
+                Ok(())
+            })
+            .await?;
+
+        if !baseline_unchanged {
             let baseline_tag = format!("{BASELINE_PREFIX}{baseline_version}");
             for shard_key in shard_keys {
                 let Some(shard_file) = index.shards.get(shard_key) else {
@@ -569,19 +582,19 @@ fn pathdiff_rel_impl(from: &Path, to: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// `cp(src, dst, {recursive: true})` — full-tree copy of the prior
-/// generation into staging (fast path). Async recursion is boxed per level.
-async fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-    tokio::fs::create_dir_all(dst).await?;
-    let mut entries = tokio::fs::read_dir(src).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let file_type = entry.file_type().await?;
+/// `cp(src, dst, {recursive: true})` — full-tree synchronous copy of the prior
+/// generation into staging inside a guard-coordinated `spawn_blocking` step.
+fn copy_tree_sync(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if file_type.is_dir() {
-            Box::pin(copy_tree(&from, &to)).await?;
+            copy_tree_sync(&from, &to)?;
         } else {
-            tokio::fs::copy(&from, &to).await?;
+            std::fs::copy(&from, &to)?;
         }
     }
     Ok(())
