@@ -21,7 +21,15 @@ pub fn valid_endpoint(path: &path::Path) -> bool {
     }
     #[cfg(unix)]
     {
-        path.is_absolute() && !path.as_os_str().as_encoded_bytes().contains(&0)
+        let bytes = path.as_os_str().as_encoded_bytes();
+        path.is_absolute()
+            && !bytes.contains(&0)
+            && !bytes.ends_with(b"/")
+            && !bytes.ends_with(b"/.")
+            && !bytes.ends_with(b"/..")
+            && path.file_name().is_some()
+            && path.parent().is_some()
+            && std::os::unix::net::SocketAddr::from_pathname(path).is_ok()
     }
 }
 
@@ -329,4 +337,22 @@ pub fn template() -> std::string::String {
         ));
     }
     out
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::valid_endpoint;
+    use std::path::Path;
+
+    #[test]
+    fn unix_control_endpoint_rejects_unusable_and_oversized_paths() {
+        assert!(valid_endpoint(Path::new("/run/prts-mcp-main/control.sock")));
+        assert!(!valid_endpoint(Path::new("relative.sock")));
+        assert!(!valid_endpoint(Path::new("/")));
+        assert!(!valid_endpoint(Path::new("/run/prts-mcp/")));
+        assert!(!valid_endpoint(Path::new("/run/prts-mcp/.")));
+        assert!(!valid_endpoint(Path::new("/run/prts-mcp/..")));
+        let oversized = format!("/{}/control.sock", "a".repeat(200));
+        assert!(!valid_endpoint(Path::new(&oversized)));
+    }
 }

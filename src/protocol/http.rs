@@ -976,8 +976,14 @@ async fn handle_legacy_post(
     query: std::collections::HashMap<String, String>,
     headers: HeaderMap,
 ) -> Response {
-    // Only an initialize request carrying an `id` may open a fresh session;
-    // ID-less notifications with method "initialize" must never create orphan sessions.
+    if !body.is_array() && !dispatch::is_valid_jsonrpc_response(&body) {
+        if let Err(error) = dispatch::validate_request_id(&body) {
+            return json_response(StatusCode::BAD_REQUEST, error);
+        }
+    }
+    // Only an initialize request carrying a valid `id` may open a fresh
+    // session; ID-less notifications or invalid-ID frames must never create
+    // orphan sessions.
     let is_init =
         jsonrpc::method_of(&body) == Some("initialize") && !jsonrpc::is_notification(&body);
     if let Some(session_id) = session_header {
@@ -1016,16 +1022,24 @@ async fn dispatch_session(
     channel: OutputChannel,
     body: &Value,
 ) -> Response {
-    if let Some(items) = body.as_array() {
-        for message in items {
-            if message.is_object() && jsonrpc::is_notification(message) {
-                if let Err(error) = dispatch::validate_modern_jsonrpc_shape(message) {
-                    return json_response(StatusCode::BAD_REQUEST, error);
-                }
+    let is_batch = body.is_array();
+    for message in messages_of(body) {
+        if !message.is_object() || dispatch::is_valid_jsonrpc_response(message) {
+            continue;
+        }
+        if let Err(mut error) = dispatch::validate_request_id(message) {
+            if is_batch {
+                error["id"] = Value::Null;
+            }
+            return json_response(StatusCode::BAD_REQUEST, error);
+        }
+        if jsonrpc::is_notification(message) {
+            if let Err(error) = dispatch::validate_modern_jsonrpc_shape(message) {
+                return json_response(StatusCode::BAD_REQUEST, error);
             }
         }
     }
-    let mut responses = ResponseBuffer::new(body.is_array());
+    let mut responses = ResponseBuffer::new(is_batch);
     for message in messages_of(body) {
         let response = if message.is_object() {
             let dispatched = dispatch::handle_http_legacy(
@@ -2065,18 +2079,61 @@ mod tests {
             {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"test","arguments":{}}},
             {"jsonrpc":"2.0","method":"initialize","params":[]}
         ]);
-        let response = post(&shared, legacy_headers, &bad_notif_batch).await;
+        let response = post(&shared, legacy_headers.clone(), &bad_notif_batch).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let error = read_json(response).await;
         assert_eq!(error["error"]["code"], -32600);
         assert_eq!(error["id"], Value::Null);
 
-        // ID-less initialize without a session must not create an orphan session.
+        // Invalid request ID later in a legacy batch must also reject before
+        // any preceding `tools/call` executes.
+        let bad_id_batch = json!([
+            {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"test","arguments":{}}},
+            {"jsonrpc":"2.0","id":true,"method":"ping"}
+        ]);
+        let response = post(&shared, legacy_headers.clone(), &bad_id_batch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(error["id"], Value::Null);
+
+        // Valid ID-less JSON-RPC error responses are accepted (HTTP 202 singly
+        // and non-failing in a legacy batch) matching SDK 2.0.0.
+        let idless_error = json!({"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}});
+        assert_eq!(
+            post(&shared, legacy_headers.clone(), &idless_error)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        let batch_with_error = json!([
+            idless_error,
+            {"jsonrpc":"2.0","id":7,"method":"ping"}
+        ]);
+        let response = post(&shared, legacy_headers, &batch_with_error).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sse = std::str::from_utf8(
+            &axum::body::to_bytes(response.into_body(), 10_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+        .to_owned();
+        assert_eq!(sse.matches("event: message\n").count(), 1);
+        assert!(sse.contains("\"id\":7"));
+
+        // ID-less or invalid-ID initialize without a session must not create an orphan session.
         let before = shared.sessions.observations().await.len();
         let idless_init = json!({"jsonrpc":"2.0","method":"initialize"});
         let response = post(&shared, post_headers(), &idless_init).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(read_json(response).await["error"]["code"], -32000);
+        for bad_id in [Value::Null, json!(true), json!(1.5)] {
+            let bad_init = json!({"jsonrpc":"2.0","id":bad_id,"method":"initialize"});
+            let response = post(&shared, post_headers(), &bad_init).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(read_json(response).await["error"]["code"], -32600);
+        }
         assert_eq!(shared.sessions.observations().await.len(), before);
     }
 

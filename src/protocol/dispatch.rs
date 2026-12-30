@@ -4,7 +4,9 @@
 mod envelope;
 
 use envelope::validate_modern_envelope;
-pub(super) use envelope::validate_modern_jsonrpc_shape;
+pub(super) use envelope::{
+    is_valid_jsonrpc_response, validate_modern_jsonrpc_shape, validate_request_id,
+};
 use serde_json::{json, Value};
 
 use super::jsonrpc;
@@ -199,6 +201,20 @@ async fn handle_legacy_message(
     app: &AppHandle,
     tools: &[ToolEntry],
 ) -> Dispatched {
+    // Valid client-sent JSON-RPC responses (including SDK 2.0.0 ID-less error
+    // responses) are accepted without triggering request validation or replies.
+    if is_valid_jsonrpc_response(message) {
+        return Dispatched {
+            outcome: WireOutcome::Accepted,
+            status_hint: StatusHint::Ok,
+        };
+    }
+    if let Err(error) = validate_request_id(message) {
+        return Dispatched {
+            outcome: WireOutcome::Response(error),
+            status_hint: StatusHint::BadRequest,
+        };
+    }
     // JSON-RPC notifications (no `id` field) must never execute request
     // handlers or emit unsolicited responses, including inside mixed batches.
     // Validate JSON-RPC frame shape before accepting so malformed ID-less
@@ -935,6 +951,12 @@ mod tests {
         let valid = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
         let accepted =
             handle_http_legacy(&mut state, &valid, OutputChannel::Content, &app, &[]).await;
+        assert!(matches!(accepted.outcome, WireOutcome::Accepted));
+
+        // SDK 2.0.0 `JSONRPCErrorResponseSchema` permits omitted `id`.
+        let idless_error = json!({"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}});
+        let accepted =
+            handle_http_legacy(&mut state, &idless_error, OutputChannel::Content, &app, &[]).await;
         assert!(matches!(accepted.outcome, WireOutcome::Accepted));
     }
 }

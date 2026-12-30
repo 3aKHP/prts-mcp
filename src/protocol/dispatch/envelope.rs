@@ -236,6 +236,49 @@ pub(crate) fn validate_request_id(message: &Value) -> Result<(), Value> {
     Ok(())
 }
 
+/// Structural predicate for client-sent JSON-RPC 2.0 response frames
+/// (`JSONRPCResultResponseSchema` / `JSONRPCErrorResponseSchema` in SDK 2.0.0,
+/// where `id` is optional on error responses).
+pub(crate) fn is_valid_jsonrpc_response(message: &Value) -> bool {
+    let Some(obj) = message.as_object() else {
+        return false;
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || obj.contains_key("method") {
+        return false;
+    }
+    if let Some(id) = obj.get("id") {
+        if check_string_or_integer(id).is_err() {
+            return false;
+        }
+    }
+    match (obj.get("result"), obj.get("error")) {
+        (Some(result), None) => {
+            obj.contains_key("id")
+                && result.is_object()
+                && obj
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "jsonrpc" | "id" | "result"))
+        }
+        (None, Some(err)) => {
+            let valid_err = err.as_object().is_some_and(|e| {
+                e.get("code").is_some_and(|c| {
+                    c.as_f64().is_some_and(|n| {
+                        n.fract() == 0.0
+                            && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&n)
+                    })
+                }) && e.get("message").is_some_and(Value::is_string)
+                    && e.keys()
+                        .all(|k| matches!(k.as_str(), "code" | "message" | "data"))
+            });
+            valid_err
+                && obj
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "jsonrpc" | "id" | "error"))
+        }
+        _ => false,
+    }
+}
+
 /// Top-level JSON-RPC object keys allowed by the pinned SDK's strict
 /// `JSONRPCRequestSchema` / `JSONRPCNotificationSchema` (extensions belong
 /// inside `params._meta`, not at the top level).
