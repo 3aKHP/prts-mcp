@@ -675,4 +675,43 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn overlong_level_filename_is_skipped_without_failing_valid_stages() {
+        let root =
+            std::env::temp_dir().join(format!("prts-enemy-namelen-{}", uuid::Uuid::new_v4()));
+        let excel = root.join("excel");
+        let levels = root.join("levels");
+        std::fs::create_dir_all(&excel).unwrap();
+        std::fs::create_dir_all(levels.join("zh_CN/gamedata/levels/obt/main")).unwrap();
+        let overlong = format!("obt/main/{}", "x".repeat(300));
+        std::fs::write(
+            excel.join("stage_table.json"),
+            format!(
+                r#"{{"stages":{{"s_bad":{{"stageId":"s_bad","code":"0-0","name":"Bad","levelId":"{overlong}"}},"s_ok":{{"stageId":"s_ok","code":"1-1","name":"OK","levelId":"obt/main/level_ok"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            levels.join("zh_CN/gamedata/levels/obt/main/level_ok.json"),
+            r#"{"waves":[{"fragments":[{"actions":[{"actionType":"SPAWN","key":"enemy_ok","count":4}]}]}]}"#,
+        )
+        .unwrap();
+        let view = DataView {
+            excel_root: Some(excel),
+            levels_root: Some(levels),
+            story_zip: None,
+            excel_zip: None,
+            levels_zip: None,
+            database: None,
+            datasets: Arc::new(Datasets::default()),
+        };
+        let built = enemy_appearance_index(&view)
+            .expect("overlong level filename must be skipped instead of failing the index");
+        assert_eq!(
+            built.get("enemy_ok").map(Vec::as_slice),
+            Some(&[("s_ok".to_string(), 4)][..])
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

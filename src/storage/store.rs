@@ -38,6 +38,9 @@ impl StoreError {
                 io_err.kind(),
                 std::io::ErrorKind::InvalidData
                     | std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::InvalidFilename
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::IsADirectory
                     | std::io::ErrorKind::UnexpectedEof
             ),
         }

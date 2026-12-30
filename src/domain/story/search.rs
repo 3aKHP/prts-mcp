@@ -55,6 +55,7 @@ struct SharedIndex {
     owner_generation: u64,
     builds: u64,
     building: bool,
+    building_identity: Option<String>,
 }
 
 #[derive(Default)]
@@ -73,6 +74,7 @@ impl Drop for StoryBuildGuard<'_> {
         if !self.done {
             if let Ok(mut state) = self.cache.state.lock() {
                 state.building = false;
+                state.building_identity = None;
             }
             self.cache.ready.notify_all();
         }
@@ -154,6 +156,7 @@ pub(crate) fn story_search_index_with_datasets(
     // Probe on-disk identity outside the process-global index mutex so slow
     // storage never blocks other waiters or publishers on the mutex.
     let mut build_superseded = store.is_superseded();
+    let mut claimed_slot = false;
     {
         let mut guard = cache.state.lock().expect("story index lock");
         loop {
@@ -177,6 +180,18 @@ pub(crate) fn story_search_index_with_datasets(
                 crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
                 return Ok(index);
             }
+            // If another request is already building the exact same archive
+            // identity (e.g. a newer DataView generation after a JSON gamedata
+            // swap that left the story ZIP unchanged), wait for its single-
+            // flight result instead of duplicating a private full build.
+            if guard.building && identity.is_some() && guard.building_identity == identity {
+                let (next, _) = cache
+                    .ready
+                    .wait_timeout(guard, STORY_INDEX_WAIT_POLL)
+                    .expect("story index lock");
+                guard = next;
+                continue;
+            }
             // A delayed reader holding an older snapshot generation from the
             // SAME DataState lineage (e.g., a bundled story ZIP after switching
             // to a downloaded ZIP at another path) must never evict or
@@ -193,6 +208,8 @@ pub(crate) fn story_search_index_with_datasets(
             }
             if !guard.building {
                 guard.building = true;
+                guard.building_identity = identity.clone();
+                claimed_slot = true;
                 break;
             }
             let (next, _) = cache
@@ -202,19 +219,8 @@ pub(crate) fn story_search_index_with_datasets(
             guard = next;
         }
     }
-    let identity_key = identity.unwrap_or_default();
-    if !build_superseded && store.is_superseded() {
-        // Archive was replaced while we waited for the single-flight slot:
-        // release the build slot without evicting the active index, and run
-        // a private superseded build isolated from the shared checkpoint.
-        {
-            let mut guard = cache.state.lock().expect("story index lock");
-            guard.building = false;
-        }
-        cache.ready.notify_all();
-        build_superseded = true;
-    }
-    if build_superseded {
+    if !claimed_slot {
+        cancellation::check()?;
         // Superseded readers never touch the shared PartialStoryIndexSlot so
         // they cannot discard or overwrite the active archive's checkpoint.
         return Ok(Arc::new(build_story_search_index_resumable(
@@ -222,17 +228,30 @@ pub(crate) fn story_search_index_with_datasets(
         )?));
     }
     let mut build_guard = StoryBuildGuard { cache, done: false };
+    let identity_key = identity.unwrap_or_default();
+    let superseded_after_wait = store.is_superseded();
+    // Recheck cancellation after the unlocked filesystem probe BEFORE mutating
+    // cache ownership or evicting the current index.
+    cancellation::check()?;
+    if superseded_after_wait {
+        // Archive was replaced while we waited for the single-flight slot:
+        // release the build slot cleanly via `build_guard` without evicting
+        // the active index, then run a private superseded build.
+        drop(build_guard);
+        return Ok(Arc::new(build_story_search_index_resumable(
+            store, None, None,
+        )?));
+    }
     let mut superseded_before_evict = false;
     {
         let mut guard = cache.state.lock().expect("story index lock");
+        cancellation::check()?;
         // Recheck lineage under the eviction lock in case a newer generation
         // hit the cache and advanced `owner_generation` during the unlocked
         // filesystem supersession probe above.
         if snapshot_lineage.is_some_and(|(state_id, gen)| {
             state_id != 0 && guard.owner_state_id == state_id && gen < guard.owner_generation
         }) {
-            guard.building = false;
-            build_guard.done = true;
             superseded_before_evict = true;
         } else {
             // Reserve the newer lineage watermark BEFORE starting interruptible
@@ -259,7 +278,7 @@ pub(crate) fn story_search_index_with_datasets(
         }
     }
     if superseded_before_evict {
-        cache.ready.notify_all();
+        drop(build_guard);
         return Ok(Arc::new(build_story_search_index_resumable(
             store, None, None,
         )?));
@@ -281,8 +300,14 @@ pub(crate) fn story_search_index_with_datasets(
         });
         if !superseded_after && !stale_generation {
             if let Some((state_id, gen)) = snapshot_lineage {
-                guard.owner_state_id = state_id;
-                guard.owner_generation = gen;
+                if state_id != 0 {
+                    if guard.owner_state_id == state_id {
+                        guard.owner_generation = guard.owner_generation.max(gen);
+                    } else {
+                        guard.owner_state_id = state_id;
+                        guard.owner_generation = gen;
+                    }
+                }
             } else {
                 guard.owner_state_id = 0;
                 guard.owner_generation = 0;
@@ -291,6 +316,7 @@ pub(crate) fn story_search_index_with_datasets(
             guard.current = Some((identity_key, Arc::clone(&index)));
         }
         guard.building = false;
+        guard.building_identity = None;
         build_guard.done = true;
     }
     cache.ready.notify_all();
