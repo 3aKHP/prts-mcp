@@ -342,7 +342,13 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
         },
         |index| index.len() as u64,
     );
-    if result.is_ok() {
+    // Clear the per-stage checkpoint whenever the index was published into this
+    // generation's cache, even if the initiating caller's deadline expired right
+    // after publication.
+    if view
+        .datasets
+        .is_loaded("stage_enemy:enemy_appearance_index")
+    {
         if let Ok(mut state) = progress.lock() {
             state.completed.clear();
         }

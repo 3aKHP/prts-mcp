@@ -46,14 +46,23 @@ impl Drop for LoadGuard<'_> {
     }
 }
 
-#[derive(Default)]
 pub struct Datasets {
+    generation: u64,
     slots: Mutex<HashMap<String, Arc<DatasetSlot>>>,
+}
+
+impl Default for Datasets {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Datasets {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            generation: crate::diagnostics::next_cache_generation(),
+            slots: Mutex::new(HashMap::new()),
+        }
     }
 
     /// `get_or_load`: return the cached parse, or run `load` once and cache
@@ -111,10 +120,9 @@ impl Datasets {
             Ok(value) => value,
             Err(err) => {
                 // Only clear global loaded/count diagnostics on genuine load
-                // failures; a cancelled older-generation loader must not clobber
-                // a newer generation's already-published slot metrics.
+                // failures belonging to the current generation.
                 if crate::text::cancellation::check().is_ok() {
-                    crate::diagnostics::record_load_failed(name);
+                    crate::diagnostics::record_load_failed_for_generation(name, self.generation);
                 }
                 return Err(err);
             }
@@ -127,7 +135,7 @@ impl Datasets {
             state.loading = false;
             slot.loaded.store(true, Ordering::Release);
             guard.done = true;
-            crate::diagnostics::record_loaded(name, count);
+            crate::diagnostics::record_loaded_for_generation(name, count, self.generation);
         }
         slot.ready.notify_all();
         crate::text::cancellation::check()?;

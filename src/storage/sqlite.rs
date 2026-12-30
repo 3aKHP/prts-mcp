@@ -275,7 +275,19 @@ impl GameDb {
     }
 
     pub fn raw(&self, namespace: &str, path: &str) -> Result<Vec<u8>, String> {
-        let body: Vec<u8> = self
+        self.raw_optional(namespace, path)?
+            .ok_or_else(|| format!("source not found: {namespace}/{path}"))
+    }
+
+    /// Read and decompress one source blob, returning `Ok(None)` strictly when
+    /// the row is absent and `Err(_)` for SQLite I/O or decompression failures.
+    pub(crate) fn raw_optional(
+        &self,
+        namespace: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        use rusqlite::OptionalExtension as _;
+        let body: Option<Vec<u8>> = self
             .connection
             .lock()
             .map_err(err)?
@@ -284,7 +296,11 @@ impl GameDb {
                 params![namespace, path],
                 |r| r.get(0),
             )
+            .optional()
             .map_err(err)?;
+        let Some(body) = body else {
+            return Ok(None);
+        };
         let mut decoded = Vec::new();
         super::store::copy_bounded(
             ZlibDecoder::new(body.as_slice()),
@@ -292,7 +308,7 @@ impl GameDb {
             super::store::MAX_ZIP_ENTRY_BYTES,
         )
         .map_err(err)?;
-        Ok(decoded)
+        Ok(Some(decoded))
     }
 
     pub fn read_json(&self, namespace: &str, path: &str) -> Result<Value, String> {

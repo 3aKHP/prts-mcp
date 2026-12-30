@@ -460,9 +460,11 @@ fn load_chapter_summaries_uncached(
 ) -> Result<Map<String, Value>, String> {
     let mut summaries = Map::new();
     for path in [STORYINFO, SUMMARIES] {
+        crate::text::cancellation::check()?;
         if !store.exists(path).unwrap_or(false) {
             continue;
         }
+        crate::text::cancellation::check()?;
         let raw = match store.read_json(path) {
             Ok(raw) => raw,
             Err(error) if strict => return Err(error.to_string()),
@@ -513,8 +515,11 @@ pub fn build_stories_listing(
     let mut chapter_summaries = Arc::new(Map::new());
     let mut event_summary = String::new();
     if include_summaries {
+        crate::text::cancellation::check()?;
         chapter_summaries = load_chapter_summaries(store);
+        crate::text::cancellation::check()?;
         if store.exists(EVENT_SUMMARIES).unwrap_or(false) {
+            crate::text::cancellation::check()?;
             if let Ok(raw) = store.cached_object("story:event-summaries", || {
                 let value = store
                     .read_json(EVENT_SUMMARIES)

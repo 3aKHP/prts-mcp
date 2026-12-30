@@ -651,9 +651,11 @@ impl JsonStore for ZipStore {
             .database_handle()
             .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
         {
-            let bytes = db
-                .raw("story", &inner)
-                .map_err(|_| StoreError::ZipEntryNotFound(path.to_string()))?;
+            let bytes = match db.raw_optional("story", &inner) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Err(StoreError::ZipEntryNotFound(path.to_string())),
+                Err(e) => return Err(StoreError::Io(std::io::Error::other(e))),
+            };
             return serde_json::from_slice(&bytes).map_err(|e| StoreError::BadJson {
                 path: path.into(),
                 message: e.to_string(),

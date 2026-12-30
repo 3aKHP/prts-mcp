@@ -38,6 +38,14 @@ pub const CACHE_DOMAINS: [&str; 11] = [
     "artwork_mediawiki",
 ];
 
+static CACHE_GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a monotonically increasing generation identifier for a newly
+/// constructed `Datasets` snapshot or activation swap.
+pub fn next_cache_generation() -> u64 {
+    CACHE_GENERATION_SEQ.fetch_add(1, Ordering::AcqRel)
+}
+
 /// One tracked cache slot ("domain:key"), mirroring a TS loader subkey.
 #[derive(Default)]
 pub struct CacheSlot {
@@ -47,6 +55,9 @@ pub struct CacheSlot {
     /// Entries in the most recent successful load (current generation).
     pub count: AtomicU64,
     pub loaded: AtomicBool,
+    /// Highest generation that has updated `loaded`/`count` on this slot;
+    /// older generations finishing after a swap cannot overwrite newer state.
+    generation_gate: Mutex<u64>,
     /// Byte footprint; only the MediaWiki image LRU reports it (bytes==0
     /// omits the field, like TS's optional `bytes`).
     pub bytes: AtomicU64,
@@ -134,6 +145,21 @@ pub fn record_miss(name: &str) {
 /// semantics: array length / object key count / loader override).
 pub fn record_loaded(name: &str, count: u64) {
     let s = slot(name);
+    let _gate = s.generation_gate.lock().expect("cache slot gate lock");
+    s.loaded.store(true, Ordering::Relaxed);
+    s.count.store(count, Ordering::Relaxed);
+}
+
+/// Generation-aware variant of [`record_loaded`]: ignores stale updates from
+/// an older generation after a newer generation or activation swap has taken
+/// ownership of the slot's current-state diagnostics.
+pub fn record_loaded_for_generation(name: &str, count: u64, generation: u64) {
+    let s = slot(name);
+    let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
+    if generation < *owner {
+        return;
+    }
+    *owner = generation;
     s.loaded.store(true, Ordering::Relaxed);
     s.count.store(count, Ordering::Relaxed);
 }
@@ -142,6 +168,20 @@ pub fn record_loaded(name: &str, count: u64) {
 /// loader contract); the miss was already counted by `record_miss`.
 pub fn record_load_failed(name: &str) {
     let s = slot(name);
+    let _gate = s.generation_gate.lock().expect("cache slot gate lock");
+    s.loaded.store(false, Ordering::Relaxed);
+    s.count.store(0, Ordering::Relaxed);
+}
+
+/// Generation-aware variant of [`record_load_failed`]: ignores stale failures
+/// from an older generation once a newer generation owns the slot.
+pub fn record_load_failed_for_generation(name: &str, generation: u64) {
+    let s = slot(name);
+    let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
+    if generation < *owner {
+        return;
+    }
+    *owner = generation;
     s.loaded.store(false, Ordering::Relaxed);
     s.count.store(0, Ordering::Relaxed);
 }
@@ -167,9 +207,14 @@ pub fn record_bytes(name: &str, bytes: u64, count: u64) {
 /// counters survive, current-state fields reset and `clears` increments —
 /// the observable counterpart of TS `registerActivationListener(clear…)`.
 pub fn on_activation_change() {
+    let swap_generation = next_cache_generation();
     let slots = registry().slots.lock().expect("cache registry lock");
     for name in DATASET_SLOTS.iter().chain(OTHER_SLOTS.iter()) {
         if let Some(s) = slots.get(*name) {
+            let mut owner = s.generation_gate.lock().expect("cache slot gate lock");
+            if swap_generation > *owner {
+                *owner = swap_generation;
+            }
             s.clears.fetch_add(1, Ordering::Relaxed);
             s.loaded.store(false, Ordering::Relaxed);
             s.count.store(0, Ordering::Relaxed);
