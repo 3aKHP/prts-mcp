@@ -10,7 +10,7 @@
 
 ### 修复
 
-- **Modern HTTP 路由与协议边界校验**：在现代 `2026-07-28` HTTP 的 `tools/call`、`prompts/get` 与 `resources/read` 请求上强制校验与请求体一致的 `Mcp-Name` 请求头（支持 RFC 2047 Base64 哨兵编码）且不影响 Legacy 请求；在单条与批量请求中统一校验保留 `_meta` 信封字段、JSON-RPC 请求 ID（字符串或 JS 安全整数）、通知元数据合法性及单值现代路由头（#425）。
+- **Modern HTTP 路由与协议边界校验**：在现代 `2026-07-28` HTTP 的 `tools/call`、`prompts/get` 与 `resources/read` 请求上强制校验与请求体一致的 `Mcp-Name` 请求头（支持 RFC 2047 Base64 哨兵编码）且不影响 Legacy 请求；统一校验保留 `_meta` 信封字段、JSON-RPC 请求 ID（字符串或 JS 安全整数）、通知元数据合法性及单值现代路由头；并对齐 MCP SDK 2.0.0 语义，对包含任意现代 `2026-07-28` 信封声明的 JSON-RPC 批处理数组直接返回 HTTP `400` / `-32600`（现代 HTTP 客户端须发送单条 POST 请求；Legacy 有状态会话批处理继续沿用 64 条 / 32 MiB 限额）（#425）。
 - **同步诊断脱敏、镜像校验统一与本地磁盘 I/O 隔离**：在同步发现失败日志中隐藏不可信发布标签，统一 TOML 与管理命令的 `GITHUB_MIRRORS` 校验（注意：`prtsctl config validate` 现会对不支持的 `GITHUB_MIRRORS` 或非法 `PRTS_INSTANCE_NAME` / `PRTS_CONTROL_ENDPOINT` 环境变量以退出码 `2` 拒绝，TOML 中的无效镜像即便被有效环境变量覆盖也会阻断 `prtsctl runtime config diff` / `reload`；服务启动与 `config show` 则继续输出脱敏告警并跳过无效镜像），将本地磁盘写入错误与可跨镜像重试的传输错误明确隔离，并收紧 `source_guard` 临时标记文件识别与清理（#425）。
 
 ## [3.3.3] - 2026-12-29

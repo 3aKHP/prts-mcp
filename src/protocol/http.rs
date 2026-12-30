@@ -708,6 +708,16 @@ async fn mcp_endpoint_inner(
     response
 }
 
+fn has_modern_protocol_version_header(headers: &HeaderMap) -> bool {
+    headers.get_all("mcp-protocol-version").iter().any(|h| {
+        h.to_str().ok().is_some_and(|raw| {
+            raw.split(',')
+                .map(|part| part.trim_matches([' ', '\t']))
+                .any(|v| !v.is_empty() && v >= super::MODERN_PROTOCOL_VERSION)
+        })
+    })
+}
+
 /// All routing headers must be single fields. Mcp-Name may carry a literal
 /// comma in a URI and is compared with the body after decoding.
 fn modern_routing_headers(
@@ -717,14 +727,7 @@ fn modern_routing_headers(
     // Preserve legacy classification when there is no modern envelope and no
     // modern protocol version claim (including empty or repeated legacy
     // MCP-Protocol-Version headers, matching frozen SDK `isLegacyRequest`).
-    let any_modern_version = headers.get_all("mcp-protocol-version").iter().any(|h| {
-        h.to_str().ok().is_some_and(|raw| {
-            raw.split(',')
-                .map(|part| part.trim_matches([' ', '\t']))
-                .any(|v| !v.is_empty() && v >= super::MODERN_PROTOCOL_VERSION)
-        })
-    });
-    if !has_envelope && !any_modern_version {
+    if !has_envelope && !has_modern_protocol_version_header(headers) {
         return Ok(None);
     }
     let single = |name: &'static str| {
@@ -754,34 +757,42 @@ async fn handle_post(
     query: std::collections::HashMap<String, String>,
     headers: HeaderMap,
 ) -> Response {
-    if body
-        .as_array()
-        .is_some_and(|items| items.len() > MAX_JSONRPC_BATCH_LEN)
-    {
-        return batch_error("Invalid Request: batch length exceeds limit");
+    if let Some(items) = body.as_array() {
+        if items.len() > MAX_JSONRPC_BATCH_LEN {
+            return batch_error("Invalid Request: batch length exceeds limit");
+        }
+        // SDK 2.0.0 `classifyBatch`: reject any JSON-RPC batch containing a
+        // modern envelope claim before dispatching elements (HTTP 400 / -32600 / id: null).
+        if items.iter().any(jsonrpc::has_modern_envelope) {
+            return batch_error(
+                "Bad Request: JSON-RPC batches may not contain requests for protocol revision 2026-07-28 or later",
+            );
+        }
+        if has_modern_protocol_version_header(&headers) {
+            if items.is_empty() {
+                return batch_error("Bad Request: empty JSON-RPC batch");
+            }
+            for message in items {
+                if let Err(mut error) = dispatch::validate_modern_jsonrpc_shape(message) {
+                    error["id"] = Value::Null;
+                    return json_response(StatusCode::BAD_REQUEST, error);
+                }
+            }
+        }
+        // Envelope-free JSON-RPC arrays (including notification-only arrays)
+        // always classify as legacy regardless of MCP-Protocol-Version headers;
+        // header-only modern notification fallback applies only to single messages.
+        return handle_legacy_post(shared, body, session_header, query, headers).await;
     }
-    let messages = messages_of(&body);
-    let any_envelope = messages.iter().any(jsonrpc::has_modern_envelope);
-    // SDK 2.0.0 `classifyBatch`: reject any JSON-RPC batch containing a modern
-    // envelope claim before dispatching elements (HTTP 400 / -32600 / id: null).
-    if body.is_array() && any_envelope {
-        return batch_error(
-            "Bad Request: JSON-RPC batches may not contain requests for protocol revision 2026-07-28 or later",
-        );
-    }
+
+    let any_envelope = jsonrpc::has_modern_envelope(&body);
     let routing = match modern_routing_headers(&headers, any_envelope) {
         Ok(Some(routing)) => routing,
         Ok(None) => return handle_legacy_post(shared, body, session_header, query, headers).await,
         Err(name) => {
-            for message in messages {
-                if let Err(mut error) = dispatch::validate_modern_jsonrpc_shape(message) {
-                    if body.is_array() {
-                        error["id"] = Value::Null;
-                    }
-                    return json_response(StatusCode::BAD_REQUEST, error);
-                }
+            if let Err(error) = dispatch::validate_modern_jsonrpc_shape(&body) {
+                return json_response(StatusCode::BAD_REQUEST, error);
             }
-            // Whole-batch transport rejections use null id (matching SDK echoableRequestId).
             return transport_error(
                 StatusCode::BAD_REQUEST,
                 -32020,
@@ -791,35 +802,18 @@ async fn handle_post(
         }
     };
 
-    let notifications_only =
-        !messages.is_empty() && messages.iter().all(dispatch::is_http_notification);
+    let is_notification = dispatch::is_http_notification(&body);
     if let Some(version) = routing
         .version
-        .filter(|_| !any_envelope && !notifications_only)
+        .filter(|_| !any_envelope && !is_notification)
     {
-        for message in messages {
-            if let Err(mut error) = dispatch::validate_modern_jsonrpc_shape(message) {
-                if body.is_array() {
-                    error["id"] = Value::Null;
-                }
-                return json_response(StatusCode::BAD_REQUEST, error);
-            }
-        }
-        // A modern revision cannot fall back to legacy. Inspect the offending
-        // request element for missing-key diagnostics while keeping whole-batch
-        // response IDs null.
-        let target = messages
-            .iter()
-            .find(|m| !dispatch::is_http_notification(m))
-            .unwrap_or(&body);
-        if let Some(mut error) = dispatch::initialize_modern_header_mismatch(target, Some(&routing))
-        {
-            if body.is_array() {
-                error["id"] = Value::Null;
-            }
+        if let Err(error) = dispatch::validate_modern_jsonrpc_shape(&body) {
             return json_response(StatusCode::BAD_REQUEST, error);
         }
-        let missing = match target.pointer("/params/_meta").and_then(Value::as_object) {
+        if let Some(error) = dispatch::initialize_modern_header_mismatch(&body, Some(&routing)) {
+            return json_response(StatusCode::BAD_REQUEST, error);
+        }
+        let missing = match body.pointer("/params/_meta").and_then(Value::as_object) {
             None => vec!["_meta"],
             Some(meta) => dispatch::REQUIRED_META
                 .into_iter()
@@ -1777,20 +1771,24 @@ mod tests {
         assert_eq!(error["error"]["code"], -32600);
         assert_eq!(error["id"], Value::Null);
 
-        // Multi-item batch with valid IDs keeps null id on whole-batch routing errors,
-        // and malformed JSON-RPC metadata fails with -32600 before missing-envelope -32602.
+        // Envelope-free arrays (including notification-only arrays) always
+        // classify as legacy per SDK 2.0.0 `classifyBatch`, so a sessionless
+        // notification-only array with a modern version header returns HTTP 400 / -32000
+        // rather than HTTP 202.
+        let notif_batch = json!([{"jsonrpc":"2.0","method":"notifications/cancelled"}]);
+        let mut modern_version_only = post_headers();
+        modern_version_only.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let response = post(&shared, modern_version_only.clone(), &notif_batch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32000);
+
         let multi = json!([
             {"jsonrpc":"2.0","id":7,"method":"tools/list"},
             {"jsonrpc":"2.0","id":9,"method":"tools/list"}
         ]);
-        let mut dup = post_headers();
-        dup.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
-        dup.append("mcp-protocol-version", "2026-07-28".parse().unwrap());
-        let response = post(&shared, dup, &multi).await;
+        let response = post(&shared, modern_version_only, &multi).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let error = read_json(response).await;
-        assert_eq!(error["error"]["code"], -32020);
-        assert_eq!(error["id"], Value::Null);
+        assert_eq!(read_json(response).await["error"]["code"], -32000);
 
         let bad_meta = json!({
             "jsonrpc":"2.0","id":7,"method":"tools/list",

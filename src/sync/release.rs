@@ -12,7 +12,10 @@ use serde_json::{json, Value};
 
 use super::activation::{with_archive_activation_lock, LockTiming};
 use super::discovery::{check_latest_release, parse_release_suffix, tag_suffix};
-use super::primitives::{atomic_write_json_async, now_iso, now_ms, parse_iso_ms, random_suffix};
+use super::primitives::{
+    atomic_write_json_async, now_iso, now_ms, parse_iso_ms, random_suffix,
+    stage_atomic_write_json_async, StagedJsonFile,
+};
 use super::transport::Transport;
 use super::types::{ReleaseSpec, SyncError, SyncResult, SyncStatus, CACHE_TTL_SECONDS};
 use crate::sync::transport::TransportError;
@@ -71,18 +74,25 @@ fn load_release_meta(spec: &ReleaseSpec) -> Option<CacheMeta> {
     })
 }
 
+fn release_meta_value(meta: &CacheMeta) -> Value {
+    json!({
+        "repo": meta.repo,
+        "branch": meta.branch,
+        "commit_sha": meta.commit_sha,
+        "fetched_at": meta.fetched_at,
+        "files": meta.files,
+    })
+}
+
 async fn save_release_meta(spec: &ReleaseSpec, meta: &CacheMeta) -> Result<(), SyncError> {
-    atomic_write_json_async(
-        release_cache_path(spec),
-        json!({
-            "repo": meta.repo,
-            "branch": meta.branch,
-            "commit_sha": meta.commit_sha,
-            "fetched_at": meta.fetched_at,
-            "files": meta.files,
-        }),
-    )
-    .await
+    atomic_write_json_async(release_cache_path(spec), release_meta_value(meta)).await
+}
+
+async fn stage_release_meta(
+    spec: &ReleaseSpec,
+    meta: &CacheMeta,
+) -> Result<StagedJsonFile, SyncError> {
+    stage_atomic_write_json_async(release_cache_path(spec), release_meta_value(meta)).await
 }
 
 fn cache_is_fresh(cache: &CacheMeta) -> bool {
@@ -190,9 +200,12 @@ pub async fn download_release_asset(
                 missing.join(", ")
             )));
         }
-        std::fs::rename(&tmp, &spec.local_zip)?;
+        // Stage and fsync release metadata BEFORE replacing the live ZIP so
+        // cancellation or sync_all failure leaves the existing ZIP/metadata
+        // pair untouched, then commit both renames synchronously under the
+        // held lease with no intervening `.await` cancellation point.
         // Strip the namespace prefix: data-<vid> → <vid>, datarev-<vid>-rN → <vid>-rN.
-        save_release_meta(
+        let staged_meta = stage_release_meta(
             spec,
             &CacheMeta {
                 repo: spec.repo_slug(),
@@ -203,6 +216,14 @@ pub async fn download_release_asset(
             },
         )
         .await?;
+        std::fs::rename(&tmp, &spec.local_zip)?;
+        if let Err(err) = staged_meta.commit() {
+            // Never leave an older release_meta.json authoritative next to the
+            // newly published ZIP (which would let a subsequent fresh-cache
+            // check pair the new ZIP with the previous generation SHA).
+            let _ = std::fs::remove_file(release_cache_path(spec));
+            return Err(err);
+        }
         Ok(())
     }
     .await;

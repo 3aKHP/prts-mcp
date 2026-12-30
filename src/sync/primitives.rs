@@ -64,6 +64,35 @@ pub fn atomic_write_json(path: &Path, data: &Value) -> Result<(), SyncError> {
     Ok(())
 }
 
+/// Staged, `sync_all()`-flushed JSON temp file ready for a synchronous atomic
+/// rename on the caller's task under a held publication lease. Dropping without
+/// calling [`commit`] removes the temporary file automatically.
+pub(crate) struct StagedJsonFile {
+    tmp: Option<PathBuf>,
+    dest: PathBuf,
+}
+
+impl StagedJsonFile {
+    pub(crate) fn commit(mut self) -> Result<(), SyncError> {
+        let Some(tmp) = self.tmp.take() else {
+            return Ok(());
+        };
+        if let Err(err) = std::fs::rename(&tmp, &self.dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(SyncError::Io(err));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedJsonFile {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.tmp.take() {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
 enum AsyncStageState {
     Pending,
     Ready(PathBuf),
@@ -89,13 +118,14 @@ impl Drop for AsyncStageGuard {
     }
 }
 
-/// Async wrapper keeping synchronous temp-file write + `file.sync_all()` off
-/// Tokio worker threads while performing the final atomic rename synchronously
-/// on the caller's task. If the future is cancelled/dropped before awaiting
-/// completes, the caller's lease may drop without any detached worker ever
-/// renaming a stale file over a newer publication, and the staged temp file is
-/// cleaned up automatically.
-pub(crate) async fn atomic_write_json_async(path: PathBuf, data: Value) -> Result<(), SyncError> {
+async fn stage_atomic_write_json_async_with_hook<F>(
+    path: PathBuf,
+    data: Value,
+    after_stage: F,
+) -> Result<StagedJsonFile, SyncError>
+where
+    F: FnOnce() + Send + 'static,
+{
     let state = std::sync::Arc::new(std::sync::Mutex::new(AsyncStageState::Pending));
     let mut guard = AsyncStageGuard {
         state: std::sync::Arc::clone(&state),
@@ -105,6 +135,7 @@ pub(crate) async fn atomic_write_json_async(path: PathBuf, data: Value) -> Resul
     let worker_state = std::sync::Arc::clone(&state);
     let tmp = tokio::task::spawn_blocking(move || {
         let tmp = stage_atomic_write_json(&stage_path, &data)?;
+        after_stage();
         let mut s = worker_state.lock().expect("async stage lock");
         match *s {
             AsyncStageState::Cancelled => {
@@ -121,14 +152,32 @@ pub(crate) async fn atomic_write_json_async(path: PathBuf, data: Value) -> Resul
     .await
     .map_err(|e| SyncError::message(format!("atomic_write_json worker failed: {e}")))??;
 
-    // Disarm cleanup guard and perform the final atomic rename on the caller's
-    // task while any caller-held publication lease is still alive.
+    // Transfer ownership of the staged file to StagedJsonFile so the caller
+    // can commit synchronously under its publication lease (or drop cleanly).
     guard.disarmed = true;
-    if let Err(err) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(SyncError::Io(err));
-    }
-    Ok(())
+    Ok(StagedJsonFile {
+        tmp: Some(tmp),
+        dest: path,
+    })
+}
+
+/// Stage and `sync_all()` a JSON payload on Tokio's blocking pool without
+/// touching the destination path yet.
+pub(crate) async fn stage_atomic_write_json_async(
+    path: PathBuf,
+    data: Value,
+) -> Result<StagedJsonFile, SyncError> {
+    stage_atomic_write_json_async_with_hook(path, data, || {}).await
+}
+
+/// Async wrapper keeping synchronous temp-file write + `file.sync_all()` off
+/// Tokio worker threads while performing the final atomic rename synchronously
+/// on the caller's task. If the future is cancelled/dropped before awaiting
+/// completes, the caller's lease may drop without any detached worker ever
+/// renaming a stale file over a newer publication, and the staged temp file is
+/// cleaned up automatically.
+pub(crate) async fn atomic_write_json_async(path: PathBuf, data: Value) -> Result<(), SyncError> {
+    stage_atomic_write_json_async(path, data).await?.commit()
 }
 
 /// Delete non-kept entries older than the retention window (best-effort).
@@ -347,26 +396,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn atomic_write_json_async_abort_does_not_overwrite_newer_publication() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn atomic_write_json_async_abort_in_flight_does_not_overwrite_newer_publication() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
         let dir = std::env::temp_dir().join(format!("prts-atomic-abort-{}", uuid_nodash()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("meta.json");
-        std::fs::write(&path, r#"{"gen":"newer"}"#).unwrap();
+        std::fs::write(&path, r#"{"gen":"initial"}"#).unwrap();
 
-        let handle = tokio::spawn(atomic_write_json_async(
-            path.clone(),
-            serde_json::json!({"gen": "stale"}),
-        ));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let target_path = path.clone();
+        let handle = tokio::spawn(async move {
+            let staged = stage_atomic_write_json_async_with_hook(
+                target_path,
+                serde_json::json!({"gen": "stale"}),
+                move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    // Signal after the hook returns; the cancellation cleanup
+                    // runs immediately on the same blocking worker thread.
+                    let _ = done_tx.send(());
+                },
+            )
+            .await?;
+            staged.commit()
+        });
+
+        // Wait until the blocking worker has actually created and flushed the temp file.
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("staging worker should start");
+
+        // Abort the async task (simulating lease release) while the worker is still in flight.
         handle.abort();
         let _ = handle.await;
-        // Wait briefly for any in-flight blocking worker to finish staging and
-        // clean up its cancelled temporary file.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // A newer publisher now publishes its authoritative metadata.
+        atomic_write_json(&path, &serde_json::json!({"gen": "newer"})).unwrap();
+
+        // Release the detached worker and wait for it to finish cleaning up.
+        let _ = release_tx.send(());
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("detached worker should observe release");
+        // Poll briefly until the detached worker deletes its cancelled temp file.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::fs::read_dir(&dir).unwrap().count() > 1 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            r#"{"gen":"newer"}"#,
+            serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+            serde_json::json!({"gen": "newer"}),
             "aborted async write must never rename stale content over newer publication"
         );
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
