@@ -154,6 +154,35 @@ fn tools_list_result(tools: &[ToolEntry]) -> Value {
     json!({ "tools": declarations })
 }
 
+fn handle_tools_list(
+    id: Value,
+    params: Option<&Value>,
+    tools: &[ToolEntry],
+    modern: bool,
+) -> Dispatched {
+    if params
+        .and_then(|p| p.get("cursor"))
+        .is_some_and(|c| !c.is_string())
+    {
+        return Dispatched {
+            outcome: WireOutcome::Response(jsonrpc::error(id, -32603, "Invalid params", None)),
+            status_hint: StatusHint::Ok,
+        };
+    }
+    let result = tools_list_result(tools);
+    Dispatched {
+        outcome: WireOutcome::Response(jsonrpc::response(
+            id,
+            if modern {
+                modernize_result(result, true)
+            } else {
+                result
+            },
+        )),
+        status_hint: StatusHint::Ok,
+    }
+}
+
 /// Modern-era responses carry stateless metadata (wire: modern-flow +
 /// stdio-modern transcripts): `resultType: "complete"` always; tools/list and
 /// discover additionally carry `ttlMs`/`cacheScope`; `_meta.serverInfo`
@@ -216,10 +245,36 @@ async fn handle_tools_call(
             );
         }
     };
+    // Legacy 2025-11-25 `TaskAugmentedRequestParamsSchema` validates optional
+    // `params.task` (`{ ttl?: number }`); modern 2026-07-28 deleted `task`.
+    if !modern {
+        if let Some(task) = params.get("task") {
+            let Some(obj) = task.as_object() else {
+                return invalid(
+                    id,
+                    invalid_tools_call_issue(
+                        "object",
+                        &["params", "task"],
+                        js_received(Some(task)),
+                    ),
+                );
+            };
+            if let Some(ttl) = obj.get("ttl").filter(|v| !v.is_number()) {
+                return invalid(
+                    id,
+                    invalid_tools_call_issue(
+                        "number",
+                        &["params", "task", "ttl"],
+                        js_received(Some(ttl)),
+                    ),
+                );
+            }
+        }
+    }
     // SDK 2.0.0 `_invokeInputRequiredCapableHandler`: reject non-string
     // `params.requestState` with `-32602` (`data.reason: "invalid_request_state"`)
-    // before resolving or executing the tool.
-    if modern && params.get("requestState").is_some_and(|v| !v.is_string()) {
+    // in both protocol eras before resolving or executing the tool.
+    if params.get("requestState").is_some_and(|v| !v.is_string()) {
         return respond(jsonrpc::error(
             id,
             -32602,
@@ -320,10 +375,7 @@ async fn handle_legacy_message(
                 status_hint: StatusHint::Ok,
             }
         }
-        "tools/list" => Dispatched {
-            outcome: WireOutcome::Response(jsonrpc::response(id, tools_list_result(tools))),
-            status_hint: StatusHint::Ok,
-        },
+        "tools/list" => handle_tools_list(id, params, tools, false),
         "tools/call" => handle_tools_call(id, params, channel, app, tools, false).await,
         _ => Dispatched {
             outcome: WireOutcome::Response(jsonrpc::error(id, -32601, "Method not found", None)),
@@ -557,29 +609,7 @@ async fn handle_modern_message(
             outcome: WireOutcome::Response(jsonrpc::error(id, -32601, "Method not found", None)),
             status_hint: StatusHint::NotFound,
         },
-        "tools/list" => {
-            if params
-                .and_then(|p| p.get("cursor"))
-                .is_some_and(|c| !c.is_string())
-            {
-                return Dispatched {
-                    outcome: WireOutcome::Response(jsonrpc::error(
-                        id,
-                        -32603,
-                        "Invalid params",
-                        None,
-                    )),
-                    status_hint: StatusHint::Ok,
-                };
-            }
-            Dispatched {
-                outcome: WireOutcome::Response(jsonrpc::response(
-                    id,
-                    modernize_result(tools_list_result(tools), true),
-                )),
-                status_hint: StatusHint::Ok,
-            }
-        }
+        "tools/list" => handle_tools_list(id, params, tools, true),
         "tools/call" => handle_tools_call(id, params, channel, app, tools, true).await,
         _ => Dispatched {
             outcome: WireOutcome::Response(jsonrpc::error(id, -32601, "Method not found", None)),
@@ -1711,6 +1741,62 @@ mod tests {
         });
         let err = handle_stdio_message(
             &mut opening_listen_state,
+            &bad_cursor_list,
+            OutputChannel::Content,
+            &app,
+            &tools,
+        )
+        .await
+        .unwrap();
+        assert_eq!(err["error"]["code"], -32603);
+
+        // Legacy-pinned stdio also enforces `requestState` (-32602), legacy
+        // `params.task` (-32602), and `tools/list` `cursor` (-32603) even when
+        // messages carry modern `_meta` without `clientInfo`.
+        let mut legacy_state = ConnectionState {
+            legacy_initialized: true,
+            legacy_pinned: true,
+            ..ConnectionState::default()
+        };
+        let err = handle_stdio_message(
+            &mut legacy_state,
+            &bad_state_call,
+            OutputChannel::Content,
+            &app,
+            &tools,
+        )
+        .await
+        .unwrap();
+        assert_eq!(err["error"]["code"], -32602);
+        assert_eq!(err["error"]["data"]["reason"], "invalid_request_state");
+
+        let bad_task_call = json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "_meta": {
+                    ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+                    ENVELOPE_CLIENT_CAPABILITIES: {}
+                },
+                "name": "test",
+                "arguments": {},
+                "task": { "ttl": "5" }
+            }
+        });
+        let err = handle_stdio_message(
+            &mut legacy_state,
+            &bad_task_call,
+            OutputChannel::Content,
+            &app,
+            &tools,
+        )
+        .await
+        .unwrap();
+        assert_eq!(err["error"]["code"], -32602);
+
+        let err = handle_stdio_message(
+            &mut legacy_state,
             &bad_cursor_list,
             OutputChannel::Content,
             &app,
