@@ -316,6 +316,15 @@ fn header_mismatch(message: &Value, header: &str, body: String) -> Value {
 }
 
 /// SDK 2.0.0 `classifyRequestBody`: an `initialize` request without a valid
+/// modern envelope claim (valid `_meta` naming revision >= 2026-07-28) is
+/// classified as a legacy handshake rather than a modern request.
+pub(super) fn is_legacy_initialize_request(message: &Value) -> bool {
+    !jsonrpc::is_notification(message)
+        && jsonrpc::method_of(message) == Some("initialize")
+        && !matches!(validate_modern_envelope(message), Ok(v) if v >= MODERN_PROTOCOL_VERSION)
+}
+
+/// SDK 2.0.0 `classifyRequestBody`: an `initialize` request without a valid
 /// modern envelope claim is classified as a legacy handshake; if sent with a
 /// modern `MCP-Protocol-Version` header, return `-32020` naming that version
 /// regardless of `Mcp-Method`.
@@ -323,12 +332,7 @@ pub(super) fn initialize_modern_header_mismatch(
     message: &Value,
     headers: Option<&ModernHeaders<'_>>,
 ) -> Option<Value> {
-    if jsonrpc::is_notification(message) || jsonrpc::method_of(message) != Some("initialize") {
-        return None;
-    }
-    let has_valid_modern_claim =
-        matches!(validate_modern_envelope(message), Ok(v) if v >= MODERN_PROTOCOL_VERSION);
-    if has_valid_modern_claim {
+    if !is_legacy_initialize_request(message) {
         return None;
     }
     let header_version = headers
@@ -505,11 +509,7 @@ pub async fn handle_stdio_message(
     // claim) is rejected with `-32022` (Unsupported protocol version), matching
     // SDK 2.0.0's pinned-connection handling even when `_meta` carries a
     // non-modern or incomplete claim.
-    if state.modern_established
-        && !jsonrpc::is_notification(message)
-        && jsonrpc::method_of(message) == Some("initialize")
-        && !matches!(validate_modern_envelope(message), Ok(v) if v >= MODERN_PROTOCOL_VERSION)
-    {
+    if state.modern_established && is_legacy_initialize_request(message) {
         let requested = message
             .get("params")
             .and_then(|p| p.get("protocolVersion"))
@@ -521,6 +521,23 @@ pub async fn handle_stdio_message(
     // stays pinned to the legacy codec and must not apply modern-only envelope
     // validation to subsequent messages carrying `_meta` protocol claims.
     if !state.legacy_initialized && jsonrpc::has_modern_envelope(message) {
+        // On an already pinned modern stdio connection, SDK 2.0.0 resolves the
+        // method before validating optional `_meta` fields so unsupported
+        // methods (such as `ping`) still return `-32601` instead of `-32602`.
+        if state.modern_established
+            && !jsonrpc::is_notification(message)
+            && !matches!(
+                jsonrpc::method_of(message),
+                Some("server/discover" | "tools/list" | "tools/call")
+            )
+        {
+            return Some(jsonrpc::error(
+                jsonrpc::request_id(message),
+                -32601,
+                "Method not found",
+                None,
+            ));
+        }
         if let Err(error) = validate_modern_request(message, None) {
             return (!jsonrpc::is_notification(message)).then_some(error);
         }
@@ -1014,5 +1031,18 @@ mod tests {
             reply["error"]["data"],
             json!({ "supported": [MODERN_PROTOCOL_VERSION], "requested": "2025-03-26" })
         );
+
+        // On a pinned modern stdio connection, unsupported methods (`ping`)
+        // resolve to `-32601` before optional `_meta` field validation (`logLevel`).
+        let mut ping = request(json!({
+            ENVELOPE_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+            ENVELOPE_CLIENT_CAPABILITIES: {},
+            "io.modelcontextprotocol/logLevel": "warn"
+        }));
+        ping["method"] = json!("ping");
+        let reply = handle_stdio_message(&mut state, &ping, OutputChannel::Content, &app, &[])
+            .await
+            .unwrap();
+        assert_eq!(reply["error"]["code"], -32601);
     }
 }

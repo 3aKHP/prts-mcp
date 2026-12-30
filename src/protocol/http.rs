@@ -827,7 +827,31 @@ async fn handle_post(
         return handle_legacy_post(shared, body, session_header, query, headers).await;
     }
 
-    let any_envelope = jsonrpc::has_modern_envelope(&body);
+    // SDK 2.0.0 `classifyRequestBody`: an `initialize` request without a valid
+    // modern envelope claim is a legacy handshake even when `params._meta`
+    // carries a legacy/non-modern protocolVersion key. Reject modern
+    // `MCP-Protocol-Version` headers with `-32020`, and otherwise route to
+    // `handle_legacy_post`.
+    let any_envelope = if dispatch::is_legacy_initialize_request(&body) {
+        if let Err(error) = dispatch::validate_modern_jsonrpc_shape(&body) {
+            return json_response(StatusCode::BAD_REQUEST, error);
+        }
+        if let Some(version) = single_valid_modern_version(&headers) {
+            let version_only = dispatch::ModernHeaders {
+                version: Some(version),
+                method: None,
+                name: None,
+            };
+            if let Some(error) =
+                dispatch::initialize_modern_header_mismatch(&body, Some(&version_only))
+            {
+                return json_response(StatusCode::BAD_REQUEST, error);
+            }
+        }
+        false
+    } else {
+        jsonrpc::has_modern_envelope(&body)
+    };
     let routing = match modern_routing_headers(&headers, any_envelope) {
         Ok(Some(routing)) => routing,
         Ok(None) => return handle_legacy_post(shared, body, session_header, query, headers).await,
@@ -2184,6 +2208,22 @@ mod tests {
             assert_eq!(read_json(response).await["error"]["code"], -32600);
         }
         assert_eq!(shared.sessions.observations().await.len(), before);
+        let mut headers = post_headers();
+        headers.insert("mcp-protocol-version", "2025-03-26".parse().unwrap());
+        let init_with_legacy_meta = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2025-03-26"
+                }
+            }
+        });
+        let response = post(&shared, headers, &init_with_legacy_meta).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().contains_key("mcp-session-id"));
     }
 
     #[tokio::test]
