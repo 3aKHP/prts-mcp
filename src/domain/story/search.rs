@@ -199,6 +199,19 @@ pub(crate) fn story_search_index_with_datasets(
             });
             if let Some(index) = hit {
                 guard.record_lineage(snapshot_lineage);
+                drop(guard);
+                // Release any redundant checkpoint in this generation for the
+                // same archive now that the process-global index is published
+                // (e.g., finished by another DataState). Preserve checkpoints
+                // belonging to a different archive identity.
+                if let (Some(ds), Some(key)) = (datasets, identity.as_deref()) {
+                    if let Some(slot) = ds.get_state::<PartialStoryIndexSlot>(PARTIAL_SLOT) {
+                        let mut partial = slot.lock().expect("partial story index lock");
+                        if partial.as_ref().is_some_and(|entry| entry.identity == key) {
+                            *partial = None;
+                        }
+                    }
+                }
                 crate::diagnostics::record_hit(SLOT);
                 crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
                 return Ok(index);
@@ -1450,6 +1463,23 @@ mod tests {
         assert!(
             slot.lock().unwrap().is_none(),
             "stale partial checkpoint must be cleared when a different archive fails catalog load"
+        );
+
+        // If another DataState publishes archive A into the shared index while
+        // `datasets` still holds a partial checkpoint for A, a subsequent cache
+        // hit from `datasets` must release that redundant checkpoint.
+        let other = Datasets::new();
+        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&other)).unwrap();
+        let identity_a = store_a.opened_identity().unwrap().expect("identity a");
+        *slot.lock().unwrap() = Some(PartialStoryIndex {
+            identity: identity_a,
+            manifest: Vec::new(),
+            completed: std::collections::BTreeMap::new(),
+        });
+        let _ = story_search_index_with_datasets(&zip_a, &store_a, Some(&datasets)).unwrap();
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "shared cache hit must release redundant same-archive partial checkpoint"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

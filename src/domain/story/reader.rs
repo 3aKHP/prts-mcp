@@ -708,47 +708,11 @@ pub(crate) fn read_story_for_index(
     store: &ZipStore,
     story_key: &str,
 ) -> Result<Option<StoryChapter>, StoryReadError> {
-    let inner_path = story_zip_path(story_key);
-    match store.exists(&inner_path) {
-        Ok(false) => return Ok(None),
-        Err(err) if is_skippable_story_chapter_error(&err) => return Ok(None),
-        Err(err) => return Err(StoryReadError::from_store(err)),
-        Ok(true) => {}
+    match read_story_checked(store, story_key, true) {
+        Ok(chapter) => Ok(chapter),
+        Err(err) if is_skippable_story_chapter_error(&err) => Ok(None),
+        Err(err) => Err(StoryReadError::from_store(err)),
     }
-    let raw = match store.read_json(&inner_path) {
-        Ok(raw) => raw,
-        Err(err) if is_skippable_story_chapter_error(&err) => return Ok(None),
-        Err(err) => return Err(StoryReadError::from_store(err)),
-    };
-    let lines = parse_story_list(raw.get("storyList").unwrap_or(&Value::Null), true);
-    Ok(Some(StoryChapter {
-        story_key: story_key.to_string(),
-        story_code: raw
-            .get("storyCode")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        story_name: raw
-            .get("storyName")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        avg_tag: raw
-            .get("avgTag")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        event_name: raw
-            .get("eventName")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        story_info: raw
-            .get("storyInfo")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        lines,
-    }))
 }
 
 fn read_story_checked(

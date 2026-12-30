@@ -248,6 +248,19 @@ impl Datasets {
         value
     }
 
+    /// Look up existing internal state without allocating a slot on steady-state hits.
+    pub(crate) fn get_state<T: Send + Sync + 'static>(&self, name: &str) -> Option<Arc<T>> {
+        let slot = {
+            let slots = self.slots.lock().expect("datasets lock");
+            slots.get(name).cloned()
+        }?;
+        let state = slot.state.lock().expect("dataset slot lock");
+        state
+            .value
+            .as_ref()
+            .and_then(|hit| Arc::clone(hit).downcast::<T>().ok())
+    }
+
     /// Lock-free readiness check: true iff `name` already has a published
     /// cache entry in this generation, unaffected by concurrent cache-hit
     /// contention on the slot mutex.
