@@ -1,7 +1,5 @@
 //! Artwork metadata publication and compatibility exports for readers.
-use super::primitives::{
-    atomic_write_json, atomic_write_json_async, atomic_write_json_existing_dir,
-};
+use super::primitives::atomic_write_json;
 use super::types::SyncError;
 pub use crate::contracts::images::{
     parse_index, ArtworkEntry, ImagesIndex, VariantMeta, SCHEMA_VERSION, VARIANT_ORDER,
@@ -14,14 +12,6 @@ pub const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub fn save_meta(root: &Path, meta: &Value) -> Result<(), SyncError> {
     atomic_write_json(&meta_path(root), meta)
-}
-
-pub(crate) async fn save_meta_async(root: &Path, meta: Value) -> Result<(), SyncError> {
-    atomic_write_json_async(meta_path(root), meta).await
-}
-
-pub(crate) fn save_meta_existing_dir(root: &Path, meta: &Value) -> Result<(), SyncError> {
-    atomic_write_json_existing_dir(&meta_path(root), meta)
 }
 
 /// `versionHash`: sha256(version) hex, first 16 chars.

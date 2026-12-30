@@ -18,8 +18,8 @@ use serde_json::Value;
 use super::activation::safe_extract_zip;
 use super::discovery::{asset_url_with_mirrors, list_releases, list_releases_paginated};
 use super::images_meta::{
-    active_generation, generation_meta, load_meta, parse_index, version_hash, ImagesIndex,
-    IMAGES_META,
+    active_generation, generation_meta, load_meta, parse_index, save_meta, version_hash,
+    ImagesIndex, IMAGES_META,
 };
 use super::primitives::{prune_old_trees, random_suffix};
 use super::transport::Transport;
@@ -423,38 +423,22 @@ async fn sync_images_locked(
     }
 
     // --- Rebuild a new generation ---------------------------------------
-    // RAII directory guard owns `staging` from creation and transfers cleanly
-    // to `activated` across the synchronous rename so cancellation, runtime
-    // shutdown, or failure cleans up the unpublished generation without leaks.
     let generation = format!("{}-{}", version_hash(&current_version), random_suffix());
     let staging = rel_dir.join(format!(".{generation}.tmp"));
     let activated = rel_dir.join(&generation);
-    let mut unpublished_guard = super::primitives::UnpublishedDirGuard::new(Some(staging.clone()));
+    let mut staging_exists = false;
     let result = async {
-        // Coordinate staging directory creation and optional prior-generation
-        // copy under the guard lock so cancellation cannot race with an
-        // in-flight worker recreating `staging` after Drop cleanup.
-        let prior_copy = if baseline_unchanged {
+        tokio::fs::create_dir_all(&staging).await?;
+        staging_exists = true;
+
+        if baseline_unchanged {
             let Some(prior) = gen_dir.as_ref() else {
                 unreachable!("baseline_unchanged implies a prior generation");
             };
-            Some(prior.clone())
+            copy_tree(prior, &staging).await?;
+            let _ = tokio::fs::remove_file(staging.join(INDEX_FILE)).await;
+            let _ = tokio::fs::remove_file(staging.join(IMAGES_META)).await;
         } else {
-            None
-        };
-        unpublished_guard
-            .with_dir_blocking(move |dir, cancel| {
-                std::fs::create_dir_all(dir)?;
-                if let Some(prior) = prior_copy {
-                    copy_tree_sync(&prior, dir, cancel)?;
-                    let _ = std::fs::remove_file(dir.join(INDEX_FILE));
-                    let _ = std::fs::remove_file(dir.join(IMAGES_META));
-                }
-                Ok(())
-            })
-            .await?;
-
-        if !baseline_unchanged {
             let baseline_tag = format!("{BASELINE_PREFIX}{baseline_version}");
             for shard_key in shard_keys {
                 let Some(shard_file) = index.shards.get(shard_key) else {
@@ -506,36 +490,21 @@ async fn sync_images_locked(
             .await
             .map_err(SyncError::Message)?;
 
-        // Authoritative index.json bytes + generation meta, serialized under
-        // `unpublished_guard`'s slot lock so aborted cleanup cannot race with
-        // final staging writes and fail with DirectoryNotEmpty.
+        // Authoritative index.json bytes + generation meta.
+        tokio::fs::write(staging.join(INDEX_FILE), &index_bytes).await?;
         let gen_meta = generation_meta(&baseline_version, &current_version, shard_keys);
-        let gen_meta_for_stage = gen_meta.clone();
-        unpublished_guard
-            .with_dir_blocking(move |dir, cancel| {
-                if cancel.is_cancelled() {
-                    return Err(SyncError::message("staging cancelled"));
-                }
-                std::fs::write(dir.join(INDEX_FILE), &index_bytes)?;
-                if cancel.is_cancelled() {
-                    return Err(SyncError::message("staging cancelled"));
-                }
-                super::images_meta::save_meta_existing_dir(dir, &gen_meta_for_stage)
-            })
-            .await?;
+        save_meta(&staging, &gen_meta)?;
 
-        // Atomic activation: synchronous rename on the same directory leaves
-        // no cancellable gap while transferring cleanup ownership to `activated`.
+        // Atomic activation.
         let _ = tokio::fs::remove_dir_all(&activated).await;
-        std::fs::rename(&staging, &activated)?;
-        unpublished_guard.replace(activated.clone());
+        tokio::fs::rename(&staging, &activated).await?;
+        staging_exists = false;
 
         // Top-level meta points at the active generation.
         let mut top_meta = gen_meta;
         top_meta["generation_root"] =
             Value::String(pathdiff_rel(image_dir, &activated).unwrap_or_else(|| ".".to_string()));
-        super::images_meta::save_meta_async(image_dir, top_meta).await?;
-        unpublished_guard.disarm();
+        save_meta(image_dir, &top_meta)?;
 
         // pruneGenerations: keep the active tree, 24h retention, skip hidden.
         prune_old_trees(
@@ -556,7 +525,9 @@ async fn sync_images_locked(
     match result {
         Ok(r) => r,
         Err(err) => {
-            unpublished_guard.cleanup_now().await;
+            if staging_exists {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+            }
             offline_or_no_data(image_dir, &err.to_string())
         }
     }
@@ -594,37 +565,19 @@ fn pathdiff_rel_impl(from: &Path, to: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// `cp(src, dst, {recursive: true})` — full-tree synchronous copy of the prior
-/// generation into staging inside a guard-coordinated `spawn_blocking` step,
-/// checking cooperative cancellation (both guard Drop and `Control::cancel`)
-/// between every entry.
-fn copy_tree_sync(
-    src: &Path,
-    dst: &Path,
-    cancel: &super::primitives::StagingCancel,
-) -> std::io::Result<()> {
-    if cancel.is_cancelled() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "staging cancelled",
-        ));
-    }
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        if cancel.is_cancelled() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "staging cancelled",
-            ));
-        }
-        let entry = entry?;
-        let file_type = entry.file_type()?;
+/// `cp(src, dst, {recursive: true})` — full-tree copy of the prior
+/// generation into staging (fast path). Async recursion is boxed per level.
+async fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    tokio::fs::create_dir_all(dst).await?;
+    let mut entries = tokio::fs::read_dir(src).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let file_type = entry.file_type().await?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if file_type.is_dir() {
-            copy_tree_sync(&from, &to, cancel)?;
+            Box::pin(copy_tree(&from, &to)).await?;
         } else {
-            std::fs::copy(&from, &to)?;
+            tokio::fs::copy(&from, &to).await?;
         }
     }
     Ok(())

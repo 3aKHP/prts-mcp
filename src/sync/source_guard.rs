@@ -12,22 +12,6 @@ use std::{
 
 const LOCK: &str = ".prts-data-source.lock";
 
-fn marker_temp(name: &str) -> bool {
-    // atomic_write_json always prepends a leading dot to the target basename
-    // (`.prts-data-source.json` -> `..prts-data-source.json.<uuidv4>.tmp`).
-    name.strip_prefix('.')
-        .and_then(|rest| rest.strip_prefix(MARKER))
-        .and_then(|suffix| suffix.strip_prefix('.')?.strip_suffix(".tmp"))
-        .is_some_and(|id| {
-            // Only the lowercase, unhyphenated UUIDv4s used by atomic_write_json.
-            let bytes = id.as_bytes();
-            bytes.len() == 32
-                && bytes[12] == b'4'
-                && matches!(bytes[16], b'8' | b'9' | b'a' | b'b')
-                && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
-}
-
 /// Bind empty custom-source directories; never adopt existing unmarked data.
 /// Default-source legacy volumes remain byte-for-byte unchanged.
 pub fn ensure(root: &Path, source: &DataSource) -> Result<(), String> {
@@ -50,30 +34,12 @@ pub fn ensure(root: &Path, source: &DataSource) -> Result<(), String> {
         if check_marker(root, source)? {
             return Ok(());
         }
-        let mut stale_markers = Vec::new();
         for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry.file_name();
-            if name == LOCK {
-                continue;
-            }
-            if name.to_str().is_some_and(marker_temp)
-                && entry.file_type().map_err(|e| e.to_string())?.is_file()
-            {
-                stale_markers.push(entry.path());
-                continue;
-            }
-            return Err(
-                "custom source requires an empty directory or a matching source marker".into(),
-            );
-        }
-        // Never delete files in a directory we refused to adopt; fail adoption
-        // if a recognized stale temp marker cannot be removed.
-        for path in stale_markers {
-            if let Err(err) = fs::remove_file(&path) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    return Err(format!("failed to remove stale source marker: {err}"));
-                }
+            if entry.file_name() != LOCK {
+                return Err(
+                    "custom source requires an empty directory or a matching source marker".into(),
+                );
             }
         }
         atomic_write_json(
@@ -176,80 +142,6 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
-    #[test]
-    fn recovers_from_interrupted_marker_write_only_in_empty_directory() {
-        let dir = Temp::new();
-        let root = dir.path();
-        let source = DataSource::parse(Some("a/data")).unwrap();
-        let temps = [0, 1].map(|_| {
-            let id = uuid::Uuid::new_v4().simple();
-            let path = root.join(format!(".{MARKER}.{id}.tmp"));
-            fs::write(&path, b"{").unwrap();
-            path
-        });
-        let other = root.join("other.tmp");
-        fs::write(&other, b"data").unwrap();
-        assert!(ensure(root, &source).is_err());
-        fs::remove_file(other).unwrap();
-        let subdir = root.join(format!(".{MARKER}.{}.tmp", uuid::Uuid::new_v4().simple()));
-        fs::create_dir(&subdir).unwrap();
-        assert!(ensure(root, &source).is_err());
-        fs::remove_dir(subdir).unwrap();
-        fs::write(root.join(MARKER), b"{").unwrap();
-        assert!(ensure(root, &source).is_err());
-        fs::remove_file(root.join(MARKER)).unwrap();
-        assert!(temps.iter().all(|path| path.is_file()));
-        ensure(root, &source).unwrap();
-        verify(root, &source).unwrap();
-        assert!(temps.iter().all(|path| !path.exists()));
-        assert!(root.join(LOCK).is_file());
-        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn non_v4_marker_temps_block_adoption_and_are_preserved() {
-        let dir = Temp::new();
-        let root = dir.path();
-        let source = DataSource::parse(Some("a/data")).unwrap();
-        for name in [
-            "..prts-data-source.json.00000000000000000000000000000000.tmp",
-            "..prts-data-source.json.00000000000010008000000000000000.tmp",
-            "..prts-data-source.json.0000000000004000c000000000000000.tmp",
-            ".prts-data-source.json.00000000000040008000000000000000.tmp",
-            ".prts-data-source.json.0000000000004000A000000000000000.tmp",
-        ] {
-            let path = root.join(name);
-            fs::write(&path, b"keep").unwrap();
-            assert!(ensure(root, &source).is_err(), "{name}");
-            assert!(!root.join(MARKER).exists());
-            assert_eq!(fs::read(&path).unwrap(), b"keep");
-            fs::remove_file(path).unwrap();
-        }
-    }
-
-    #[test]
-    fn marker_lookalikes_prevent_unmarked_directory_adoption() {
-        let dir = Temp::new();
-        let root = dir.path();
-        let source = DataSource::parse(Some("a/data")).unwrap();
-        for id in [
-            "backup".to_owned(),
-            "a".repeat(31),
-            "a".repeat(33),
-            "A".repeat(32),
-            "g".repeat(32),
-        ] {
-            for prefix in ["", "."] {
-                let file = root.join(format!("{prefix}{MARKER}.{id}.tmp"));
-                fs::write(&file, b"backup").unwrap();
-                assert!(ensure(root, &source).is_err());
-                assert!(!root.join(MARKER).exists());
-                assert_eq!(fs::read(&file).unwrap(), b"backup");
-                fs::remove_file(file).unwrap();
-            }
-        }
-    }
-
     #[test]
     fn rejects_legacy_and_other_sources_without_modifying_data() {
         let dir = Temp::new();

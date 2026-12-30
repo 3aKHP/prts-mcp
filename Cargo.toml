@@ -31,10 +31,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 
 # JSON: preserve_order keeps object key insertion order (JS semantics) for
-# structuredContent rendering parity. float_roundtrip keeps decimal IDs and
-# progress tokens rounded like JavaScript numbers.
+# structuredContent rendering parity.
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 
 # HTTP client (sync layer uses, P2+).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "stream", "json", "system-proxy"] }

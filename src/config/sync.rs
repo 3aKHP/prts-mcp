@@ -74,37 +74,6 @@ pub fn parse_mirrors(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse `GITHUB_MIRRORS` identically to `parse_mirrors` while also recording
-/// the 1-based positions of nonempty slash-only tokens (such as `"///"`) that
-/// trailing-slash normalization dropped, so strict management validation and
-/// redacted diagnostics report them without maintaining a second mirror list.
-pub(crate) fn parse_mirrors_with_dropped(raw: &str) -> (Vec<String>, Vec<usize>) {
-    let mut mirrors = Vec::new();
-    let mut dropped = Vec::new();
-    for (idx, entry) in raw
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .enumerate()
-    {
-        let stripped = entry.trim_end_matches('/');
-        if stripped.is_empty() {
-            dropped.push(idx + 1);
-        } else {
-            mirrors.push(stripped.to_string());
-        }
-    }
-    (mirrors, dropped)
-}
-
-/// Strict validation of a raw `GITHUB_MIRRORS` string before destructive
-/// trailing-slash normalization: nonempty slash-only entries such as `"///"`
-/// are preserved and rejected instead of silently vanishing.
-pub(crate) fn validate_mirrors_raw(raw: &str) -> Result<(), String> {
-    let (mirrors, dropped) = parse_mirrors_with_dropped(raw);
-    validate_mirrors_with_dropped(&mirrors, &dropped)
-}
-
 pub(crate) fn loopback_http(url: &Url) -> bool {
     url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
@@ -178,11 +147,6 @@ fn describe_rejected_mirror(index: usize, raw: &str) -> String {
             "Ignoring GITHUB_MIRRORS entry #{index}: credentials in mirror URL are not allowed."
         );
     }
-    if raw.contains('\0') {
-        return format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: malformed URL (use https://<domain>[:port][/<prefix>] or loopback http://)."
-        );
-    }
     if !has_explicit_http_authority(raw) {
         return format!(
             "Ignoring GITHUB_MIRRORS entry #{index}: malformed URL (use https://<domain>[:port][/<prefix>] or loopback http://)."
@@ -204,70 +168,17 @@ fn describe_rejected_mirror(index: usize, raw: &str) -> String {
     }
 }
 
-pub(crate) fn supported_mirror(raw: &str) -> bool {
-    !raw.contains('\0')
-        && has_explicit_http_authority(raw)
-        && Url::parse(raw).is_ok_and(|url| is_supported_mirror_url(&url))
-}
-
-pub(crate) fn validate_mirrors_with_dropped(
-    mirrors: &[String],
-    dropped_indices: &[usize],
-) -> Result<(), String> {
-    let mut dropped_pos = 0;
-    let mut mirror_iter = mirrors.iter();
-    let mut raw_idx = 1;
-    loop {
-        if dropped_indices.get(dropped_pos).copied() == Some(raw_idx) {
-            return Err(format!(
-                "GITHUB_MIRRORS 第 {raw_idx} 项不是受支持的镜像地址"
-            ));
-        }
-        let Some(mirror) = mirror_iter.next() else {
-            break;
-        };
-        if !supported_mirror(mirror) {
-            return Err(format!(
-                "GITHUB_MIRRORS 第 {raw_idx} 项不是受支持的镜像地址"
-            ));
-        }
-        raw_idx += 1;
-        while dropped_indices
-            .get(dropped_pos)
-            .is_some_and(|&d| d < raw_idx)
-        {
-            dropped_pos += 1;
-        }
-    }
-    if let Some(&d) = dropped_indices.get(dropped_pos) {
-        return Err(format!("GITHUB_MIRRORS 第 {d} 项不是受支持的镜像地址"));
-    }
-    Ok(())
-}
-
-pub(crate) fn filter_supported_mirrors_with_dropped(
-    mirrors: Vec<String>,
-    dropped_indices: &[usize],
-) -> (Vec<String>, Vec<String>) {
+pub(crate) fn filter_supported_mirrors(mirrors: Vec<String>) -> (Vec<String>, Vec<String>) {
     let mut accepted = Vec::with_capacity(mirrors.len());
     let mut warnings = Vec::new();
-    let mut dropped_pos = 0;
-    let mut raw_idx = 1;
-    for mirror in mirrors {
-        while dropped_indices.get(dropped_pos).copied() == Some(raw_idx) {
-            warnings.push(describe_rejected_mirror(raw_idx, "///"));
-            dropped_pos += 1;
-            raw_idx += 1;
-        }
-        if supported_mirror(&mirror) {
+    for (idx, mirror) in mirrors.into_iter().enumerate() {
+        if has_explicit_http_authority(&mirror)
+            && Url::parse(&mirror).is_ok_and(|url| is_supported_mirror_url(&url))
+        {
             accepted.push(mirror);
         } else {
-            warnings.push(describe_rejected_mirror(raw_idx, &mirror));
+            warnings.push(describe_rejected_mirror(idx + 1, &mirror));
         }
-        raw_idx += 1;
-    }
-    for &idx in &dropped_indices[dropped_pos..] {
-        warnings.push(describe_rejected_mirror(idx, "///"));
     }
     (accepted, warnings)
 }
