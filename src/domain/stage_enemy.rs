@@ -353,6 +353,16 @@ pub(crate) fn enemy_appearances_use_sqlite_index(view: &DataView) -> bool {
     })
 }
 
+/// True when `get_enemy_appearances` will perform a fast indexed/cached lookup
+/// (either SQLite index or already-populated JSON generation cache) rather than
+/// a cold level-file scan.
+pub(crate) fn enemy_appearances_use_fast_slot(view: &DataView) -> bool {
+    enemy_appearances_use_sqlite_index(view)
+        || view
+            .datasets
+            .is_loaded("stage_enemy:enemy_appearance_index")
+}
+
 pub fn build_enemy_appearances(
     view: &DataView,
     levels_path: &Path,

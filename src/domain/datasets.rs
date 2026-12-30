@@ -92,6 +92,17 @@ impl Datasets {
         value
     }
 
+    /// Non-blocking readiness check: true iff `name` already has a populated
+    /// cache entry in this generation (returns false while a cold load holds
+    /// the slot lock).
+    pub(crate) fn is_loaded(&self, name: &str) -> bool {
+        let slot = {
+            let slots = self.slots.lock().expect("datasets lock");
+            slots.get(name).cloned()
+        };
+        slot.is_some_and(|slot| slot.try_lock().is_ok_and(|cached| cached.is_some()))
+    }
+
     /// Slot count (diagnostics / tests).
     pub fn len(&self) -> usize {
         let slots: Vec<_> = self

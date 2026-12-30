@@ -158,9 +158,11 @@ async fn handle_tools_call(
         );
     };
     // Absent arguments use defaults. An explicit non-record is invalid.
+    // Borrow the object so worker admission owns the single clone.
+    let empty = Value::Object(serde_json::Map::new());
     let arguments = match params.get("arguments") {
-        None => json!({}),
-        Some(v) if v.is_object() => v.clone(),
+        None => &empty,
+        Some(v) if v.is_object() => v,
         Some(v) => {
             return invalid(
                 id,
@@ -171,7 +173,7 @@ async fn handle_tools_call(
     let Some(tool) = tools.iter().find(|t| t.name == name) else {
         return invalid(id, format!("Tool {name} not found"));
     };
-    match (tool.dispatch)(app, &arguments).await {
+    match (tool.dispatch)(app, arguments).await {
         DispatchResult::Outcome(outcome) => {
             let rendered = outcome.into_result(channel);
             let result = if modern {

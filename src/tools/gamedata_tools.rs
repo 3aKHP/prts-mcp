@@ -242,7 +242,7 @@ pub fn get_enemy_appearances<'a>(
             |view| {
                 super::query_slots_for(
                     "get_enemy_appearances",
-                    !stage_enemy::enemy_appearances_use_sqlite_index(view),
+                    !stage_enemy::enemy_appearances_use_fast_slot(view),
                 )
             },
             move |view| match stage_enemy::build_enemy_appearances(
