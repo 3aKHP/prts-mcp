@@ -198,28 +198,46 @@ pub fn get_stage_enemies(app: &AppHandle, arguments: &Value) -> DispatchResult {
     }
 }
 
-pub fn get_enemy_appearances(app: &AppHandle, arguments: &Value) -> DispatchResult {
+pub fn get_enemy_appearances<'a>(
+    app: &'a AppHandle,
+    arguments: &'a Value,
+) -> super::DispatchFuture<'a> {
     let mut args = Args::new(arguments);
     let name = args.required_string("name");
     let limit = args.int_default("limit", 1, Some(200), 50);
     let offset = args.int_default("offset", 0, None, 0);
-    if let Err(joined) = args.finish() {
-        return invalid_args("get_enemy_appearances", joined);
-    }
-    let Some(name) = name else {
-        return invalid_args(
-            "get_enemy_appearances",
-            "name: Invalid input: expected string, received undefined".to_string(),
-        );
-    };
-    let view = app.snapshot();
-    match stage_enemy::build_enemy_appearances(&view, &app.levels_path(), &name, limit, offset) {
-        Ok(data) => DispatchResult::Outcome(ToolOutcome::structured(
-            stage_enemy::render_enemy_appearances(&data),
-            data,
-        )),
-        Err(text) => DispatchResult::Outcome(ToolOutcome::text(text)),
-    }
+    let invalid = args.finish().err();
+    Box::pin(async move {
+        if let Some(joined) = invalid {
+            return invalid_args("get_enemy_appearances", joined);
+        }
+        let Some(name) = name else {
+            return invalid_args(
+                "get_enemy_appearances",
+                "name: Invalid input: expected string, received undefined".to_string(),
+            );
+        };
+        let app_clone = app.clone();
+        let levels_path = app.levels_path();
+        super::blocking_dispatch_with_snapshot(
+            app_clone,
+            |view| super::query_slots_for("get_enemy_appearances", view.database.is_none()),
+            move |view| match stage_enemy::build_enemy_appearances(
+                &view,
+                &levels_path,
+                &name,
+                limit,
+                offset,
+            ) {
+                Ok(data) => DispatchResult::Outcome(ToolOutcome::structured(
+                    stage_enemy::render_enemy_appearances(&data),
+                    data,
+                )),
+                Err(text) => DispatchResult::Outcome(ToolOutcome::text(text)),
+            },
+        )
+        .await
+    })
 }
 
 // --- stage tools ------------------------------------------------------------

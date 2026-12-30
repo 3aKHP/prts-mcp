@@ -164,6 +164,8 @@ pub enum ArtworkOutcome {
         image_b64: String,
         mime: String,
     },
+    /// Cancelled cooperatively before completion.
+    Cancelled(String),
     /// String message (text-only result).
     Message(String),
 }
@@ -189,9 +191,15 @@ pub fn list_artworks_local(
     let Some(gen_dir) = gen_dir.as_deref() else {
         return ArtworkOutcome::Message(data_not_ready_message());
     };
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
     let Some(index) = load_index(gen_dir) else {
         return ArtworkOutcome::Message(data_not_ready_message());
     };
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
 
     let mut matched: Vec<(&String, &ArtworkEntry)> = index
         .artworks
@@ -277,9 +285,15 @@ pub fn get_artwork_local(
     let Some(gen_dir) = gen_dir.as_deref() else {
         return ArtworkOutcome::Message(data_not_ready_message());
     };
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
     let Some(index) = load_index(gen_dir) else {
         return ArtworkOutcome::Message(data_not_ready_message());
     };
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
 
     let Some(entry) = index.artworks.get(artwork_id) else {
         return ArtworkOutcome::Message(format!(
@@ -311,12 +325,21 @@ pub fn get_artwork_local(
             "artwork_id「{artwork_id}」不提供「{chosen}」变体（可用：{available}）。"
         ));
     };
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
     let image_bytes = match read_contained_png(gen_dir, &variant_meta.file) {
         Ok(bytes) => bytes,
         Err(message) => return ArtworkOutcome::Message(message),
     };
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
 
     let image_base64 = super::base64_encode(&image_bytes);
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
     let char_skins = get_char_skins(view);
     let label = build_artwork_label(artwork_id, &char_skins);
     let markdown = format!(

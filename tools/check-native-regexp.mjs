@@ -42,9 +42,10 @@ static void check(const char *p,size_t n,const uint16_t *text,int size,int rejec
  if(matched) assert(from>=0&&to>=from&&to<=size);
  prts_re_free(bc);
 }
-static int cancel_after_one(void *opaque) {
- int *calls = opaque;
- return (*calls)++ > 0;
+typedef struct { int calls; int limit; } CancelAt;
+static int cancel_at(void *opaque) {
+ CancelAt *state = opaque;
+ return ++state->calls >= state->limit;
 }
 static void check_heap_limit(void) {
  const size_t n=6*1024*1024;
@@ -93,16 +94,19 @@ static void check_heap_limit(void) {
   free(q);
  }
  assert(boundary_hits > 0);
- /* Exercise compilation cancellation callback in disjunction/alternative and
-    character-class loops. */
- int calls = 0;
+ /* Exercise compilation cancellation callback in disjunction and
+    character-class loops independently (thresholds force the targeted loop to
+    poll rather than exiting in the outer alternative loop). */
+ CancelAt disj = {0, 2};
  error[0] = 0;
- assert(!prts_re_compile("a|b|c|d", 7, 18, &length, error, 256, cancel_after_one, &calls));
+ assert(!prts_re_compile("||||||", 6, 18, &length, error, 256, cancel_at, &disj));
  assert(strcmp(error, "Regular expression compilation cancelled") == 0);
- calls = 0;
+ assert(disj.calls == 2);
+ CancelAt cls = {0, 3};
  error[0] = 0;
- assert(!prts_re_compile("[a-z0-9]", 8, 18, &length, error, 256, cancel_after_one, &calls));
+ assert(!prts_re_compile("[a-z0-9A-Z]", 11, 18, &length, error, 256, cancel_at, &cls));
  assert(strcmp(error, "Regular expression compilation cancelled") == 0);
+ assert(cls.calls == 3);
  uint8_t *bc=prts_re_compile("^(a)*$",6,18,&length,error,256,NULL,NULL);
  assert(bc);
  const int units=1<<20;

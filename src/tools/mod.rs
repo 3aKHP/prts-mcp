@@ -113,9 +113,9 @@ impl AppHandle {
     }
 }
 
-const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn query_slots_for(tool: &str, json_fallback: bool) -> &'static Semaphore {
+pub(crate) fn query_slots_for(tool: &str, json_fallback: bool) -> &'static Semaphore {
     static POINTS: Semaphore = Semaphore::const_new(4);
     static SEARCHES: Semaphore = Semaphore::const_new(1);
     static STORIES: Semaphore = Semaphore::const_new(2);
@@ -129,11 +129,8 @@ fn query_slots_for(tool: &str, json_fallback: bool) -> &'static Semaphore {
     }
 }
 
-fn query_slots(tool: &str, app: &AppHandle) -> &'static Semaphore {
-    query_slots_for(
-        tool,
-        tool == "get_enemy_appearances" && app.snapshot().database.is_none(),
-    )
+fn query_slots(tool: &str) -> &'static Semaphore {
+    query_slots_for(tool, false)
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -142,6 +139,59 @@ impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }
+}
+
+/// Resolve `app.snapshot()` off the async transport thread inside the query
+/// deadline, route to point vs scan slots from that single snapshot, and run
+/// `query` with the same resolved `DataView`.
+pub(crate) async fn blocking_dispatch_with_snapshot(
+    app: AppHandle,
+    choose_slots: fn(&crate::domain::view::DataView) -> &'static Semaphore,
+    query: impl FnOnce(Arc<crate::domain::view::DataView>) -> DispatchResult + Send + 'static,
+) -> DispatchResult {
+    tokio::time::timeout(QUERY_TIMEOUT, async {
+        let token = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(Arc::clone(&token));
+        let view = {
+            let app = app.clone();
+            let token = Arc::clone(&token);
+            match tokio::task::spawn_blocking(move || {
+                let _scope = crate::text::cancellation::Scope::enter(token);
+                crate::text::cancellation::check()?;
+                Ok(app.snapshot())
+            })
+            .await
+            {
+                Ok(Ok(view)) => view,
+                Ok(Err(error)) => return DispatchResult::RpcError(-32603, error),
+                Err(error) => {
+                    return DispatchResult::RpcError(
+                        -32603,
+                        format!("Snapshot worker failed: {error}"),
+                    );
+                }
+            }
+        };
+        let slots = choose_slots(&view);
+        let permit = slots.acquire().await.expect("query semaphore remains open");
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = crate::text::cancellation::Scope::enter(token);
+            if let Err(error) = crate::text::cancellation::check() {
+                return DispatchResult::RpcError(-32603, error);
+            }
+            query(view)
+        })
+        .await
+        .unwrap_or_else(|e| DispatchResult::RpcError(-32603, format!("Query worker failed: {e}")))
+    })
+    .await
+    .unwrap_or_else(|_| {
+        DispatchResult::RpcError(
+            -32000,
+            format!("Query timed out after {} seconds", QUERY_TIMEOUT.as_secs()),
+        )
+    })
 }
 
 /// Bound queueing and execution together. The waiter owns cancellation, but
@@ -189,10 +239,11 @@ macro_rules! tool {
             )))
             .expect(concat!("embedded declaration parses: ", $name)),
             dispatch: |app, args| {
-                let slots = query_slots($name, app);
                 let app = app.clone();
                 let args = args.clone();
-                Box::pin(blocking_dispatch(slots, move || $dispatch(&app, &args)))
+                Box::pin(blocking_dispatch(query_slots($name), move || {
+                    $dispatch(&app, &args)
+                }))
             },
         }
     };
@@ -243,7 +294,7 @@ pub fn registry_for(images_enabled: bool) -> Vec<ToolEntry> {
         tool!("list_enemies", gamedata_tools::list_enemies),
         tool!("get_enemy_info", gamedata_tools::get_enemy_info),
         tool!("get_stage_enemies", gamedata_tools::get_stage_enemies),
-        tool!(
+        tool_async!(
             "get_enemy_appearances",
             gamedata_tools::get_enemy_appearances
         ),
@@ -332,7 +383,7 @@ mod query_tests {
             tokio::time::timeout(Duration::from_secs(5), STARTED.notified())
                 .await
                 .unwrap();
-            let slots = query_slots("search", &app);
+            let slots = query_slots("search");
             assert_eq!(slots.available_permits(), 0);
             if drop_client {
                 task.abort();

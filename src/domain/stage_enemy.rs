@@ -532,13 +532,20 @@ mod tests {
         std::fs::create_dir_all(&levels).unwrap();
         std::fs::write(
             excel.join("stage_table.json"),
-            r#"{"stages":{"s1":{"stageId":"s1","code":"1-1","name":"A","levelId":"obt/main/level_1"}}}"#,
+            r#"{"stages":{"s1":{"stageId":"s1","code":"1-1","name":"A","levelId":"obt/main/level_1"},"s2":{"stageId":"s2","code":"1-2","name":"B","levelId":"obt/main/level_2"}}}"#,
         )
         .unwrap();
         std::fs::create_dir_all(levels.join("zh_CN/gamedata/levels/obt/main")).unwrap();
+        let level1 = levels.join("zh_CN/gamedata/levels/obt/main/level_1.json");
+        let level2 = levels.join("zh_CN/gamedata/levels/obt/main/level_2.json");
         std::fs::write(
-            levels.join("zh_CN/gamedata/levels/obt/main/level_1.json"),
+            &level1,
             r#"{"waves":[{"fragments":[{"actions":[{"actionType":"SPAWN","key":"enemy_1","count":2}]}]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &level2,
+            r#"{"waves":[{"fragments":[{"actions":[{"actionType":"SPAWN","key":"enemy_1","count":3}]}]}]}"#,
         )
         .unwrap();
         let view = DataView {
@@ -550,15 +557,29 @@ mod tests {
             database: None,
             datasets: Arc::new(Datasets::default()),
         };
+        // Seed progress as if stage s1 completed right before a timeout, then
+        // interrupt before s2: nothing is published yet, and deleting level_1
+        // proves retry resumes from s2 without rereading or duplicating s1.
+        {
+            let progress = view
+                .datasets
+                .get_or_init_state::<std::sync::Mutex<PartialAppearanceBuild>>(
+                    "stage_enemy:enemy_appearance_progress",
+                );
+            let mut state = progress.lock().unwrap();
+            state.next_stage = 1;
+            state.index.insert("enemy_1", vec![("s1".to_string(), 2)]);
+        }
         {
             let token = Arc::new(AtomicBool::new(true));
             let _scope = crate::text::cancellation::Scope::enter(token);
             assert!(enemy_appearance_index(&view).is_err());
         }
-        let built = enemy_appearance_index(&view).expect("uncancelled retry succeeds");
+        std::fs::remove_file(&level1).unwrap();
+        let built = enemy_appearance_index(&view).expect("resumed retry succeeds");
         assert_eq!(
             built.get("enemy_1").map(Vec::as_slice),
-            Some(&[("s1".to_string(), 2)][..])
+            Some(&[("s1".to_string(), 2), ("s2".to_string(), 3)][..])
         );
         let _ = std::fs::remove_dir_all(&root);
     }

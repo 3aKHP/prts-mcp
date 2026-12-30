@@ -18,9 +18,10 @@ fn invalid_args(tool: &str, joined: String) -> DispatchResult {
     DispatchResult::Outcome(ToolOutcome::error_text(validation_error(tool, &joined)))
 }
 
-fn outcome_to_tool(outcome: ArtworkOutcome) -> ToolOutcome {
+fn outcome_to_dispatch(outcome: ArtworkOutcome) -> DispatchResult {
     match outcome {
-        ArtworkOutcome::Message(message) => ToolOutcome::text(message),
+        ArtworkOutcome::Cancelled(error) => DispatchResult::RpcError(-32603, error),
+        ArtworkOutcome::Message(message) => DispatchResult::Outcome(ToolOutcome::text(message)),
         ArtworkOutcome::Structured {
             data,
             markdown,
@@ -28,7 +29,7 @@ fn outcome_to_tool(outcome: ArtworkOutcome) -> ToolOutcome {
         } => {
             let mut tool = ToolOutcome::structured(markdown, data);
             tool.summary_override = summary;
-            tool
+            DispatchResult::Outcome(tool)
         }
         ArtworkOutcome::Image {
             data,
@@ -36,7 +37,7 @@ fn outcome_to_tool(outcome: ArtworkOutcome) -> ToolOutcome {
             summary,
             image_b64,
             mime,
-        } => ToolOutcome::image_result(
+        } => DispatchResult::Outcome(ToolOutcome::image_result(
             markdown,
             Some(data),
             Some(summary),
@@ -44,7 +45,7 @@ fn outcome_to_tool(outcome: ArtworkOutcome) -> ToolOutcome {
                 data: image_b64,
                 mime,
             },
-        ),
+        )),
     }
 }
 
@@ -76,6 +77,9 @@ pub fn operator_artwork<'a>(app: &'a AppHandle, arguments: &'a Value) -> Dispatc
             let app = app.clone();
             return super::blocking_dispatch(&LOCAL_IMAGES, move || {
                 let view = app.snapshot();
+                if let Err(error) = crate::text::cancellation::check() {
+                    return DispatchResult::RpcError(-32603, error);
+                }
                 let outcome = if action == "list" {
                     list_artworks_local(&view, &operator_name, app.config())
                 } else {
@@ -87,7 +91,7 @@ pub fn operator_artwork<'a>(app: &'a AppHandle, arguments: &'a Value) -> Dispatc
                         app.config(),
                     )
                 };
-                DispatchResult::Outcome(outcome_to_tool(outcome))
+                outcome_to_dispatch(outcome)
             })
             .await;
         }
@@ -105,7 +109,7 @@ pub fn operator_artwork<'a>(app: &'a AppHandle, arguments: &'a Value) -> Dispatc
             )
             .await
         };
-        DispatchResult::Outcome(outcome_to_tool(outcome))
+        outcome_to_dispatch(outcome)
     })
 }
 
@@ -161,7 +165,9 @@ mod tests {
             if args["action"] == "get" {
                 assert_eq!(actual.image.as_ref().unwrap().data, "AQID");
             }
-            let expected = outcome_to_tool(expected);
+            let DispatchResult::Outcome(expected) = outcome_to_dispatch(expected) else {
+                panic!("expected tool outcome");
+            };
             for channel in [
                 OutputChannel::Content,
                 OutputChannel::Structured,

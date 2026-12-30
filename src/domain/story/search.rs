@@ -51,8 +51,19 @@ struct SharedIndex {
 
 static INDEX_CACHE: OnceLock<Mutex<Option<SharedIndex>>> = OnceLock::new();
 
+struct PartialStoryIndex {
+    descriptor: String,
+    completed: std::collections::BTreeMap<usize, Result<StorySearchChapter, String>>,
+}
+
+static PARTIAL_INDEX_CACHE: OnceLock<Mutex<Option<PartialStoryIndex>>> = OnceLock::new();
+
 fn cache() -> &'static Mutex<Option<SharedIndex>> {
     INDEX_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn partial_cache() -> &'static Mutex<Option<PartialStoryIndex>> {
+    PARTIAL_INDEX_CACHE.get_or_init(|| Mutex::new(None))
 }
 
 /// `zip:{path}:{size}:{mtime_ns}` — the TS ZipStore descriptor.
@@ -105,18 +116,25 @@ pub fn story_search_index(
         }
     }
     crate::diagnostics::record_miss(SLOT);
-    let index = Arc::new(build_story_search_index(store)?);
+    let descriptor_key = descriptor.unwrap_or_default();
+    let index = Arc::new(build_story_search_index_resumable(
+        store,
+        (!descriptor_key.is_empty()).then_some(descriptor_key.as_str()),
+    )?);
     let builds = guard.as_ref().map(|s| s.builds + 1).unwrap_or(1);
     crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
     *guard = Some(SharedIndex {
-        descriptor: descriptor.unwrap_or_default(),
+        descriptor: descriptor_key,
         index: Arc::clone(&index),
         builds,
     });
     Ok(index)
 }
 
-fn build_story_search_index(store: &ZipStore) -> Result<StorySearchIndex, String> {
+fn build_story_search_index_resumable(
+    store: &ZipStore,
+    descriptor: Option<&str>,
+) -> Result<StorySearchIndex, String> {
     let table = load_event_table(store)?;
     let mut event_ids = HashSet::new();
     let mut jobs = Vec::new();
@@ -155,7 +173,7 @@ fn build_story_search_index(store: &ZipStore) -> Result<StorySearchIndex, String
             jobs.push((ev_id.as_str(), story_txt, d));
         }
     }
-    let chapters = load_index_chapters(store, &jobs)?;
+    let chapters = load_index_chapters(store, &jobs, descriptor)?;
     Ok(StorySearchIndex {
         event_ids,
         chapters,
@@ -166,28 +184,44 @@ type ChapterJob<'a> = (&'a str, &'a str, &'a Value);
 
 /// At most four readers share serialized ZIP access, then parse independently.
 /// Ordinals restore the exact oracle order, including which failure surfaces.
+/// When a descriptor is provided, completed chapters are kept in private
+/// resumable state across timeouts without publishing an incomplete index.
 fn load_index_chapters(
     store: &ZipStore,
     jobs: &[ChapterJob<'_>],
+    descriptor: Option<&str>,
 ) -> Result<Vec<StorySearchChapter>, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut completed_map = descriptor
+        .and_then(|key| {
+            let mut partial = partial_cache().lock().expect("partial story index lock");
+            partial
+                .take()
+                .filter(|entry| entry.descriptor == key)
+                .map(|entry| entry.completed)
+        })
+        .unwrap_or_default();
+    let remaining: Vec<usize> = (0..jobs.len())
+        .filter(|ordinal| !completed_map.contains_key(ordinal))
+        .collect();
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(4)
-        .min(jobs.len());
+        .min(remaining.len());
     let next = AtomicUsize::new(0);
     let token = cancellation::current();
-    let mut results = std::thread::scope(|scope| {
+    let results = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
                     let _scope = token.clone().map(cancellation::Scope::enter);
                     let mut completed = Vec::new();
                     while cancellation::check().is_ok() {
-                        let ordinal = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(event_id, story_key, data)) = jobs.get(ordinal) else {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&ordinal) = remaining.get(idx) else {
                             break;
                         };
+                        let (event_id, story_key, data) = jobs[ordinal];
                         let result = read_story_from_store(store, story_key, true).map(|chapter| {
                             StorySearchChapter {
                                 event_id: event_id.to_owned(),
@@ -216,11 +250,25 @@ fn load_index_chapters(
             .flat_map(|h| h.join().expect("story index reader panicked"))
             .collect::<Vec<_>>()
     });
-    // An interrupted build must never publish a partial index.
-    cancellation::check()?;
-    results.sort_unstable_by_key(|(ordinal, _)| *ordinal);
-    let mut chapters = Vec::with_capacity(results.len());
-    for (_, result) in results {
+    for (ordinal, result) in results {
+        completed_map.insert(ordinal, result);
+    }
+    // An interrupted build preserves completed chapters privately and never
+    // publishes a partial index.
+    if let Err(error) = cancellation::check() {
+        if let Some(key) = descriptor {
+            if !completed_map.is_empty() {
+                *partial_cache().lock().expect("partial story index lock") =
+                    Some(PartialStoryIndex {
+                        descriptor: key.to_owned(),
+                        completed: completed_map,
+                    });
+            }
+        }
+        return Err(error);
+    }
+    let mut chapters = Vec::with_capacity(completed_map.len());
+    for (_, result) in completed_map {
         match result {
             Ok(chapter) => chapters.push(chapter),
             Err(message)
