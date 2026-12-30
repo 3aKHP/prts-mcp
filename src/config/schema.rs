@@ -242,8 +242,23 @@ pub fn redacted(key: &str) -> bool {
     sensitive(key) || key == "GITHUB_MIRRORS" || key.to_ascii_uppercase().ends_with("PROXY")
 }
 /// Strict for management edits and validation. Startup still filters and warns.
+/// Preserves slash-only nonempty entries (e.g. `"///"`) before validation so
+/// destructive trailing-slash stripping cannot hide malformed values.
 pub(super) fn validate_file_mirrors(raw: &str) -> Result<(), std::string::String> {
-    super::sync::validate_mirrors(&super::sync::parse_mirrors(raw))
+    let entries: Vec<std::string::String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let stripped = entry.trim_end_matches('/');
+            if stripped.is_empty() {
+                entry.to_string()
+            } else {
+                stripped.to_string()
+            }
+        })
+        .collect();
+    super::sync::validate_mirrors(&entries)
 }
 
 impl Field {

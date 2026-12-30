@@ -495,16 +495,28 @@ async fn sync_images_locked(
         let gen_meta = generation_meta(&baseline_version, &current_version, shard_keys);
         super::images_meta::save_meta_async(&staging, gen_meta.clone()).await?;
 
-        // Atomic activation.
+        // Atomic activation: keep an RAII cleanup guard over the newly
+        // renamed generation until the top-level metadata pointer commits so
+        // cancellation or sync_all() failure never leaks an unpublished tree.
+        struct UnpublishedDirGuard(Option<PathBuf>);
+        impl Drop for UnpublishedDirGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
         let _ = tokio::fs::remove_dir_all(&activated).await;
         tokio::fs::rename(&staging, &activated).await?;
         staging_exists = false;
+        let mut activated_guard = UnpublishedDirGuard(Some(activated.clone()));
 
         // Top-level meta points at the active generation.
         let mut top_meta = gen_meta;
         top_meta["generation_root"] =
             Value::String(pathdiff_rel(image_dir, &activated).unwrap_or_else(|| ".".to_string()));
         super::images_meta::save_meta_async(image_dir, top_meta).await?;
+        activated_guard.0 = None;
 
         // pruneGenerations: keep the active tree, 24h retention, skip hidden.
         prune_old_trees(

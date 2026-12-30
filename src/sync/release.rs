@@ -180,6 +180,8 @@ impl Drop for TempFileGuard {
     }
 }
 
+const ROLLBACK_FAILED_PREFIX: &str = "release publication rollback failed";
+
 /// Commit the newly downloaded ZIP and its already-staged metadata as a pair
 /// with no intervening `.await` cancellation points while preserving atomic
 /// visibility of `local_zip` for concurrent readers (no window where the live
@@ -208,20 +210,26 @@ fn commit_release_pair(
         Ok(_) => {
             // Preserve the old archive without removing its live name:
             // hard_link in the same directory is O(1) and keeps `local_zip`
-            // continuously visible until the atomic rename below.
+            // continuously visible until the atomic rename below. Establish
+            // TempFileGuard ownership BEFORE creating/copying so a partial
+            // copy failure (e.g. ENOSPC) never leaks a stale backup file.
             let backup_path = dir.join(format!(
                 ".{}.{}.bak",
                 zip_basename(local_zip),
                 random_suffix()
             ));
-            if let Err(err) = std::fs::hard_link(local_zip, &backup_path) {
-                if err.kind() == std::io::ErrorKind::Unsupported {
-                    std::fs::copy(local_zip, &backup_path)?;
+            let backup_guard = TempFileGuard::new(backup_path);
+            if let Err(err) = std::fs::hard_link(local_zip, backup_guard.path()) {
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) {
+                    std::fs::copy(local_zip, backup_guard.path())?;
                 } else {
                     return Err(SyncError::Io(err));
                 }
             }
-            Some(TempFileGuard::new(backup_path))
+            Some(backup_guard)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(SyncError::Io(err)),
@@ -234,8 +242,21 @@ fn commit_release_pair(
     if let Err(err) = staged_meta.commit() {
         if let Some(mut backup_guard) = backup {
             let backup_path = backup_guard.path().to_path_buf();
-            if std::fs::rename(&backup_path, local_zip).is_ok() {
-                let _ = backup_guard.disarm();
+            match std::fs::rename(&backup_path, local_zip) {
+                Ok(()) => {
+                    let _ = backup_guard.disarm();
+                }
+                Err(restore_err) => {
+                    // Never delete the only remaining copy of the previous ZIP
+                    // if rollback failed; disarm the cleanup guard and surface
+                    // an explicit rollback error so callers do not treat the
+                    // inconsistent pair as a usable offline fallback.
+                    let _ = backup_guard.disarm();
+                    return Err(SyncError::Message(format!(
+                        "{ROLLBACK_FAILED_PREFIX}: metadata commit failed ({err}); restoring previous archive failed ({restore_err}); backup preserved at {}",
+                        backup_path.display()
+                    )));
+                }
             }
         } else {
             let _ = std::fs::remove_file(local_zip);
@@ -243,7 +264,7 @@ fn commit_release_pair(
         return Err(err);
     }
 
-    // `backup` Drop removes the temporary hard link now that both files committed.
+    // `backup` Drop removes the temporary hard link / backup now that both files committed.
     Ok(())
 }
 
@@ -544,6 +565,9 @@ async fn sync_release_locked(
         Ok(()) => Ok(SyncResult::new(SyncStatus::Updated, Some(commit_sha), None)),
         Err(err) => {
             let error = err.to_string();
+            if error.starts_with(ROLLBACK_FAILED_PREFIX) {
+                return Ok(SyncResult::new(SyncStatus::NoData, None, Some(error)));
+            }
             Ok(if zip_ok {
                 SyncResult::new(
                     SyncStatus::OfflineFallback,

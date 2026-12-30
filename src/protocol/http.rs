@@ -826,6 +826,18 @@ async fn handle_post(
             if let Err(error) = dispatch::validate_modern_jsonrpc_shape(&body) {
                 return json_response(StatusCode::BAD_REQUEST, error);
             }
+            if let Some(version) = single_valid_modern_version(&headers) {
+                let version_only = dispatch::ModernHeaders {
+                    version: Some(version),
+                    method: None,
+                    name: None,
+                };
+                if let Some(error) =
+                    dispatch::initialize_modern_header_mismatch(&body, Some(&version_only))
+                {
+                    return json_response(StatusCode::BAD_REQUEST, error);
+                }
+            }
             if any_envelope {
                 if let Err(error) = dispatch::validate_modern_envelope_before_header_error(&body) {
                     return json_response(StatusCode::BAD_REQUEST, error);
@@ -2063,6 +2075,23 @@ mod tests {
                 json!(["_meta"])
             );
         }
+
+        // Initialize without a valid modern envelope with a modern version header
+        // preserves its structured `-32020` data.mismatch even when Mcp-Method is empty.
+        let init_no_env = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26"}
+        });
+        let mut init_headers = post_headers();
+        init_headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        init_headers.insert("mcp-method", "".parse().unwrap());
+        let response = post(&shared, init_headers, &init_no_env).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32020);
+        assert_eq!(error["error"]["data"]["mismatch"]["header"], "2026-07-28");
     }
 
     #[tokio::test]
