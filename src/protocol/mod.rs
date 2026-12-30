@@ -11,10 +11,16 @@ pub mod stdio;
 /// `supportedVersions` in server/discover).
 pub const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
 
-/// Legacy versions the initialize negotiation echoes back (wire capture
-/// `initialize-version-negotiation`); anything else falls back to the newest.
-pub const LEGACY_PROTOCOL_VERSIONS: [&str; 4] =
-    ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+/// Legacy versions supported by the frozen SDK 2.0.0 baseline
+/// (`SUPPORTED_PROTOCOL_VERSIONS`); initialize echoes any member back and
+/// falls back to `LEGACY_FALLBACK_VERSION` otherwise.
+pub const LEGACY_PROTOCOL_VERSIONS: [&str; 5] = [
+    "2024-10-07",
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+];
 
 /// The version legacy initialize answers with when the request asks for
 /// something outside the supported set.

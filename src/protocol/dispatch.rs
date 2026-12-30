@@ -3,10 +3,12 @@
 
 mod envelope;
 
-use envelope::validate_modern_envelope;
 pub(super) use envelope::{
     is_valid_jsonrpc_response, is_valid_legacy_initialize, validate_jsonrpc_message_union,
     validate_modern_jsonrpc_shape,
+};
+use envelope::{
+    validate_modern_envelope, validate_pinned_modern_envelope, validate_stdio_listen_envelope,
 };
 use serde_json::{json, Value};
 
@@ -543,14 +545,19 @@ pub async fn handle_stdio_message(
             return None;
         }
         // SDK 2.0.0: on a pinned modern stdio connection, `subscriptions/listen`
-        // and supported modern methods (`server/discover`, `tools/list`,
-        // `tools/call`) always validate the required modern envelope (even when
-        // `_meta` is absent), while unsupported methods (`ping`, etc.) resolve
-        // to `-32601` before optional envelope checks.
+        // runs entry-level `tryServeListen` (envelope + revision check),
+        // supported modern methods (`server/discover`, `tools/list`,
+        // `tools/call`) run the pinned codec's `checkInboundEnvelope` (schema
+        // check without re-running opening revision negotiation), and
+        // unsupported methods (`ping`, etc.) resolve to `-32601` first.
         match jsonrpc::method_of(message) {
             Some("subscriptions/listen") => {
-                if let Err(error) = validate_modern_request(message, None) {
-                    return Some(error);
+                let version = match validate_stdio_listen_envelope(message) {
+                    Ok(v) => v,
+                    Err(error) => return Some(error),
+                };
+                if version != MODERN_PROTOCOL_VERSION {
+                    return Some(unsupported_version(message, version));
                 }
                 return Some(jsonrpc::error(
                     jsonrpc::request_id(message),
@@ -560,7 +567,7 @@ pub async fn handle_stdio_message(
                 ));
             }
             Some("server/discover" | "tools/list" | "tools/call") => {
-                if let Err(error) = validate_modern_request(message, None) {
+                if let Err(error) = validate_pinned_modern_envelope(message) {
                     return Some(error);
                 }
             }
@@ -1271,6 +1278,71 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(reply["error"]["code"], -32602);
+        assert!(reply["error"].get("data").is_none());
+        assert!(reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Request is missing the required _meta envelope"));
+
+        // Pinned modern codec `checkInboundEnvelope` validates structure
+        // without re-running opening revision negotiation: a structurally
+        // valid envelope naming `2099-01-01` still executes `server/discover`.
+        let future_discover = json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    ENVELOPE_PROTOCOL_VERSION: "2099-01-01",
+                    ENVELOPE_CLIENT_CAPABILITIES: {}
+                }
+            }
+        });
+        let future_reply = handle_stdio_message(
+            &mut state,
+            &future_discover,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(future_reply.get("result").is_some());
+
+        // `subscriptions/listen` keeps entry-level envelope + revision checks.
+        let bare_listen = json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "subscriptions/listen"
+        });
+        let listen_missing =
+            handle_stdio_message(&mut state, &bare_listen, OutputChannel::Content, &app, &[])
+                .await
+                .unwrap();
+        assert_eq!(listen_missing["error"]["code"], -32602);
+        assert!(listen_missing["error"].get("data").is_none());
+
+        let future_listen = json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "subscriptions/listen",
+            "params": {
+                "_meta": {
+                    ENVELOPE_PROTOCOL_VERSION: "2099-01-01",
+                    ENVELOPE_CLIENT_CAPABILITIES: {}
+                }
+            }
+        });
+        let listen_unsupported = handle_stdio_message(
+            &mut state,
+            &future_listen,
+            OutputChannel::Content,
+            &app,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(listen_unsupported["error"]["code"], -32022);
 
         // After `server/discover` -> bare `ping`, stdio pins legacy so a
         // subsequent modern `tools/list` returns legacy shape and a later

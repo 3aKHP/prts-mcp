@@ -471,6 +471,61 @@ pub(super) fn validate_modern_envelope(message: &Value) -> Result<&str, Value> {
     request_version(message.pointer("/params/_meta")).map_err(|issue| issue.response(message))
 }
 
+/// SDK 2.0.0 pinned-modern codec `checkInboundEnvelope`: validates required
+/// envelope structure without re-running opening-phase revision negotiation
+/// (any string `protocolVersion` passes once the connection is pinned modern),
+/// returning `-32602` without `error.data`.
+pub(super) fn validate_pinned_modern_envelope(message: &Value) -> Result<(), Value> {
+    if !jsonrpc::has_modern_envelope(message) {
+        return Err(jsonrpc::error(
+            jsonrpc::request_id(message),
+            -32602,
+            &format!(
+                "Request is missing the required _meta envelope for protocol revision {MODERN_PROTOCOL_VERSION} ({VERSION}, {CAPS})"
+            ),
+            None,
+        ));
+    }
+    request_version(message.pointer("/params/_meta"))
+        .map(|_| ())
+        .map_err(|issue| {
+            jsonrpc::error(
+                jsonrpc::request_id(message),
+                -32602,
+                &format!(
+                    "Invalid _meta envelope for protocol revision {MODERN_PROTOCOL_VERSION}: {}: {}",
+                    issue.key, issue.problem
+                ),
+                None,
+            )
+        })
+}
+
+/// SDK 2.0.0 stdio `tryServeListen`: validates the per-request envelope on
+/// pinned-modern `subscriptions/listen` requests (returning `-32602` without
+/// `error.data` on missing/malformed envelopes) and returns the claimed
+/// protocol version for revision checking.
+pub(super) fn validate_stdio_listen_envelope(message: &Value) -> Result<&str, Value> {
+    if !jsonrpc::has_modern_envelope(message) {
+        return Err(jsonrpc::error(
+            jsonrpc::request_id(message),
+            -32602,
+            &format!(
+                "Invalid _meta envelope: _meta: the per-request envelope is required on protocol revision {MODERN_PROTOCOL_VERSION}"
+            ),
+            None,
+        ));
+    }
+    request_version(message.pointer("/params/_meta")).map_err(|issue| {
+        jsonrpc::error(
+            jsonrpc::request_id(message),
+            -32602,
+            &format!("Invalid _meta envelope: {}: {}", issue.key, issue.problem),
+            None,
+        )
+    })
+}
+
 /// HTTP notifications may derive their revision from the header. Validate
 /// JSON-RPC notification structure and shared request metadata before allowing
 /// the header fallback. An explicit body claim must still be a string and

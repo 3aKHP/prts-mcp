@@ -1153,17 +1153,31 @@ async fn handle_legacy_post(
     let is_valid_init = dispatch::is_valid_legacy_initialize(&body);
     if let Some(session_id) = session_header {
         if let Some((state, channel)) = shared.sessions.touch(&session_id).await {
-            // SDK 2.0.0 legacy session `validateProtocolVersion`: validate any
-            // supplied `MCP-Protocol-Version` header against supported legacy
-            // versions on non-initialization traffic while preserving double-
-            // initialize handling.
+            // SDK 2.0.0 `handlePostRequest`: reject duplicate initialization
+            // (single or inside a batch) in preflight before protocol-version
+            // checks or dispatching any earlier messages in the payload.
             let is_init_payload = messages_of(&body)
                 .iter()
                 .any(dispatch::is_valid_legacy_initialize);
-            if !is_init_payload {
-                if let Some(error) = validate_legacy_protocol_version(&headers) {
-                    return error;
+            if is_init_payload {
+                if state.legacy_initialized {
+                    return transport_error(
+                        StatusCode::BAD_REQUEST,
+                        -32600,
+                        "Invalid Request: Server already initialized",
+                        Value::Null,
+                    );
                 }
+                if body.as_array().is_some_and(|items| items.len() > 1) {
+                    return transport_error(
+                        StatusCode::BAD_REQUEST,
+                        -32600,
+                        "Invalid Request: Only one initialization request is allowed",
+                        Value::Null,
+                    );
+                }
+            } else if let Some(error) = validate_legacy_protocol_version(&headers) {
+                return error;
             }
             return dispatch_session(&shared, &session_id, state, channel, &body).await;
         }
@@ -2868,5 +2882,104 @@ mod tests {
         assert_eq!(del_resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(read_json(del_resp).await["error"]["code"], -32000);
         assert!(shared.sessions.contains(&session_id).await);
+
+        // SDK 2.0.0 `SUPPORTED_PROTOCOL_VERSIONS` includes `2024-10-07`:
+        // initialize echoes it back and established sessions accept its header.
+        let init_2024_10_07 = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-10-07",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        });
+        let resp = post(&shared, post_headers(), &init_2024_10_07).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let session_2024 = resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains(r#""protocolVersion":"2024-10-07""#));
+        let mut legacy_2024_headers = post_headers();
+        legacy_2024_headers.insert("mcp-session-id", session_2024.parse().unwrap());
+        legacy_2024_headers.insert("mcp-protocol-version", "2024-10-07".parse().unwrap());
+        let resp = post(&shared, legacy_2024_headers, &result_msg).await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn duplicate_initialize_in_batch_is_rejected_before_tool_execution() {
+        let mut shared = shared();
+        Arc::get_mut(&mut shared).unwrap().tools = Arc::new(vec![ToolEntry {
+            name: "probe",
+            declaration: json!({}),
+            dispatch: |_, _| {
+                panic!("tool must not execute when batch contains duplicate initialize")
+            },
+        }]);
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        });
+        let init_resp = post(&shared, post_headers(), &init).await;
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let session_id = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let batch = json!([
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "probe", "arguments": {} }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1.0" }
+                }
+            }
+        ]);
+        for version_header in [None, Some("2026-07-28")] {
+            let mut headers = post_headers();
+            headers.insert("mcp-session-id", session_id.parse().unwrap());
+            if let Some(version) = version_header {
+                headers.insert("mcp-protocol-version", version.parse().unwrap());
+            }
+            let resp = post(&shared, headers, &batch).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = read_json(resp).await;
+            assert_eq!(body["error"]["code"], -32600);
+            assert_eq!(
+                body["error"]["message"],
+                "Invalid Request: Server already initialized"
+            );
+            assert_eq!(body["id"], Value::Null);
+        }
     }
 }

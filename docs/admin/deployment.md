@@ -53,7 +53,7 @@ docker run -d --name prts-mcp --restart unless-stopped -p 127.0.0.1:3000:3000 -v
 常驻 Streamable HTTP 服务端（`/mcp`）原生支持**多客户端并发接入**与**两代 MCP 协议无感混连**，无需任何服务端模式开关：
 
 1. **按请求自动分流两代协议**：
-   - **传统有状态会话客户端（Legacy，`2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`）**：客户端通过 `POST /mcp` 发送符合 MCP SDK 2.0.0 Schema 的 `initialize` 请求（需完整携带 `protocolVersion`、`capabilities` 与 `clientInfo`）创建会话，服务端分配唯一 UUID 并通过响应头 `Mcp-Session-Id` 返回；后续请求（`POST`/`GET`/`DELETE`）携带该 Header 即可复用独立会话状态与输出通道设置，若同时附带 `MCP-Protocol-Version` 请求头则必须属于上述受支持的 Legacy 版本（否则返回 HTTP `400` / `-32000`）。
+   - **传统有状态会话客户端（Legacy，`2024-10-07` / `2024-11-05` / `2025-03-26` / `2025-06-18` / `2025-11-25`）**：客户端通过 `POST /mcp` 发送符合 MCP SDK 2.0.0 Schema 的 `initialize` 请求（需完整携带 `protocolVersion`、`capabilities` 与 `clientInfo`）创建会话，服务端分配唯一 UUID 并通过响应头 `Mcp-Session-Id` 返回；后续请求（`POST`/`GET`/`DELETE`）携带该 Header 即可复用独立会话状态与输出通道设置，若同时附带 `MCP-Protocol-Version` 请求头则必须属于上述受支持的 Legacy 版本（否则返回 HTTP `400` / `-32000`）。
    - **现代无状态客户端（Modern，`2026-07-28`）**：客户端不发送 `Mcp-Session-Id`，而是在每条 JSON-RPC 请求的 `_meta` 中携带现代协议信封（及 `MCP-Protocol-Version` / `Mcp-Method` 请求头；调用 `tools/call`、`prompts/get` 或 `resources/read` 时还需携带与 `params.name`/`params.uri` 一致的 `Mcp-Name` 请求头），服务端直接以无状态模式处理并返回 JSON。
    - **并发隔离**：多个 Legacy 客户端（受下方 1,024 并发会话容量上限约束）与任意数量的 Modern 客户端可**同时连接同一个 `/mcp` 端点**，各自还可通过 `?output_channel=` 查询参数或 `x-prts-output-channel` 请求头独立指定返回 `content`、`structured` 或 `both`。（在 stdio 传输下，单条连接同样遵循 MCP SDK 2.0.0 规则，在开场流量确认 Legacy 或 Modern 后固定连接时代，不再逐帧切换。）
    - **严格的协议边界防呆**：若请求声明了 `MCP-Protocol-Version` 等现代协议头却遗漏了必需的 `_meta` 信封（或未带与请求体匹配的 `Mcp-Method` / `Mcp-Name` 请求头），服务端会明确返回 `400 Bad Request`（错误码 `-32602` / `-32020`），而不会静默误路由到 Legacy 分支。
