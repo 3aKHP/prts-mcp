@@ -560,8 +560,8 @@ impl ZipStore {
         }
     }
 
-    /// True when this pinned ZIP archive has been replaced at `zip_path` by a
-    /// different file identity on disk.
+    /// True when this pinned archive or lazily opened SQLite file has been
+    /// replaced at `zip_path` by a different file identity on disk.
     pub(crate) fn is_superseded(&self) -> bool {
         if self.database.is_some() {
             return false;
@@ -572,7 +572,12 @@ impl ZipStore {
         let Some(current_token) = super::identity::path_token(&self.zip_path) else {
             return false;
         };
-        opened != format!("zip:{}:{current_token}", self.zip_path.display())
+        let prefix = if opened.starts_with("db:") {
+            "db"
+        } else {
+            "zip"
+        };
+        opened != format!("{prefix}:{}:{current_token}", self.zip_path.display())
     }
 
     fn with_archive<T>(

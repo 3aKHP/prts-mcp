@@ -148,7 +148,9 @@ pub(crate) fn story_search_index_with_datasets(
     let cache = cache();
     cancellation::check()?;
     let identity = store.opened_identity()?;
-    let mut build_superseded = false;
+    // Probe on-disk identity outside the process-global index mutex so slow
+    // storage never blocks other waiters or publishers on the mutex.
+    let mut build_superseded = store.is_superseded();
     {
         let mut guard = cache.state.lock().expect("story index lock");
         loop {
@@ -160,23 +162,11 @@ pub(crate) fn story_search_index_with_datasets(
                     return Ok(Arc::clone(index));
                 }
             }
-            // A reader pinned to an older replaced archive must never evict or
-            // replace the newer active generation's shared index; build locally
-            // against its pinned archive instead.
-            if store.is_superseded() {
-                build_superseded = true;
+            if build_superseded {
                 break;
             }
             if !guard.building {
                 guard.building = true;
-                // Evict any obsolete generation's index before starting a potentially
-                // interrupted rebuild so we never retain both an old complete index and a
-                // new partial checkpoint simultaneously, and mark the slot unloaded until
-                // the rebuild succeeds.
-                if guard.current.take().is_some() {
-                    crate::diagnostics::record_load_failed(SLOT);
-                }
-                crate::diagnostics::record_miss(SLOT);
                 break;
             }
             let (next, _) = cache
@@ -187,25 +177,49 @@ pub(crate) fn story_search_index_with_datasets(
         }
     }
     let identity_key = identity.unwrap_or_default();
-    let partial_slot =
-        datasets.map(|ds| ds.get_or_init_state::<PartialStoryIndexSlot>(PARTIAL_SLOT));
+    if !build_superseded && store.is_superseded() {
+        // Archive was replaced while we waited for the single-flight slot:
+        // release the build slot without evicting the active index, and run
+        // a private superseded build isolated from the shared checkpoint.
+        {
+            let mut guard = cache.state.lock().expect("story index lock");
+            guard.building = false;
+        }
+        cache.ready.notify_all();
+        build_superseded = true;
+    }
     if build_superseded {
+        // Superseded readers never touch the shared PartialStoryIndexSlot so
+        // they cannot discard or overwrite the active archive's checkpoint.
         return Ok(Arc::new(build_story_search_index_resumable(
-            store,
-            (!identity_key.is_empty()).then_some(identity_key.as_str()),
-            partial_slot.as_deref(),
+            store, None, None,
         )?));
     }
     let mut build_guard = StoryBuildGuard { cache, done: false };
+    {
+        let mut guard = cache.state.lock().expect("story index lock");
+        // Evict any obsolete generation's index before starting a potentially
+        // interrupted rebuild so we never retain both an old complete index and
+        // a new partial checkpoint simultaneously, and mark the slot unloaded
+        // until the rebuild succeeds.
+        if guard.current.take().is_some() {
+            crate::diagnostics::record_load_failed(SLOT);
+        }
+        crate::diagnostics::record_miss(SLOT);
+    }
+    let partial_slot =
+        datasets.map(|ds| ds.get_or_init_state::<PartialStoryIndexSlot>(PARTIAL_SLOT));
     let index = Arc::new(build_story_search_index_resumable(
         store,
         (!identity_key.is_empty()).then_some(identity_key.as_str()),
         partial_slot.as_deref(),
     )?);
+    // Check supersession outside the index mutex before publishing.
+    let superseded_after = store.is_superseded();
     {
         let mut guard = cache.state.lock().expect("story index lock");
         guard.builds += 1;
-        if !store.is_superseded() {
+        if !superseded_after {
             crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
             guard.current = Some((identity_key, Arc::clone(&index)));
         }
@@ -383,6 +397,9 @@ fn load_index_chapters(
     // identity and job manifest inside the owning generation's `Datasets`.
     let save_partial =
         |completed_map: std::collections::BTreeMap<usize, Option<StorySearchChapter>>| {
+            if store.is_superseded() {
+                return;
+            }
             if let (Some(key), Some(slot), Some(manifest)) = (identity, partial_slot, manifest) {
                 if !completed_map.is_empty() {
                     *slot.lock().expect("partial story index lock") = Some(PartialStoryIndex {
@@ -929,5 +946,58 @@ mod tests {
             still_building,
             "builder flag must still be active when waiter exits"
         );
+    }
+
+    #[test]
+    fn lazy_sqlite_story_store_caches_repeated_index_lookups() {
+        let dir =
+            std::env::temp_dir().join(format!("prts-lazy-sqlite-idx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("game.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(include_str!("../../../contracts/sqlite-schema-v1.sql"))
+                .unwrap();
+            for (k, v) in [
+                ("contract", crate::storage::sqlite::CONTRACT),
+                ("index_version", "1"),
+                ("language", "zh_CN"),
+                ("sources_complete", "1"),
+                ("derived_complete", "1"),
+                ("story_available", "1"),
+                ("source_version", "lazy-test"),
+            ] {
+                conn.execute("INSERT INTO meta VALUES(?1,?2)", [k, v])
+                    .unwrap();
+            }
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut encoder, b"{}").unwrap();
+            let compressed = encoder.finish().unwrap();
+            conn.execute(
+                "INSERT INTO source_blobs VALUES('m',2,?1)",
+                [compressed.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sources VALUES('story','zh_CN/gamedata/excel/story_review_table.json','m')",
+                [],
+            )
+            .unwrap();
+        }
+        let store = ZipStore::new(&db_path);
+        assert!(
+            !store.is_superseded(),
+            "unchanged lazily opened SQLite store must not look superseded"
+        );
+        let before = index_build_count();
+        let first = story_search_index(&db_path, &store).unwrap();
+        let second = story_search_index(&db_path, &store).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated index lookups on unchanged lazy SQLite store must hit cache"
+        );
+        assert_eq!(index_build_count(), before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -117,10 +117,10 @@ impl Datasets {
         // Never publish a derived value built while cancelled: optional inner
         // dataset lookups (such as operator names in mode providers) may have
         // returned a cancellation error that the provider downgraded with `.ok()`.
-        if let Err(err) = crate::text::cancellation::check() {
-            crate::diagnostics::record_load_failed(name);
-            return Err(err);
-        }
+        // Avoid calling `record_load_failed` here so a cancelled older
+        // generation cannot clear a newer generation's already-published slot
+        // metrics in `/debug/cache`.
+        crate::text::cancellation::check()?;
         let count = count_of(&value);
         let value = Arc::new(value);
         {
