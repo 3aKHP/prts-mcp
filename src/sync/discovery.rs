@@ -176,12 +176,11 @@ pub fn latest_data_release(releases: &[Value]) -> Result<Option<Value>, SyncErro
             continue;
         };
         let key = (parsed.version_id.clone(), parsed.revision);
-        if !seen.insert(key.clone()) {
-            eprintln!(
-                "[sync] duplicate data release identity (versionId={}, revision={}) claimed by \"{tag}\"; failing closed",
-                key.0, key.1
-            );
-            return Err(SyncError::DuplicateReleaseIdentity);
+        if !seen.insert(key) {
+            // parse_data_tag also accepts opaque version IDs containing control characters.
+            let error = SyncError::DuplicateReleaseIdentity;
+            eprintln!("[sync] {error}; failing closed");
+            return Err(error);
         }
         if best.as_ref().is_none_or(|(k, _)| is_newer(k, &parsed)) {
             best = Some((parsed, release.clone()));
@@ -538,6 +537,13 @@ mod tests {
             latest_data_release(&releases),
             Err(SyncError::DuplicateReleaseIdentity)
         ));
+    }
+
+    #[test]
+    fn duplicate_diagnostic_omits_opaque_version_id() {
+        let tag = release_entry("datarev-secret\r\nforged-r2");
+        let error = latest_data_release(&[tag.clone(), tag]).unwrap_err();
+        assert_eq!(error.to_string(), "duplicate data release identity");
     }
 
     #[test]

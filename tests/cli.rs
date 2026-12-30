@@ -505,6 +505,85 @@ fn file_network_configuration_reports_alias_overrides_and_relative_ca() {
 }
 
 #[test]
+fn validate_rejects_invalid_management_settings_from_env_and_toml_without_echo() {
+    let f = Fixture::new();
+    let path = f.0.join("bad.toml");
+    for (key, value) in [
+        ("PRTS_INSTANCE_NAME", "private name"),
+        ("PRTS_CONTROL_ENDPOINT", "private.sock"),
+        (
+            "GITHUB_MIRRORS",
+            "https://valid.example,http://mirror.example/private",
+        ),
+        ("GITHUB_MIRRORS", "https://user:private@mirror.example"),
+        ("GITHUB_MIRRORS", "https://mirror.example/?private"),
+        ("GITHUB_MIRRORS", "https://mirror.example/#private"),
+        ("GITHUB_MIRRORS", "https://10.0.0.1/private"),
+        ("GITHUB_MIRRORS", "https://[::1]/private"),
+        ("GITHUB_MIRRORS", "https://localhost/private"),
+        ("GITHUB_MIRRORS", "https://mirror..example/private"),
+        ("GITHUB_MIRRORS", r"https://mirror.example/path\private"),
+    ] {
+        for from_env in [true, false] {
+            let mut command = f.command();
+            if from_env {
+                command.env(key, value);
+            } else {
+                fs::write(
+                    &path,
+                    format!("schema_version=1\n[runtime]\n{key}='{value}'\n"),
+                )
+                .unwrap();
+                command.arg("--config").arg(&path);
+            }
+            let output = command
+                .args(["config", "validate", "-o", "json"])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            let message = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(message.contains(key), "{message}");
+            assert!(!message.contains("private") && !message.contains("mirror.example"));
+        }
+    }
+}
+
+#[test]
+fn show_counts_only_supported_mirrors_and_redacts_inputs() {
+    let f = Fixture::new();
+    let output = f
+        .command()
+        .env(
+            "GITHUB_MIRRORS",
+            " https://good.example// , http://localhost:8080, https://private@bad.example ",
+        )
+        .args(["config", "show", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let field = report["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["key"] == "GITHUB_MIRRORS")
+        .unwrap();
+    assert_eq!(
+        field["value"],
+        serde_json::json!(["[redacted]", "[redacted]"])
+    );
+    assert_eq!(field["input"], "[redacted]");
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("private") && !text.contains(".example"));
+    }
+}
+
+#[test]
 fn invalid_management_and_proxy_file_values_are_rejected_without_secret_echo() {
     let f = Fixture::new();
     let path = f.0.join("bad.toml");

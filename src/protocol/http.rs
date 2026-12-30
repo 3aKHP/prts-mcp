@@ -721,11 +721,13 @@ async fn handle_post(
     {
         return batch_error("Invalid Request: batch length exceeds limit");
     }
-    let modern_version_header = headers
-        .get("mcp-protocol-version")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim_matches([' ', '\t']));
-    let mcp_method_header = headers.get("mcp-method").and_then(|v| v.to_str().ok());
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim_matches([' ', '\t']))
+    };
+    let modern_version_header = header("mcp-protocol-version");
 
     // Era classification (wire: era-boundary + supplemental probes).
     let messages = messages_of(&body);
@@ -735,39 +737,35 @@ async fn handle_post(
     // The frozen SDK classifies revisions before 2026-07-28 as legacy,
     // including clients that send MCP-Protocol-Version on every request.
     // Mcp-Method alone does not claim a modern protocol revision.
-    let header_names_modern =
-        modern_version_header.is_some_and(|version| version >= super::MODERN_PROTOCOL_VERSION);
-
     if any_envelope {
-        // Modern headers must agree with the envelope.
-        if modern_version_header.is_some() && mcp_method_header.is_none() {
-            return json_response(
-                    StatusCode::BAD_REQUEST,
-                    jsonrpc::error(
-                        jsonrpc::request_id(&body),
-                        -32020,
-                        &format!(
-                            "Bad Request: the request headers and body disagree: the body names method {} but the required Mcp-Method header is absent",
-                            jsonrpc::method_of(&messages[0]).unwrap_or("")
-                        ),
-                        Some(json!({ "mismatch": { "header": "(missing)", "body": format!("the body names method {}", jsonrpc::method_of(&messages[0]).unwrap_or("")) } })),
-                    ),
-                );
-        }
-        return handle_modern(shared, &body, query, headers).await;
+        let modern_headers = (!body.is_array()).then(|| dispatch::ModernHeaders {
+            version: modern_version_header,
+            method: header("mcp-method"),
+            name: header("mcp-name"),
+        });
+        let channel = resolve_channel(&query, &headers, shared.env_channel);
+        return handle_modern(shared, &body, channel, modern_headers.as_ref()).await;
     }
-    if header_names_modern {
-        // Modern headers without envelope must not fall back to legacy.
+    if let Some(version) = modern_version_header.filter(|&v| v >= super::MODERN_PROTOCOL_VERSION) {
+        // A modern revision cannot fall back to legacy. Distinguish a missing
+        // metadata object from an object missing specific reserved fields.
+        let missing = match body.pointer("/params/_meta").and_then(Value::as_object) {
+            None => vec!["_meta"],
+            Some(meta) => dispatch::REQUIRED_META
+                .into_iter()
+                .filter(|key| !meta.contains_key(*key))
+                .collect(),
+        };
         return json_response(
             StatusCode::BAD_REQUEST,
             jsonrpc::error(
                 jsonrpc::request_id(&body),
                 -32602,
                 &format!(
-                    "Invalid params: the MCP-Protocol-Version header names protocol revision {}, but the request is missing the required per-request envelope key(s): _meta",
-                    modern_version_header.unwrap_or_default()
+                    "Invalid params: the MCP-Protocol-Version header names protocol revision {version}, but the request is missing the required per-request envelope key(s): {}",
+                    missing.join(", ")
                 ),
-                Some(json!({ "envelope": { "missing": ["_meta"] } })),
+                Some(json!({ "envelope": { "missing": missing } })),
             ),
         );
     }
@@ -828,16 +826,21 @@ async fn handle_delete(shared: Arc<Shared>, session_header: Option<String>) -> R
 async fn handle_modern(
     shared: Arc<Shared>,
     body: &Value,
-    query: std::collections::HashMap<String, String>,
-    headers: HeaderMap,
+    channel: OutputChannel,
+    headers: Option<&dispatch::ModernHeaders<'_>>,
 ) -> Response {
-    let channel = resolve_channel(&query, &headers, shared.env_channel);
     let mut responses = ResponseBuffer::new(body.is_array());
     let mut worst = StatusHint::Ok;
     for message in messages_of(body) {
         let response = if message.is_object() {
-            let dispatched =
-                dispatch::handle_http_modern(message, channel, &shared.app, &shared.tools).await;
+            let dispatched = dispatch::handle_http_modern_with_headers(
+                message,
+                channel,
+                &shared.app,
+                &shared.tools,
+                headers,
+            )
+            .await;
             let WireOutcome::Response(value) = dispatched.outcome else {
                 continue;
             };
@@ -1296,6 +1299,109 @@ mod tests {
                 "io.modelcontextprotocol/clientCapabilities":{}
             }}
         })
+    }
+
+    #[cfg(repo_tests)]
+    #[tokio::test]
+    async fn modern_era_boundary_matches_every_frozen_response() {
+        let shared = shared();
+        let wire: Value = serde_json::from_str(include_str!(
+            "../../contracts/wire/http-modern/era-boundary.json"
+        ))
+        .unwrap();
+        for step in wire["steps"].as_array().unwrap() {
+            let mut headers = post_headers();
+            if let Some(fields) = step["request"]["headers"].as_object() {
+                for (key, value) in fields {
+                    headers.insert(
+                        header::HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                        value.as_str().unwrap().parse().unwrap(),
+                    );
+                }
+            }
+            let response = post(&shared, headers, &step["request"]["body"]).await;
+            let expected = &step["response"];
+            assert_eq!(
+                response.status().as_u16(),
+                expected["status"].as_u64().unwrap() as u16
+            );
+            let body: Value =
+                serde_json::from_str(expected["body_text"].as_str().unwrap()).unwrap();
+            assert_eq!(read_json(response).await, body, "{}", step["label"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn modern_header_reports_missing_meta_or_ordered_missing_keys() {
+        use crate::protocol::{
+            ENVELOPE_CLIENT_CAPABILITIES as CAPS, ENVELOPE_PROTOCOL_VERSION as VERSION,
+        };
+        let shared = shared();
+        for (meta, missing) in [
+            (json!(null), json!(["_meta"])),
+            (json!([]), json!(["_meta"])),
+            (json!({}), json!([VERSION, CAPS])),
+            (json!({CAPS:{}}), json!([VERSION])),
+        ] {
+            let mut headers = post_headers();
+            headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+            let response = post(
+                &shared,
+                headers,
+                &json!({"id":3, "method":"tools/list","params":{"_meta":meta}}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = read_json(response).await;
+            assert_eq!(error["error"]["code"], -32602);
+            assert_eq!(error["error"]["data"]["envelope"]["missing"], missing);
+        }
+    }
+
+    #[tokio::test]
+    async fn envelope_errors_precede_header_mismatches_and_method_dispatch() {
+        let shared = shared();
+        let mut body = modern_list();
+        body["method"] = json!("tools/call");
+        body["params"]["name"] = json!("test");
+        for (version, method, name, mismatch) in [
+            ("2025-03-26", "tools/list", None, "2025-03-26"),
+            ("2026-07-28", "tools/list", None, "tools/list"),
+            ("2026-07-28", "tools/call", None, "(missing)"),
+            ("2026-07-28", "tools/call", Some("other"), "other"),
+            (
+                "2026-07-28",
+                "tools/call",
+                Some("=?base64?!!?="),
+                "=?base64?!!?=",
+            ),
+            ("2026-07-28", "tools/call", Some("=?base64?dGVzdA==?="), ""),
+        ] {
+            let mut headers = post_headers();
+            headers.insert("mcp-protocol-version", version.parse().unwrap());
+            headers.insert("mcp-method", method.parse().unwrap());
+            if let Some(name) = name {
+                headers.insert("mcp-name", name.parse().unwrap());
+            }
+            let mut invalid = body.clone();
+            invalid["params"]["_meta"][crate::protocol::ENVELOPE_PROTOCOL_VERSION] = json!(12);
+            let response = post(&shared, headers.clone(), &invalid).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(read_json(response).await["error"]["code"], -32602);
+            let response = post(&shared, headers, &body).await;
+            if mismatch.is_empty() {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    read_json(response).await["error"]["message"],
+                    "Tool test not found"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let error = read_json(response).await;
+                assert_eq!(error["error"]["code"], -32020);
+                assert_eq!(error["error"]["data"]["mismatch"]["header"], mismatch);
+            }
+        }
     }
 
     #[tokio::test]

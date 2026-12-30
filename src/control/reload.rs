@@ -56,6 +56,7 @@ impl Configuration {
             return Err("配置 revision 已变化，请重新 diff".into());
         }
         let mut candidate = self.context.read()?;
+        candidate.config.validate_management()?;
         candidate.config.bundle_root = applied.config.bundle_root.clone();
         let mut changes = Vec::new();
         let before = applied.report["fields"]
@@ -108,13 +109,6 @@ impl Configuration {
         let restart = immutable != *applied.config || candidate.transport != self.transport;
         if restart && !changes.iter().any(|v| v["action"] == "restart") {
             changes.push(json!({"key":"derived_configuration","action":"restart"}));
-        }
-        for mirror in &candidate.config.github_mirrors {
-            let url =
-                reqwest::Url::parse(mirror).map_err(|_| "GITHUB_MIRRORS 必须为有效 HTTP(S) URL")?;
-            if !["http", "https"].contains(&url.scheme()) || url.host_str().is_none() {
-                return Err("GITHUB_MIRRORS 必须为有效 HTTP(S) URL".into());
-            }
         }
         if expected.is_some() && restart {
             return Err(
@@ -195,6 +189,36 @@ mod tests {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+    #[tokio::test]
+    async fn unsupported_mirrors_reject_diff_and_reload_without_disclosure() {
+        let fixture = Fixture::new();
+        fixture.write("GITHUB_MIRRORS='https://mirror.example'\n");
+        let (configuration, jobs) = fixture.load(BTreeMap::new(), BTreeMap::new());
+        let initial = jobs.snapshot();
+        for mirror in [
+            "http://mirror.example/private",
+            "https://user:private@mirror.example",
+            "https://mirror.example/?private",
+            "https://mirror.example/#private",
+            "https://127.0.0.1/private",
+            "https://[::1]/private",
+            "https://localhost/private",
+            "https://mirror..example/private",
+            r"https://mirror.example/prefix\private",
+        ] {
+            fixture.write(&format!(
+                "GITHUB_MIRRORS='https://mirror.example,{mirror}'\n"
+            ));
+            for revision in [None, Some(1)] {
+                let error = configuration.evaluate(revision).unwrap_err();
+                assert!(error.contains("GITHUB_MIRRORS"));
+                assert!(!error.contains("private") && !error.contains("mirror.example"));
+                assert_eq!(configuration.show()["revision"], 1);
+                assert!(Arc::ptr_eq(&initial.transport, &jobs.snapshot().transport));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn reload_is_atomic_revision_checked_and_redacted() {
         let fixture = Fixture::new();

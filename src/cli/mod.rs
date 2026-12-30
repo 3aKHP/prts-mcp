@@ -327,7 +327,10 @@ fn execute(cli: &Cli) -> Result<(Option<Value>, i32), error::Failure> {
         } => Ok((Some(loaded.report), 0)),
         Command::Config {
             command: ConfigCommand::Validate,
-        } => Ok((Some(json!({"schema_version":1,"valid":true})), 0)),
+        } => {
+            loaded.config.validate_management()?;
+            Ok((Some(json!({"schema_version":1,"valid":true})), 0))
+        }
         Command::Data {
             command:
                 DataCommand::Sync {

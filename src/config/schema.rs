@@ -21,7 +21,7 @@ pub fn valid_endpoint(path: &path::Path) -> bool {
     }
     #[cfg(unix)]
     {
-        path.is_absolute()
+        path.is_absolute() && !path.as_os_str().as_encoded_bytes().contains(&0)
     }
 }
 
@@ -252,6 +252,9 @@ impl Field {
             Milliseconds => Value::from(raw.parse::<f64>().map_err(|_| invalid())?),
         };
         self.read(&Item::Value(value.clone()))?;
+        if self.key == "GITHUB_MIRRORS" {
+            super::sync::validate_mirrors(&super::sync::parse_mirrors(raw))?;
+        }
         Ok(value)
     }
     pub fn read(&self, item: &Item) -> Result<std::string::String, std::string::String> {
