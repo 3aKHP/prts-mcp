@@ -329,6 +329,15 @@ fn build_story_search_index_resumable(
     descriptor: Option<&str>,
     partial_slot: Option<&PartialStoryIndexSlot>,
 ) -> Result<StorySearchIndex, String> {
+    if let Some(slot) = partial_slot {
+        let mut partial = slot.lock().expect("partial story index lock");
+        let stale = partial
+            .as_ref()
+            .is_some_and(|entry| descriptor.is_none_or(|key| entry.identity != key));
+        if stale {
+            *partial = None;
+        }
+    }
     let table = load_event_table_for_index(store)?;
     let mut event_ids = HashSet::new();
     let mut jobs = Vec::new();
@@ -431,6 +440,7 @@ fn load_index_chapters(
         .min(4)
         .min(remaining.len());
     let next = AtomicUsize::new(0);
+    let first_permanent_idx = AtomicUsize::new(usize::MAX);
     let token = cancellation::current();
     let mut results = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
@@ -439,7 +449,14 @@ fn load_index_chapters(
                     let _scope = token.clone().map(cancellation::Scope::enter);
                     let mut completed = Vec::new();
                     while cancellation::check().is_ok() {
+                        let stop_at = first_permanent_idx.load(Ordering::Acquire);
+                        if next.load(Ordering::Relaxed) >= stop_at {
+                            break;
+                        }
                         let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= first_permanent_idx.load(Ordering::Acquire) {
+                            break;
+                        }
                         let Some(&ordinal) = remaining.get(idx) else {
                             break;
                         };
@@ -461,6 +478,9 @@ fn load_index_chapters(
                                 lines: PackedLines::new(chapter.lines),
                             })
                         });
+                        if matches!(result, Err(StoryReadError::Permanent(_))) {
+                            first_permanent_idx.fetch_min(idx, Ordering::AcqRel);
+                        }
                         completed.push((ordinal, result));
                     }
                     completed
@@ -1367,6 +1387,62 @@ mod tests {
         assert!(
             super::super::reader::read_activity_from_store(&store, "ev1", true, None, 10).is_err(),
             "read_activity must propagate damaged chapter header errors"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_partial_checkpoint_is_retired_when_replacement_catalog_fails() {
+        let _test_guard = STORY_INDEX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("prts-stale-checkpoint-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_a = dir.join("a.zip");
+        let zip_b = dir.join("b.zip");
+        crate::storage::write_zip_entries(
+            &zip_a,
+            &[(
+                "zh_CN/gamedata/excel/story_review_table.json",
+                br#"{"ev1":{"entryType":"ACTIVITY","infoUnlockDatas":[{"storyTxt":"ev/ok","storyCode":"S-1","storyName":"OK"}]}}"#,
+            )],
+        )
+        .unwrap();
+        crate::storage::write_zip_entries(
+            &zip_b,
+            &[("zh_CN/gamedata/excel/story_review_table.json", b"{bad-json")],
+        )
+        .unwrap();
+
+        let store_a = ZipStore::new(&zip_a);
+        let store_b = ZipStore::new(&zip_b);
+        let datasets = Datasets::new();
+        let slot =
+            datasets.get_or_init_state::<PartialStoryIndexSlot>("story_search:partial_index");
+        let identity_a = store_a.opened_identity().unwrap().expect("identity a");
+        *slot.lock().unwrap() = Some(PartialStoryIndex {
+            identity: identity_a,
+            manifest: Vec::new(),
+            completed: std::collections::BTreeMap::new(),
+        });
+
+        // A retryable cancellation on the same archive preserves the checkpoint.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let _scope = cancellation::Scope::enter(cancelled);
+        assert!(story_search_index_with_datasets(&zip_a, &store_a, Some(&datasets)).is_err());
+        drop(_scope);
+        assert!(
+            slot.lock().unwrap().is_some(),
+            "same-identity retryable failure should preserve partial checkpoint"
+        );
+
+        // Replacing the story archive with a broken review table must retire
+        // the obsolete archive's checkpoint immediately before catalog load.
+        assert!(story_search_index_with_datasets(&zip_b, &store_b, Some(&datasets)).is_err());
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "stale partial checkpoint must be cleared when a different archive fails catalog load"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

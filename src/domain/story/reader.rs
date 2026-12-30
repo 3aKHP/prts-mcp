@@ -527,6 +527,9 @@ pub fn chapter_summary(
     }
     let path = story_zip_path(story_key);
     if store.exists(&path).unwrap_or(false) {
+        if crate::text::cancellation::check().is_err() {
+            return String::new();
+        }
         if let Ok(raw) = store.read_json(&path) {
             if let Some(info) = raw.get("storyInfo").and_then(Value::as_str) {
                 return info.trim().to_string();
