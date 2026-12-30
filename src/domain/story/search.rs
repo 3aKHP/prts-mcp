@@ -61,9 +61,10 @@ struct PartialStoryIndex {
     /// this build. If an optional supplement appears/disappears across retries,
     /// the checkpoint is discarded instead of publishing mismatched ordinals.
     manifest: Vec<JobManifestEntry>,
-    /// Only successfully parsed chapters are checkpointed so transient read
-    /// failures (even if surfaced as missing) are always retried on resume.
-    completed: std::collections::BTreeMap<usize, StorySearchChapter>,
+    /// `Some(chapter)` for parsed chapters and `None` for deterministic
+    /// permanent skips (`not found` / `JSON parse failure`) in the same pinned
+    /// archive; transient I/O errors are left absent so they are retried.
+    completed: std::collections::BTreeMap<usize, Option<StorySearchChapter>>,
 }
 
 type PartialStoryIndexSlot = Mutex<Option<PartialStoryIndex>>;
@@ -303,10 +304,13 @@ fn load_index_chapters(
     for (ordinal, result) in results {
         match result {
             Ok(chapter) => {
-                completed_map.insert(ordinal, chapter);
+                completed_map.insert(ordinal, Some(chapter));
             }
             Err(message)
-                if message.contains("not found") || message.contains("JSON parse failure") => {}
+                if message.contains("not found") || message.contains("JSON parse failure") =>
+            {
+                completed_map.insert(ordinal, None);
+            }
             Err(message) => {
                 if first_error.is_none() {
                     first_error = Some(message);
@@ -314,9 +318,9 @@ fn load_index_chapters(
             }
         }
     }
-    // An interrupted build preserves only successfully loaded chapters keyed
-    // to the opened archive identity and job manifest inside the owning
-    // generation's `Datasets`; any error/missing chapter is retried.
+    // An interrupted build preserves parsed chapters and deterministic skips
+    // keyed to the opened archive identity and job manifest inside the owning
+    // generation's `Datasets`; transient I/O errors stay uncheckpointed.
     if let Err(error) = cancellation::check() {
         if let (Some(key), Some(slot), Some(manifest)) = (identity, partial_slot, manifest) {
             if !completed_map.is_empty() {
@@ -332,7 +336,7 @@ fn load_index_chapters(
     if let Some(error) = first_error {
         return Err(error);
     }
-    Ok(completed_map.into_values().collect())
+    Ok(completed_map.into_values().flatten().collect())
 }
 
 const VALID_LINE_TYPES: [&str; 3] = ["dialog", "narration", "choice"];
@@ -675,23 +679,23 @@ mod tests {
             let mut completed = std::collections::BTreeMap::new();
             completed.insert(
                 0,
-                StorySearchChapter {
+                Some(StorySearchChapter {
                     event_id: "ev_test".into(),
                     story_key: "ch1".into(),
                     story_code: "ST-1".into(),
                     story_name: "Chapter 1".into(),
                     lines: PackedLines::new(Vec::new()),
-                },
+                }),
             );
             completed.insert(
                 1,
-                StorySearchChapter {
+                Some(StorySearchChapter {
                     event_id: "ev_supplement".into(),
                     story_key: "supp".into(),
                     story_code: "SUP-1".into(),
                     story_name: "Supplement".into(),
                     lines: PackedLines::new(Vec::new()),
-                },
+                }),
             );
             *guard = Some(PartialStoryIndex {
                 identity: identity.clone(),
@@ -730,13 +734,13 @@ mod tests {
             let mut completed = std::collections::BTreeMap::new();
             completed.insert(
                 0,
-                StorySearchChapter {
+                Some(StorySearchChapter {
                     event_id: "ev_test".into(),
                     story_key: "ch1".into(),
                     story_code: "ST-1-CACHED".into(),
                     story_name: "Chapter 1".into(),
                     lines: PackedLines::new(Vec::new()),
-                },
+                }),
             );
             *guard = Some(PartialStoryIndex {
                 identity: identity.clone(),
@@ -776,13 +780,13 @@ mod tests {
             let mut completed = std::collections::BTreeMap::new();
             completed.insert(
                 0,
-                StorySearchChapter {
+                Some(StorySearchChapter {
                     event_id: "ev_test".into(),
                     story_key: "ch1".into(),
                     story_code: "ST-1".into(),
                     story_name: "Chapter 1".into(),
                     lines: PackedLines::new(Vec::new()),
-                },
+                }),
             );
             *guard = Some(PartialStoryIndex {
                 identity: identity.clone(),

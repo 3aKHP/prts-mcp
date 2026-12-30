@@ -11,14 +11,19 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-pub struct Datasets {
-    slots: Mutex<HashMap<String, Arc<Slot>>>,
+struct DatasetSlot {
+    value: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
+    loaded: AtomicBool,
 }
 
-type Slot = Mutex<Option<Arc<dyn Any + Send + Sync>>>;
+#[derive(Default)]
+pub struct Datasets {
+    slots: Mutex<HashMap<String, Arc<DatasetSlot>>>,
+}
 
 impl Datasets {
     pub fn new() -> Self {
@@ -50,7 +55,7 @@ impl Datasets {
             let mut slots = self.slots.lock().expect("datasets lock");
             Arc::clone(slots.entry(name.to_string()).or_default())
         };
-        let mut cached = slot.lock().expect("dataset slot lock");
+        let mut cached = slot.value.lock().expect("dataset slot lock");
         if let Some(hit) = cached.as_ref() {
             if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
                 crate::diagnostics::record_hit(name);
@@ -69,6 +74,7 @@ impl Datasets {
         let value = Arc::new(value);
         crate::diagnostics::record_loaded(name, count);
         *cached = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
+        slot.loaded.store(true, Ordering::Release);
         Ok(value)
     }
 
@@ -81,7 +87,7 @@ impl Datasets {
             let mut slots = self.slots.lock().expect("datasets lock");
             Arc::clone(slots.entry(name.to_string()).or_default())
         };
-        let mut cached = slot.lock().expect("dataset slot lock");
+        let mut cached = slot.value.lock().expect("dataset slot lock");
         if let Some(hit) = cached.as_ref() {
             if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
                 return typed;
@@ -89,18 +95,19 @@ impl Datasets {
         }
         let value = Arc::new(T::default());
         *cached = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
+        slot.loaded.store(true, Ordering::Release);
         value
     }
 
-    /// Non-blocking readiness check: true iff `name` already has a populated
-    /// cache entry in this generation (returns false while a cold load holds
-    /// the slot lock).
+    /// Lock-free readiness check: true iff `name` already has a published
+    /// cache entry in this generation, unaffected by concurrent cache-hit
+    /// contention on the slot mutex.
     pub(crate) fn is_loaded(&self, name: &str) -> bool {
         let slot = {
             let slots = self.slots.lock().expect("datasets lock");
             slots.get(name).cloned()
         };
-        slot.is_some_and(|slot| slot.try_lock().is_ok_and(|cached| cached.is_some()))
+        slot.is_some_and(|slot| slot.loaded.load(Ordering::Acquire))
     }
 
     /// Slot count (diagnostics / tests).
@@ -114,7 +121,7 @@ impl Datasets {
             .collect();
         slots
             .iter()
-            .filter(|slot| slot.lock().expect("dataset slot lock").is_some())
+            .filter(|slot| slot.loaded.load(Ordering::Acquire))
             .count()
     }
 
