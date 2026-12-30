@@ -240,17 +240,21 @@ pub fn get_enemy_appearances<'a>(
         super::blocking_dispatch_with_snapshot(
             app_clone,
             |view| {
-                super::query_slots_for(
-                    "get_enemy_appearances",
-                    !stage_enemy::enemy_appearances_use_fast_slot(view),
-                )
+                let (use_sqlite_index, fast_slot) =
+                    stage_enemy::classify_enemy_appearances_route(view)
+                        .map_err(|message| format!("读取敌人出场关卡失败：{message}"))?;
+                Ok((
+                    super::query_slots_for("get_enemy_appearances", !fast_slot),
+                    use_sqlite_index,
+                ))
             },
-            move |view| match stage_enemy::build_enemy_appearances(
+            move |view, use_sqlite_index| match stage_enemy::build_enemy_appearances_routed(
                 &view,
                 &levels_path,
                 &name,
                 limit,
                 offset,
+                use_sqlite_index,
             ) {
                 Ok(data) => DispatchResult::Outcome(ToolOutcome::structured(
                     stage_enemy::render_enemy_appearances(&data),

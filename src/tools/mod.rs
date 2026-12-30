@@ -175,18 +175,18 @@ impl<T: Send + 'static> Drop for OffloadDrop<T> {
 }
 
 /// Resolve `app.snapshot()` off the async transport thread inside the query
-/// deadline, route to point vs scan slots from that single snapshot, and run
-/// `query` with the same resolved `DataView`.
-pub(crate) async fn blocking_dispatch_with_snapshot(
+/// deadline, compute routing state once from that single snapshot, and run
+/// `query` with the same resolved `DataView` and routing state.
+pub(crate) async fn blocking_dispatch_with_snapshot<R: Send + 'static>(
     app: AppHandle,
-    choose_slots: fn(&crate::domain::view::DataView) -> &'static Semaphore,
-    query: impl FnOnce(Arc<crate::domain::view::DataView>) -> DispatchResult + Send + 'static,
+    choose_slots: fn(&crate::domain::view::DataView) -> Result<(&'static Semaphore, R), String>,
+    query: impl FnOnce(Arc<crate::domain::view::DataView>, R) -> DispatchResult + Send + 'static,
 ) -> DispatchResult {
     static SNAPSHOT_SLOTS: Semaphore = Semaphore::const_new(2);
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let token = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(Arc::clone(&token));
-        let (mut view, slots) = {
+        let (mut view, slots, route) = {
             let snap_permit = SNAPSHOT_SLOTS
                 .acquire()
                 .await
@@ -199,13 +199,18 @@ pub(crate) async fn blocking_dispatch_with_snapshot(
                 crate::text::cancellation::check()?;
                 let view = app.snapshot();
                 crate::text::cancellation::check()?;
-                let slots = choose_slots(&view);
-                Ok((OffloadDrop(Some(view)), slots))
+                let (slots, route) = choose_slots(&view).map_err(SnapshotRouteError::Route)?;
+                Ok::<_, SnapshotRouteError>((OffloadDrop(Some(view)), slots, route))
             })
             .await
             {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(error)) => return DispatchResult::RpcError(-32603, error),
+                Ok(Ok(triple)) => triple,
+                Ok(Err(SnapshotRouteError::Cancelled(error))) => {
+                    return DispatchResult::RpcError(-32603, error);
+                }
+                Ok(Err(SnapshotRouteError::Route(text))) => {
+                    return DispatchResult::Outcome(output::ToolOutcome::text(text));
+                }
                 Err(error) => {
                     return DispatchResult::RpcError(
                         -32603,
@@ -222,7 +227,7 @@ pub(crate) async fn blocking_dispatch_with_snapshot(
             if let Err(error) = crate::text::cancellation::check() {
                 return DispatchResult::RpcError(-32603, error);
             }
-            query(view)
+            query(view, route)
         })
         .await
         .unwrap_or_else(|e| DispatchResult::RpcError(-32603, format!("Query worker failed: {e}")))
@@ -234,6 +239,17 @@ pub(crate) async fn blocking_dispatch_with_snapshot(
             format!("Query timed out after {} seconds", QUERY_TIMEOUT.as_secs()),
         )
     })
+}
+
+enum SnapshotRouteError {
+    Cancelled(String),
+    Route(String),
+}
+
+impl From<String> for SnapshotRouteError {
+    fn from(value: String) -> Self {
+        Self::Cancelled(value)
+    }
 }
 
 /// Bound queueing and execution together. The waiter owns cancellation, but

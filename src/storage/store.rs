@@ -221,7 +221,10 @@ impl ZipDirectoryBackend {
                 format!("Dataset zip entry exceeds {max_bytes}-byte limit: {display_path}"),
             )));
         }
-        String::from_utf8(bytes).map_err(|e| StoreError::Io(std::io::Error::other(e)))
+        String::from_utf8(bytes).map_err(|e| StoreError::BadJson {
+            path: display_path.to_string(),
+            message: e.to_string(),
+        })
     }
 }
 
@@ -292,9 +295,13 @@ impl DirectoryStore {
         match &self.backend {
             DirectoryBackend::Fs => {
                 let target = self.resolve(path)?;
-                std::fs::read_to_string(&target).map_err(|e| match e.kind() {
+                let bytes = std::fs::read(&target).map_err(|e| match e.kind() {
                     std::io::ErrorKind::NotFound => StoreError::NotFound(path.to_string()),
                     _ => StoreError::Io(e),
+                })?;
+                String::from_utf8(bytes).map_err(|e| StoreError::BadJson {
+                    path: path.to_string(),
+                    message: e.to_string(),
                 })
             }
             DirectoryBackend::Database {
@@ -305,7 +312,10 @@ impl DirectoryStore {
                 let bytes = database
                     .raw(namespace, &normalized)
                     .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
-                String::from_utf8(bytes).map_err(|e| StoreError::Io(std::io::Error::other(e)))
+                String::from_utf8(bytes).map_err(|e| StoreError::BadJson {
+                    path: path.to_string(),
+                    message: e.to_string(),
+                })
             }
             DirectoryBackend::Zip { archive, prefix } => {
                 let normalized = normalize_path(path)?;

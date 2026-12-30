@@ -360,26 +360,25 @@ fn resolve_enemy_id(view: &DataView, name: &str) -> Result<Option<String>, Strin
 
 /// `buildEnemyAppearances`: Err carries the exact message text.
 /// Single source of truth for whether `get_enemy_appearances` can serve from
-/// the precomputed SQLite index instead of scanning level files.
-pub(crate) fn enemy_appearances_use_sqlite_index(view: &DataView) -> bool {
-    view.database().is_some_and(|db| {
-        db.metadata("appearances_unavailable")
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some("1")
-    })
+/// the precomputed SQLite index instead of scanning level files. Propagates
+/// SQLite metadata read failures instead of silently misclassifying them.
+pub(crate) fn enemy_appearances_use_sqlite_index(view: &DataView) -> Result<bool, String> {
+    let Some(db) = view.database() else {
+        return Ok(false);
+    };
+    Ok(db.metadata("appearances_unavailable")?.as_deref() != Some("1"))
 }
 
-/// True when `get_enemy_appearances` will perform a fast indexed/cached lookup
-/// (either SQLite index or already-populated JSON generation cache) rather than
-/// a cold level-file scan.
-pub(crate) fn enemy_appearances_use_fast_slot(view: &DataView) -> bool {
-    enemy_appearances_use_sqlite_index(view)
+/// Resolve both whether SQLite serves `get_enemy_appearances` and whether the
+/// call can use the fast point-query lane, once per request.
+pub(crate) fn classify_enemy_appearances_route(view: &DataView) -> Result<(bool, bool), String> {
+    let use_sqlite_index = enemy_appearances_use_sqlite_index(view)?;
+    let fast_slot = use_sqlite_index
         || view.levels_root.is_none()
         || view
             .datasets
-            .is_loaded("stage_enemy:enemy_appearance_index")
+            .is_loaded("stage_enemy:enemy_appearance_index");
+    Ok((use_sqlite_index, fast_slot))
 }
 
 pub fn build_enemy_appearances(
@@ -388,6 +387,19 @@ pub fn build_enemy_appearances(
     name: &str,
     limit: i64,
     offset: i64,
+) -> Result<Value, String> {
+    let use_sqlite_index = enemy_appearances_use_sqlite_index(view)
+        .map_err(|message| format!("读取敌人出场关卡失败：{message}"))?;
+    build_enemy_appearances_routed(view, levels_path, name, limit, offset, use_sqlite_index)
+}
+
+pub(crate) fn build_enemy_appearances_routed(
+    view: &DataView,
+    levels_path: &Path,
+    name: &str,
+    limit: i64,
+    offset: i64,
+    use_sqlite_index: bool,
 ) -> Result<Value, String> {
     if let Some(err) = messages::validate_bounds("limit", limit, Some(1), Some(200))
         .or_else(|| messages::validate_bounds("offset", offset, Some(0), None))
@@ -407,7 +419,7 @@ pub fn build_enemy_appearances(
         }
         Err(message) => return Err(format!("读取敌人出场关卡失败：{message}")),
     };
-    let appearances = if enemy_appearances_use_sqlite_index(view) {
+    let appearances = if use_sqlite_index {
         view.database()
             .expect("indexed appearances require database")
             .enemy_appearances(&enemy_id)
