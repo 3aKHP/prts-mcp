@@ -130,9 +130,10 @@ pub(crate) fn story_search_index_with_datasets(
     }
     // Evict any obsolete generation's index before starting a potentially
     // interrupted rebuild so we never retain both an old complete index and a
-    // new partial checkpoint simultaneously.
+    // new partial checkpoint simultaneously, and mark the slot unloaded until
+    // the rebuild succeeds.
     if guard.current.take().is_some() {
-        crate::diagnostics::record_loaded(SLOT, 0);
+        crate::diagnostics::record_load_failed(SLOT);
     }
     crate::diagnostics::record_miss(SLOT);
     let identity_key = identity.unwrap_or_default();

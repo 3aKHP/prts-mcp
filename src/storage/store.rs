@@ -378,8 +378,21 @@ impl JsonStore for DirectoryStore {
     fn exists(&self, path: &str) -> Result<bool, StoreError> {
         match &self.backend {
             DirectoryBackend::Fs => {
-                // Unsafe paths propagate (TS throws); the `?` keeps that error.
-                Ok(self.resolve(path)?.is_file())
+                // Unsafe paths propagate (TS throws); distinguish confirmed
+                // absence (`NotFound` / `NotADirectory`) from transient I/O errors.
+                let full = self.resolve(path)?;
+                match std::fs::metadata(&full) {
+                    Ok(meta) => Ok(meta.is_file()),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(err) => Err(StoreError::Io(err)),
+                }
             }
             DirectoryBackend::Database {
                 database,

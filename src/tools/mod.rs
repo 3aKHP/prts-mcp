@@ -178,7 +178,7 @@ pub(crate) async fn blocking_dispatch_with_snapshot(
     tokio::time::timeout(QUERY_TIMEOUT, async {
         let token = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(Arc::clone(&token));
-        let (view, slots) = {
+        let (mut view, slots) = {
             let snap_permit = SNAPSHOT_SLOTS
                 .acquire()
                 .await
@@ -192,7 +192,7 @@ pub(crate) async fn blocking_dispatch_with_snapshot(
                 let view = app.snapshot();
                 crate::text::cancellation::check()?;
                 let slots = choose_slots(&view);
-                Ok((view, slots))
+                Ok((OffloadDrop(Some(view)), slots))
             })
             .await
             {
@@ -206,7 +206,6 @@ pub(crate) async fn blocking_dispatch_with_snapshot(
                 }
             }
         };
-        let mut view = OffloadDrop(Some(view));
         let permit = slots.acquire().await.expect("query semaphore remains open");
         let view = view.0.take().expect("view retained until permit acquired");
         tokio::task::spawn_blocking(move || {

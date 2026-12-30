@@ -268,10 +268,16 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     continue;
                 };
                 let path = level_path(level_id);
-                // Leave negative probes and transient I/O errors uncheckpointed
-                // so a storage hiccup followed by cancellation is retried.
-                if !store.exists(&path).unwrap_or(false) {
-                    continue;
+                // Checkpoint confirmed-absent levels so partial datasets on slow
+                // storage make forward progress across retries, while leaving
+                // transient filesystem I/O errors uncheckpointed for retry.
+                match store.exists(&path) {
+                    Ok(false) => {
+                        state.completed.insert(ordinal, Vec::new());
+                        continue;
+                    }
+                    Err(_) => continue,
+                    Ok(true) => {}
                 }
                 // Reverse lookup only counts wave actions. Map tiles, routes,
                 // and enemy attribute overrides are used by other tools, not

@@ -559,16 +559,21 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
         let _cancel = crate::tools::CancelOnDrop(Arc::clone(&token));
         let app = shared.app.clone();
         let snap_token = Arc::clone(&token);
-        let (view, permit) = match tokio::task::spawn_blocking(move || {
+        let (effective_backend, has_database, permit) = match tokio::task::spawn_blocking(move || {
             let _scope = crate::text::cancellation::Scope::enter(snap_token);
             crate::text::cancellation::check()?;
             let view = app.snapshot();
             crate::text::cancellation::check()?;
-            Ok::<_, String>((view, permit))
+            let effective = view.effective_backend();
+            let has_db = view.database.is_some();
+            // Drop the DataView snapshot on this blocking worker rather than
+            // handing an Arc<DataView> across the async join boundary.
+            drop(view);
+            Ok::<_, String>((effective, has_db, permit))
         })
         .await
         {
-            Ok(Ok(pair)) => pair,
+            Ok(Ok(triple)) => triple,
             Ok(Err(_)) => return diagnostics_timeout(),
             Err(error) => {
                 crate::log_err(&format!("Diagnostics worker failed: {error}"));
@@ -590,9 +595,9 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
             let config = app.config();
             snapshot["data_backend"] = json!({
                 "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
-                "effective": view.effective_backend(),
-                "fallback": config.allow_json_fallback && view.effective_backend() == "json",
-                "fallback_reason": (config.allow_json_fallback && view.database.is_none()).then_some("no_validated_database"),
+                "effective": effective_backend,
+                "fallback": config.allow_json_fallback && effective_backend == "json",
+                "fallback_reason": (config.allow_json_fallback && !has_database).then_some("no_validated_database"),
             });
             json_response(StatusCode::OK, snapshot)
         })
