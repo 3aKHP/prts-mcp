@@ -201,9 +201,7 @@ pub(crate) async fn blocking_dispatch_with_snapshot<R: Send + 'static>(
             match tokio::task::spawn_blocking(move || {
                 let _snap_permit = snap_permit;
                 let _scope = crate::text::cancellation::Scope::enter(token);
-                crate::text::cancellation::check()?;
-                let view = app.snapshot();
-                crate::text::cancellation::check()?;
+                let view = app.snapshot_cancellable()?;
                 let (slots, route) = choose_slots(&view).map_err(SnapshotRouteError::Route)?;
                 Ok::<_, SnapshotRouteError>((OffloadDrop(Some(view)), slots, route))
             })

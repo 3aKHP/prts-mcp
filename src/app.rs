@@ -156,11 +156,11 @@ impl SnapshotSlot {
     ) -> Result<Arc<DataView>, String> {
         let mut state = self.state.lock().expect("snapshot slot lock");
         loop {
-            if let Some(view) = state.view.as_ref() {
-                return Ok(Arc::clone(view));
-            }
             if cancellable {
                 crate::text::cancellation::check()?;
+            }
+            if let Some(view) = state.view.as_ref() {
+                return Ok(Arc::clone(view));
             }
             if !state.initializing {
                 state.initializing = true;
@@ -246,6 +246,9 @@ impl DataState {
             crate::log_warn(&error);
             self.invalidate();
             return Ok(Arc::new(DataView::unavailable()));
+        }
+        if cancellable {
+            crate::text::cancellation::check()?;
         }
         Ok(view)
     }

@@ -83,13 +83,13 @@ impl Datasets {
         };
         let mut state = slot.state.lock().expect("dataset slot lock");
         loop {
+            crate::text::cancellation::check()?;
             if let Some(hit) = state.value.as_ref() {
                 if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
                     crate::diagnostics::record_hit(name);
                     return Ok(typed);
                 }
             }
-            crate::text::cancellation::check()?;
             if !state.loading {
                 state.loading = true;
                 break;

@@ -242,20 +242,21 @@ struct PartialAppearanceBuild {
 }
 
 fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, String> {
-    view.datasets.get_or_load_counted(
+    // Preserve per-generation scan progress across caller timeouts so slow cold
+    // builds finish on retry without publishing partial data; retain checkpoints
+    // until Datasets::get_or_load_counted actually publishes the index.
+    let progress = view
+        .datasets
+        .get_or_init_state::<std::sync::Mutex<PartialAppearanceBuild>>(
+            "stage_enemy:enemy_appearance_progress",
+        );
+    let result = view.datasets.get_or_load_counted(
         "stage_enemy:enemy_appearance_index",
         || {
             let stages = stages_map(view)?;
             let Some(store) = levels_store(view) else {
                 return Ok(crate::domain::enemy_db::OrderedMap::new());
             };
-            // Preserve per-generation scan progress across caller timeouts so
-            // slow cold builds finish on retry without publishing partial data.
-            let progress = view
-                .datasets
-                .get_or_init_state::<std::sync::Mutex<PartialAppearanceBuild>>(
-                    "stage_enemy:enemy_appearance_progress",
-                );
             let mut state = progress.lock().expect("enemy appearance progress lock");
             let entries: Vec<(&String, &Value)> = stages.iter().collect();
             let mut first_io_error: Option<String> = None;
@@ -314,15 +315,19 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                 state.completed.insert(ordinal, counts);
             }
             // Recheck cancellation and ensure no stage hit a transient I/O
-            // failure before consuming the checkpoint and publishing the index.
+            // failure before aggregating; keep `state.completed` intact until
+            // the cache accepts the completed index so a late deadline never
+            // discards resumable scan progress.
             crate::text::cancellation::check()?;
             if let Some(error) = first_io_error {
                 return Err(error);
             }
-            let completed = std::mem::take(&mut state.completed);
             let mut index = AppearanceIndex::new();
             for (ordinal, (stage_id, _)) in entries.iter().enumerate() {
-                if let Some(counts) = completed.get(&ordinal) {
+                if ordinal % 64 == 0 {
+                    crate::text::cancellation::check()?;
+                }
+                if let Some(counts) = state.completed.get(&ordinal) {
                     for (enemy_id, count) in counts {
                         if let Some(entry) = index.get_mut(enemy_id) {
                             entry.push(((*stage_id).clone(), *count));
@@ -332,10 +337,17 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     }
                 }
             }
+            crate::text::cancellation::check()?;
             Ok(index)
         },
         |index| index.len() as u64,
-    )
+    );
+    if result.is_ok() {
+        if let Ok(mut state) = progress.lock() {
+            state.completed.clear();
+        }
+    }
+    result
 }
 
 /// enemyId → [(stageId, spawn count)] in stage-table + level-file order.

@@ -148,6 +148,7 @@ pub(crate) fn story_search_index_with_datasets(
     let cache = cache();
     cancellation::check()?;
     let identity = store.opened_identity()?;
+    let mut build_superseded = false;
     {
         let mut guard = cache.state.lock().expect("story index lock");
         loop {
@@ -158,6 +159,13 @@ pub(crate) fn story_search_index_with_datasets(
                     crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
                     return Ok(Arc::clone(index));
                 }
+            }
+            // A reader pinned to an older replaced archive must never evict or
+            // replace the newer active generation's shared index; build locally
+            // against its pinned archive instead.
+            if store.is_superseded() {
+                build_superseded = true;
+                break;
             }
             if !guard.building {
                 guard.building = true;
@@ -178,10 +186,17 @@ pub(crate) fn story_search_index_with_datasets(
             guard = next;
         }
     }
-    let mut build_guard = StoryBuildGuard { cache, done: false };
     let identity_key = identity.unwrap_or_default();
     let partial_slot =
         datasets.map(|ds| ds.get_or_init_state::<PartialStoryIndexSlot>(PARTIAL_SLOT));
+    if build_superseded {
+        return Ok(Arc::new(build_story_search_index_resumable(
+            store,
+            (!identity_key.is_empty()).then_some(identity_key.as_str()),
+            partial_slot.as_deref(),
+        )?));
+    }
+    let mut build_guard = StoryBuildGuard { cache, done: false };
     let index = Arc::new(build_story_search_index_resumable(
         store,
         (!identity_key.is_empty()).then_some(identity_key.as_str()),
@@ -190,8 +205,10 @@ pub(crate) fn story_search_index_with_datasets(
     {
         let mut guard = cache.state.lock().expect("story index lock");
         guard.builds += 1;
-        crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
-        guard.current = Some((identity_key, Arc::clone(&index)));
+        if !store.is_superseded() {
+            crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
+            guard.current = Some((identity_key, Arc::clone(&index)));
+        }
         guard.building = false;
         build_guard.done = true;
     }

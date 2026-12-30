@@ -76,10 +76,10 @@ pub fn operator_artwork<'a>(app: &'a AppHandle, arguments: &'a Value) -> Dispatc
             static LOCAL_IMAGES: Semaphore = Semaphore::const_new(2);
             let app = app.clone();
             return super::blocking_dispatch(&LOCAL_IMAGES, move || {
-                let view = app.snapshot();
-                if let Err(error) = crate::text::cancellation::check() {
-                    return DispatchResult::RpcError(-32603, error);
-                }
+                let view = match super::snapshot_for_tool(&app) {
+                    Ok(view) => view,
+                    Err(error) => return DispatchResult::RpcError(-32603, error),
+                };
                 let outcome = if action == "list" {
                     list_artworks_local(&view, &operator_name, app.config())
                 } else {
