@@ -8,7 +8,7 @@
 //! new snapshot while in-flight calls keep reading the retained old tree.
 
 pub use crate::domain::view::DataView;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::config::{DataBackend, RuntimeConfig};
 
@@ -120,18 +120,21 @@ fn activation_signature(config: &RuntimeConfig) -> String {
 /// Shared dynamic data state with signature-keyed snapshot caching: same
 /// pointer files → same `Arc<DataView>` (cheap steady state); a changed
 /// signature re-resolves. In-flight callers keep their old snapshot.
-type CachedView = Option<(String, Arc<DataView>)>;
+struct CachedView {
+    signature: String,
+    view: Arc<OnceLock<Arc<DataView>>>,
+}
 
 pub struct DataState {
     config: Arc<RuntimeConfig>,
-    cache: Arc<RwLock<CachedView>>,
+    cache: Mutex<Option<CachedView>>,
 }
 
 impl DataState {
     pub fn new(config: Arc<RuntimeConfig>) -> Self {
         Self {
             config,
-            cache: Arc::new(RwLock::new(None)),
+            cache: Mutex::new(None),
         }
     }
 
@@ -156,32 +159,39 @@ impl DataState {
 
     fn snapshot_resolved(&self) -> Arc<DataView> {
         let signature = activation_signature(&self.config);
-        if let Some((cached_signature, view)) = self.cache.read().expect("DataState lock").as_ref()
+        // Share a single cold open per signature. Hashing and dropping an old
+        // generation happen outside the cache lock. An invalidated initializer
+        // can finish for its callers but cannot republish its old generation.
+        let mut cache = self.cache.lock().expect("DataState lock");
+        let previous = if cache
+            .as_ref()
+            .is_none_or(|entry| entry.signature != signature)
         {
-            if cached_signature == &signature {
-                return Arc::clone(view);
-            }
-        }
-        let mut guard = self.cache.write().expect("DataState lock");
-        if let Some((cached_signature, view)) = guard.as_ref() {
-            if cached_signature == &signature {
-                return Arc::clone(view);
-            }
-        }
-        let view = Arc::new(resolve_view(&self.config));
-        crate::log_info(&format!(
-            "Data backend preference={:?}, effective={}, JSON fallback permitted={}",
-            self.config.data_backend,
-            view.effective_backend(),
-            self.config.allow_json_fallback
-        ));
-        *guard = Some((signature, Arc::clone(&view)));
-        Arc::clone(&view)
+            cache.replace(CachedView {
+                signature,
+                view: Arc::default(),
+            })
+        } else {
+            None
+        };
+        let slot = Arc::clone(&cache.as_ref().expect("snapshot slot installed").view);
+        drop(cache);
+        drop(previous);
+        Arc::clone(slot.get_or_init(|| {
+            let view = Arc::new(resolve_view(&self.config));
+            crate::log_info(&format!(
+                "Data backend preference={:?}, effective={}, JSON fallback permitted={}",
+                self.config.data_backend,
+                view.effective_backend(),
+                self.config.allow_json_fallback
+            ));
+            view
+        }))
     }
 
     /// Test/refresh hook: force the next snapshot to re-resolve.
     pub fn invalidate(&self) {
-        *self.cache.write().expect("DataState lock") = None;
+        let _previous = self.cache.lock().expect("DataState lock").take();
     }
 
     pub fn config(&self) -> &Arc<RuntimeConfig> {
@@ -204,6 +214,15 @@ pub struct App {
     pub data: Arc<DataState>,
     pub handle: AppHandle,
     pub tools: Arc<Vec<crate::tools::ToolEntry>>,
+}
+
+fn server_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    // Leave room beyond the seven query slots and two local image jobs
+    // for background sync, control requests, diagnostics and Tokio file I/O.
+    tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(32)
+        .enable_all()
+        .build()
 }
 
 impl App {
@@ -309,12 +328,7 @@ impl App {
     /// `prts-mcp` bin parses PORT like python `int()` and exits 1 on a
     /// non-numeric value (only reached when PRTS_TRANSPORT=http).
     pub fn run_http_profile(self, profile: HttpProfile) -> std::io::Result<()> {
-        let mut builder = tokio::runtime::Builder::new_multi_thread();
-        if self.config.data_backend == DataBackend::Sqlite {
-            // Seven query slots plus room for sync and async filesystem work.
-            builder.max_blocking_threads(8);
-        }
-        let runtime = builder.enable_all().build()?;
+        let runtime = server_runtime()?;
         let signal = Arc::new(std::sync::atomic::AtomicI32::new(0));
         let reason = signal.clone();
         let result = runtime.block_on(async move {
@@ -409,12 +423,7 @@ impl App {
     }
 
     pub fn run_stdio(self) -> i32 {
-        let mut builder = tokio::runtime::Builder::new_multi_thread();
-        if self.config.data_backend == DataBackend::Sqlite {
-            // Seven query slots plus room for sync and async filesystem work.
-            builder.max_blocking_threads(8);
-        }
-        let runtime = builder.enable_all().build().expect("tokio runtime builds");
+        let runtime = server_runtime().expect("tokio runtime builds");
         let signal = Arc::new(std::sync::atomic::AtomicI32::new(0));
         let reason = signal.clone();
         let result = runtime.block_on(async move {
@@ -513,6 +522,37 @@ mod tests {
             db.execute("INSERT INTO meta VALUES(?1,?2)", [key, value])
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn invalidation_during_cold_open_cannot_republish_the_old_snapshot() {
+        let root = temp_root("cold-open");
+        let path = root.join("fixture.sqlite");
+        database(&path);
+        let mut config = config_for(&root);
+        config.custom_database = Some(path.clone());
+        let state = Arc::new(DataState::new(Arc::new(config)));
+
+        // Pause the cold reader exactly at admission, before hashing or SQLite I/O.
+        let flight = crate::storage::admission::flight(&path).unwrap();
+        let gate = flight.lock().unwrap();
+        let reader = Arc::clone(&state);
+        let opening = std::thread::spawn(move || reader.snapshot());
+        let start = std::time::Instant::now();
+        while Arc::strong_count(&flight) == 1 {
+            assert!(!opening.is_finished() && start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(state.cache.try_lock().is_ok());
+        state.invalidate();
+        drop(gate);
+        let old = opening.join().unwrap();
+        assert!(old.database.is_some());
+        let current = state.snapshot();
+        assert!(!Arc::ptr_eq(&old, &current));
+        assert!(Arc::ptr_eq(&current, &state.snapshot()));
+        drop((old, current, state));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

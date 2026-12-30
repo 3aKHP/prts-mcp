@@ -21,6 +21,7 @@ const code=`#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <assert.h>
+#include <string.h>
 uint8_t *prts_re_compile(const char*,size_t,int,int*,char*,int);
 void prts_re_free(void*);
 int prts_re_exec(const uint8_t*,const uint16_t*,int,int,int*,int*,int (*)(void*),void*);
@@ -41,7 +42,30 @@ static void check(const char *p,size_t n,const uint16_t *text,int size,int rejec
  if(matched) assert(from>=0&&to>=from&&to<=size);
  prts_re_free(bc);
 }
+static void check_heap_limit(void) {
+ const size_t n=6*1024*1024;
+ char *pattern=malloc(n+1), error[256]={0};
+ assert(pattern);
+ memset(pattern,'a',n);
+ pattern[n]=0;
+ int length=0,from=-1,to=-1;
+ assert(!prts_re_compile(pattern,n,18,&length,error,256));
+ assert(strcmp(error,"Regular expression heap limit exceeded")==0);
+ free(pattern);
+ uint8_t *bc=prts_re_compile("^(a)*$",6,18,&length,error,256);
+ assert(bc);
+ const int units=1<<20;
+ uint16_t *text=malloc(units*sizeof(*text));
+ assert(text);
+ for(int i=0;i<units;i++) text[i]='a';
+ assert(prts_re_exec(bc,text,units,0,&from,&to,NULL,NULL)==-4);
+ assert(prts_re_exec(bc,text,3,0,&from,&to,NULL,NULL)==1);
+ assert(from==0&&to==3);
+ free(text);
+ prts_re_free(bc);
+}
 int main(void) {
+ check_heap_limit();
  ${tests.join('\n')}
  puts("NATIVE_ASAN_PASS: ${corpus.length} cases");
  return 0;

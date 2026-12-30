@@ -6,6 +6,7 @@
 //! local generation that can swap mid-call).
 
 use serde_json::Value;
+use tokio::sync::Semaphore;
 
 use super::output::{ImageBlock, ToolOutcome};
 use super::zodish::{validation_error, Args};
@@ -70,21 +71,28 @@ pub fn operator_artwork<'a>(app: &'a AppHandle, arguments: &'a Value) -> Dispatc
             ));
         }
 
-        let outcome = if config.local_image {
-            let view = app.snapshot();
-            if action == "list" {
-                list_artworks_local(&view, &operator_name, config)
-            } else {
-                let artwork_id = artwork_id.unwrap_or_default();
-                get_artwork_local(
-                    &view,
-                    &operator_name,
-                    &artwork_id,
-                    variant.as_deref(),
-                    config,
-                )
-            }
-        } else if action == "list" {
+        if config.local_image {
+            static LOCAL_IMAGES: Semaphore = Semaphore::const_new(2);
+            let app = app.clone();
+            return super::blocking_dispatch(&LOCAL_IMAGES, move || {
+                let view = app.snapshot();
+                let outcome = if action == "list" {
+                    list_artworks_local(&view, &operator_name, app.config())
+                } else {
+                    get_artwork_local(
+                        &view,
+                        &operator_name,
+                        artwork_id.as_deref().unwrap_or_default(),
+                        variant.as_deref(),
+                        app.config(),
+                    )
+                };
+                DispatchResult::Outcome(outcome_to_tool(outcome))
+            })
+            .await;
+        }
+
+        let outcome = if action == "list" {
             mediawiki::list_artworks_mediawiki(app.wiki_transport(), &operator_name).await
         } else {
             let artwork_id = artwork_id.unwrap_or_default();
@@ -99,4 +107,69 @@ pub fn operator_artwork<'a>(app: &'a AppHandle, arguments: &'a Value) -> Dispatc
         };
         DispatchResult::Outcome(outcome_to_tool(outcome))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::OutputChannel;
+    use serde_json::json;
+    use std::fs;
+
+    #[tokio::test]
+    async fn local_list_and_get_preserve_all_output_channels() {
+        let root = std::env::temp_dir().join(format!("prts-artwork-{}", uuid::Uuid::new_v4()));
+        let generation = root.join("active");
+        fs::create_dir_all(&generation).unwrap();
+        fs::write(
+            root.join(".images_meta.json"),
+            r#"{"generation_root":"active"}"#,
+        )
+        .unwrap();
+        let name = "阿米娅(近卫)";
+        let id = "char_1001_amiya2#1";
+        let index = json!({
+            "schemaVersion": "akdp-images/v1",
+            "artworks": { (id): { "preview": {
+                "file": "tiny.png", "w": 1, "h": 1, "bytes": 3, "sha256": "fixture"
+            }}}
+        });
+        fs::write(generation.join("index.json"), index.to_string()).unwrap();
+        fs::write(generation.join("tiny.png"), [1, 2, 3]).unwrap();
+        let mut config = crate::config::RuntimeConfig::from_lookup(|key| match key {
+            "LOCAL_IMAGE" | "IMAGES_ENABLED" => Some("true".into()),
+            "GAMEDATA_PATH" => Some(root.to_string_lossy().into_owned()),
+            _ => None,
+        });
+        config.images_path = root.clone();
+        let app = AppHandle::from_config(&config);
+        let view = app.snapshot();
+        for (args, expected) in [
+            (
+                json!({"operator_name":name, "action":"list"}),
+                list_artworks_local(&view, name, &config),
+            ),
+            (
+                json!({"operator_name":name, "action":"get", "artwork_id":id, "variant":"preview"}),
+                get_artwork_local(&view, name, id, Some("preview"), &config),
+            ),
+        ] {
+            let DispatchResult::Outcome(actual) = operator_artwork(&app, &args).await else {
+                panic!("local artwork worker failed");
+            };
+            assert!(actual.structured.is_some());
+            if args["action"] == "get" {
+                assert_eq!(actual.image.as_ref().unwrap().data, "AQID");
+            }
+            let expected = outcome_to_tool(expected);
+            for channel in [
+                OutputChannel::Content,
+                OutputChannel::Structured,
+                OutputChannel::Both,
+            ] {
+                assert_eq!(actual.render(channel), expected.render(channel));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }

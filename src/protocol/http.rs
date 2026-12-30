@@ -500,11 +500,28 @@ fn not_found() -> Response {
     response
 }
 
+async fn debug_response(snapshot: impl FnOnce() -> Value + Send + 'static) -> Response {
+    static DIAGNOSTICS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = DIAGNOSTICS
+        .acquire()
+        .await
+        .expect("diagnostics semaphore remains open");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        json_response(StatusCode::OK, snapshot())
+    })
+    .await
+    .unwrap_or_else(|error| {
+        crate::log_err(&format!("Diagnostics worker failed: {error}"));
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
+}
+
 async fn debug_cache(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
     if !shared.debug_authorized(&headers) {
         return not_found();
     }
-    json_response(StatusCode::OK, crate::diagnostics::cache_snapshot())
+    debug_response(crate::diagnostics::cache_snapshot).await
 }
 
 async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
@@ -517,16 +534,19 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
     }
     let observations = shared.sessions.observations().await;
     let idle_timeout = shared.sessions.idle_timeout_ms();
-    let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
-    let view = shared.app.snapshot();
-    let config = shared.app.config();
-    snapshot["data_backend"] = json!({
-        "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
-        "effective": view.effective_backend(),
-        "fallback": config.allow_json_fallback && view.effective_backend() == "json",
-        "fallback_reason": (config.allow_json_fallback && view.database.is_none()).then_some("no_validated_database"),
-    });
-    json_response(StatusCode::OK, snapshot)
+    debug_response(move || {
+        let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
+        let view = shared.app.snapshot();
+        let config = shared.app.config();
+        snapshot["data_backend"] = json!({
+            "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
+            "effective": view.effective_backend(),
+            "fallback": config.allow_json_fallback && view.effective_backend() == "json",
+            "fallback_reason": (config.allow_json_fallback && view.database.is_none()).then_some("no_validated_database"),
+        });
+        snapshot
+    })
+    .await
 }
 
 async fn mcp_endpoint(
@@ -993,6 +1013,26 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn debug_snapshots_run_off_worker_and_preserve_auth_and_schema() {
+        let worker = std::thread::current().id();
+        let response = debug_response(move || json!(std::thread::current().id() != worker)).await;
+        assert_eq!(read_json(response).await, true);
+
+        let mut shared = shared();
+        Arc::get_mut(&mut shared).unwrap().debug_token = Some("test".into());
+        let denied = debug_metrics(State(shared.clone()), HeaderMap::new()).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test".parse().unwrap());
+        let metrics = debug_metrics(State(shared.clone()), headers.clone()).await;
+        let metrics = read_json(metrics).await;
+        assert_eq!(metrics["schema_version"], "prts-mcp.rust.metrics/v1");
+        assert_eq!(metrics["data_backend"]["preference"], "sqlite");
+        let cache = debug_cache(State(shared), headers).await;
+        assert_eq!(read_json(cache).await.as_object().unwrap().len(), 11);
     }
 
     #[tokio::test]

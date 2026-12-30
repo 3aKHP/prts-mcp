@@ -41,6 +41,8 @@ unsafe extern "C" {
 pub(crate) const IGNORE_CASE: i32 = 2;
 pub(crate) const DOT_ALL: i32 = 8;
 const UNICODE: i32 = 16;
+// Bridge-specific result, outside QuickJS's LRE_RET_* range.
+const PRTS_RE_HEAP_LIMIT: c_int = -4;
 
 enum Prefix {
     Exact(String),
@@ -265,6 +267,7 @@ impl JsRegex {
                 }
                 Ok(Some((from as usize, to as usize)))
             }
+            PRTS_RE_HEAP_LIMIT => Err("Regular expression heap limit exceeded".into()),
             error => Err(format!(
                 "Native regular expression execution failed ({error})"
             )),
@@ -494,6 +497,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn heap_limits_are_per_call_and_leave_bytecode_reusable() {
+        let limit = "Regular expression heap limit exceeded";
+        // Each literal expands to a three-byte instruction.
+        let large = "a".repeat(6 * 1024 * 1024);
+        assert_eq!(JsRegex::compile(&large).err().as_deref(), Some(limit));
+        // Repeated captures grow the backtracking stack even on a match.
+        let regex = JsRegex::compile("^(a)*$").unwrap();
+        assert_eq!(regex.is_match(&large[..1 << 20]).unwrap_err(), limit);
+        assert!(regex.is_match("aaa").unwrap());
     }
 
     #[test]

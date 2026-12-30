@@ -74,6 +74,7 @@ pub(crate) fn build_character_appearances_from_store(
     let name_lower = name.to_lowercase();
     let mut appearances: Vec<Value> = Vec::new();
     for chapter in index.chapters.iter() {
+        crate::text::cancellation::check()?;
         if let Some(scope) = scope {
             if chapter.event_id != scope {
                 continue;
@@ -178,6 +179,7 @@ pub(crate) fn build_speakers_in_event_from_store(
     let mut counts: Vec<(String, i64)> = Vec::new();
     let mut pos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for chapter in index.chapters.iter() {
+        crate::text::cancellation::check()?;
         if chapter.event_id != event_id {
             continue;
         }

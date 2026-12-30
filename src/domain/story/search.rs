@@ -18,6 +18,7 @@ use super::reader::{
     format_line_parts, is_memoir_event, load_event_table, py_repr, read_story_from_store,
 };
 use crate::storage::ZipStore;
+use crate::text::cancellation;
 
 pub struct StorySearchChapter {
     pub event_id: String,
@@ -95,6 +96,7 @@ pub fn story_search_index(
     const SLOT: &str = "story_search:story_search_index";
     let descriptor = zip_descriptor(zip_path);
     let mut guard = cache().lock().expect("story index lock");
+    cancellation::check()?;
     if let Some(shared) = guard.as_ref() {
         if Some(&shared.descriptor) == descriptor.as_ref() {
             crate::diagnostics::record_hit(SLOT);
@@ -174,12 +176,14 @@ fn load_index_chapters(
         .min(4)
         .min(jobs.len());
     let next = AtomicUsize::new(0);
+    let token = cancellation::current();
     let mut results = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
+                    let _scope = token.clone().map(cancellation::Scope::enter);
                     let mut completed = Vec::new();
-                    loop {
+                    while cancellation::check().is_ok() {
                         let ordinal = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&(event_id, story_key, data)) = jobs.get(ordinal) else {
                             break;
@@ -212,6 +216,8 @@ fn load_index_chapters(
             .flat_map(|h| h.join().expect("story index reader panicked"))
             .collect::<Vec<_>>()
     });
+    // An interrupted build must never publish a partial index.
+    cancellation::check()?;
     results.sort_unstable_by_key(|(ordinal, _)| *ordinal);
     let mut chapters = Vec::with_capacity(results.len());
     for (_, result) in results {
@@ -314,6 +320,9 @@ pub(crate) fn build_story_search_from_store(
     let mut results: Vec<Value> = Vec::new();
     let character_lower = character.map(str::to_lowercase);
     for (chapter_index, line_index) in index.records() {
+        if line_index == 0 {
+            cancellation::check()?;
+        }
         if results.len() as i64 >= max_results {
             break;
         }

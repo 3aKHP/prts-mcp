@@ -9,6 +9,11 @@ use std::{
 thread_local! {
     static CURRENT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
+/// Scoped reader threads must explicitly inherit the query worker's token.
+pub(crate) fn current() -> Option<Arc<AtomicBool>> {
+    CURRENT.with(|current| current.borrow().clone())
+}
+
 pub(crate) struct Scope(Option<Arc<AtomicBool>>);
 impl Scope {
     pub(crate) fn enter(token: Arc<AtomicBool>) -> Self {
