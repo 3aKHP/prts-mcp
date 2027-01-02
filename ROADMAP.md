@@ -4,12 +4,19 @@
 
 The current public stable release is `3.3.3`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.4.0-dev.0`).
 
-## 3.4.0 (In Development) — Non-Operator Artwork Integration & Internal Architecture Hardening
+## 3.4.0 (In Development) — Architecture Hardening, Release Signing & v2 Probe Retirement
 
-Active `develop` theme combining internal architecture cleanup with a major artwork expansion while preserving 3.x zero-configuration upgrades:
+Active `develop` theme combining completed internal architecture cleanup with cross-repo release signing and `images2-*` probe retirement, while preserving 3.x zero-configuration upgrades and keeping the tool surface unchanged at **26 tools** (`25` when `IMAGES_ENABLED=false`):
 
-- **Internal architecture, concurrency & reliability foundation**: decouple cross-layer/circular module dependencies via `src/contracts/`, unify production SHA-256 on `ring`, harden JSON-backend cancellation/blocking isolation and async local artwork reads, optimize story cache identity and SQLite query predicates, and close deferred `3.3.3` review follow-ups.
-- **Non-operator artwork assets (CG & NPC portraits)**: integrate non-operator visual assets into the AKDP pipeline and PRTS-MCP artwork surface without disrupting existing `operator_artwork` contracts or legacy `images-*` consumers (cross-repo contract and ADR designed ahead of implementation).
+- **Internal architecture, concurrency & reliability foundation (Complete)**: decoupled cross-layer/circular module dependencies via `src/contracts/`, unified production SHA-256 on `ring`, hardened JSON-backend cancellation/blocking isolation and async local artwork reads, optimized story cache identity and SQLite query predicates, and closed deferred `3.3.3` review follow-ups.
+- **Cross-repo algorithm-agile release signing ([ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md))**: introduce algorithm-neutral detached `<asset>.sig` signatures (`manifest.json.sig` and `index.json.sig`, Minisign prehashed `ED` in phase 1) backed by an algorithm-agile keyring (`contracts/trusted-keys.json`) with dual-key custody (`ci-auto-1` + `maintainer-cold-1`); enforce fail-closed verification on the default source (closing the legacy non-`datarev-*` manifest 404 bypass) while keeping custom sources (`PRTS_DATA_SOURCE_REPO`) keyless by default with optional `PRTS_DATA_SOURCE_PUBKEY` enforcement.
+- **Retire `images2-*` production activation & auto-discovery probe ([ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md))**: formally cancel `akdp-images/v2` (`images2-*`) production activation, keep signed `akdp-images/v1` (`images-*`) as the production baseline through `lts/2.8` EOL (`2027-07-02`), and disable the `images2-*` auto-discovery probe in `src/sync/images_sync.rs` while retaining read-only parsing compatibility.
+
+## 3.5.0 (Planned) — Unified Multi-Group Artwork Channel (`artwork-*`)
+
+Planned next minor release building directly on the `3.4.0` release-signing foundation:
+
+- **Unified multi-group artwork architecture (`artwork-*`)**: design and deliver a new multi-group artwork channel covering both operator and non-operator visual assets (story CGs, NPC/story portraits, and related groups) with tiered WebP + optional original PNG assets, immutable `STORE` ZIP archives, content-addressed storage (CAS), and optional on-demand HTTP `206` cold reads, reusing the [ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md) signing keyring from genesis without disrupting legacy `images-*` consumers.
 
 ## 3.3.3 — Native Regex, Transport, Sync & Input-Boundary Security Hardening
 
@@ -42,7 +49,7 @@ Unified TOML configuration covers network proxies, extra Wiki CA certificates, a
 ## 3.2 — SQLite Default and v2 Artwork
 
 - **SQLite default**: Game data uses SQLite by default, serving from JSON fallback until a validated database is ready and switching new requests automatically.
-- **v2 artwork**: Local artwork sync supports both v1 and v2 multipart releases with incremental updates and verified cross-baseline reuse. AKDP production currently stays on v1; the planned 2027 Spring Festival cutover depends on publication signing and supported client readiness.
+- **v2 artwork**: Local artwork sync added v2 multipart release parsing with incremental updates and verified cross-baseline reuse. AKDP production remained on v1 with zero `images2-*` releases; under [ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md), production activation of `akdp-images/v2` (`images2-*`) has been formally cancelled, and `3.4.0` disables the automatic `images2-*` discovery probe in favor of the future unified `artwork-*` channel (`3.5.0`).
 
 ## 3.1.3 — Custom GitHub Data Source
 
@@ -74,7 +81,7 @@ After completing the 3.0 Rust runtime migration, post-3.0 themes have been prior
 - **Shipped — Native PyPI distribution (3.2.2)**: Five-platform native Rust wheels (`Python >= 3.11`, without bundled fallback data) are published via OIDC.
 - **Shipped — Management CLI (3.2.2)**: `prtsctl` covers configuration, diagnostics, one-shot data operations, `systemd` lifecycle control, local runtime queries, online sync jobs, and allowlisted configuration reload; see the [CLI guide](docs/admin/cli.md). A separate daemon remains deferred.
 - **Backlog — New tools and data domains**: Recruitment tag reverse-lookup, operator module (模组) data, skill upgrade material costs, and attack-range visualizations.
-- **Backlog — Data resilience & AKDP integration**: Publication signing, backup object-storage mirrors, and further pipeline/image optimizations.
+- **In Progress / Backlog — Data resilience & AKDP integration**: Cross-repo release signing is in progress for `3.4.0` ([ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)); backup object-storage mirrors ([ADR-0016](docs/dev/adr/ADR-0016-self-hosted-object-storage-data-source.md)) and the unified `artwork-*` multi-group artwork pipeline (`3.5.0`, [ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)) remain tracked as follow-up work.
 
 ## Maintenance Policy
 
