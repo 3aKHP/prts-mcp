@@ -724,3 +724,894 @@ fn custom_pubkey_parser_accepts_supported_formats_and_rejects_invalid() {
         Err(SignatureError::InvalidPublicKey(_))
     ));
 }
+
+// ---------------------------------------------------------------------------
+// 15. End-to-end sync integration: paired source fetch, mirror fallback,
+//     closed 404 backdoor, custom source policy matrix, and ADR-0032 v1-only
+// ---------------------------------------------------------------------------
+
+mod sync_integration {
+    use super::*;
+    use async_trait::async_trait;
+    use prts_mcp_rust::config::{DataSource, RuntimeConfig};
+    use prts_mcp_rust::sync::images_meta::active_generation;
+    use prts_mcp_rust::sync::images_sync::{sync_images_with_policy, ImagesSyncOpts};
+    use prts_mcp_rust::sync::release::sync_release_with_policy;
+    use prts_mcp_rust::sync::signature::SignaturePolicy;
+    use prts_mcp_rust::sync::transport::{DownloadStats, Transport, TransportError};
+    use prts_mcp_rust::sync::types::{ReleaseSpec, SyncStatus, ZipValidator};
+    use sha2::Sha256;
+    use std::collections::HashMap;
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let p =
+                std::env::temp_dir().join(format!("prts-sig-int-{name}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts: zip::write::SimpleFileOptions = Default::default();
+            for (name, data) in entries {
+                zip.start_file(*name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn story_zip(marker: &str) -> Vec<u8> {
+        zip_of(&[
+            ("zh_CN/gamedata/excel/story_review_table.json", b"{}"),
+            ("zh_CN/storyinfo.json", marker.as_bytes()),
+        ])
+    }
+
+    fn png(payload: &str) -> Vec<u8> {
+        let mut out = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        out.extend_from_slice(payload.as_bytes());
+        out
+    }
+
+    fn signer_policy(signer: &EphemeralSigner) -> SignaturePolicy {
+        SignaturePolicy::Required(Keyring::from_custom_pubkey(&signer.minisign_pubkey).unwrap())
+    }
+
+    type SourceMap = HashMap<(Option<String>, String), Result<Vec<u8>, String>>;
+
+    /// Multi-source mock transport: tracks per-source (direct / mirror) raw byte
+    /// responses so paired `(doc, sig)` fallback and anti-mixing can be proved.
+    struct MultiSourceTransport {
+        releases: serde_json::Value,
+        mirrors: Vec<String>,
+        /// Key: (Option<mirror_prefix>, asset_filename) -> Result<Vec<u8>, u16 or network>
+        source_bytes: SourceMap,
+        /// Payload downloads keyed by asset filename
+        downloads: HashMap<String, Vec<u8>>,
+        download_calls: Mutex<Vec<String>>,
+        source_calls: Mutex<Vec<(Option<String>, String)>>,
+    }
+
+    #[async_trait]
+    impl Transport for MultiSourceTransport {
+        async fn fetch_json(
+            &self,
+            url: &str,
+            _timeout_ms: u64,
+        ) -> Result<serde_json::Value, TransportError> {
+            if url.starts_with("https://api.github.com/") {
+                return Ok(self.releases.clone());
+            }
+            let file = url.rsplit('/').next().unwrap_or_default().to_string();
+            match self.source_bytes.get(&(None, file)) {
+                Some(Ok(bytes)) => serde_json::from_slice(bytes)
+                    .map_err(|e| TransportError::InvalidJson(e.to_string())),
+                Some(Err(code)) if code == "404" => Err(TransportError::AssetNotFound(url.into())),
+                Some(Err(msg)) => Err(TransportError::Network(msg.clone())),
+                None => Err(TransportError::AssetNotFound(url.into())),
+            }
+        }
+
+        async fn fetch_bytes_from_source(
+            &self,
+            url: &str,
+            mirror: Option<&str>,
+            _timeout_ms: u64,
+            limit: u64,
+        ) -> Result<Vec<u8>, TransportError> {
+            let file = url.rsplit('/').next().unwrap_or_default().to_string();
+            self.source_calls
+                .lock()
+                .unwrap()
+                .push((mirror.map(str::to_string), url.to_string()));
+            match self.source_bytes.get(&(mirror.map(str::to_string), file)) {
+                Some(Ok(bytes)) => {
+                    if bytes.len() as u64 > limit {
+                        return Err(TransportError::Network(
+                            "download exceeds declared length".into(),
+                        ));
+                    }
+                    Ok(bytes.clone())
+                }
+                Some(Err(code)) if code == "404" => {
+                    if mirror.is_none() {
+                        Err(TransportError::AssetNotFound(url.into()))
+                    } else {
+                        Err(TransportError::Http(404))
+                    }
+                }
+                Some(Err(msg)) => Err(TransportError::Network(msg.clone())),
+                None => {
+                    if mirror.is_none() {
+                        Err(TransportError::AssetNotFound(url.into()))
+                    } else {
+                        Err(TransportError::Http(404))
+                    }
+                }
+            }
+        }
+
+        async fn download(
+            &self,
+            url: &str,
+            dest: &Path,
+            _timeout_ms: u64,
+        ) -> Result<DownloadStats, TransportError> {
+            self.download_calls.lock().unwrap().push(url.to_string());
+            let file = url.rsplit('/').next().unwrap_or_default();
+            let bytes = self
+                .downloads
+                .get(file)
+                .ok_or_else(|| TransportError::AssetNotFound(url.into()))?;
+            std::fs::write(dest, bytes).map_err(TransportError::LocalIo)?;
+            Ok(DownloadStats {
+                bytes: bytes.len() as u64,
+                sha256: sha256_hex(bytes),
+            })
+        }
+
+        async fn download_file_limited(
+            &self,
+            url: &str,
+            dest: &Path,
+            timeout_ms: u64,
+            limit: u64,
+        ) -> Result<u64, TransportError> {
+            self.download_limited(url, dest, timeout_ms, limit)
+                .await
+                .map(|s| s.bytes)
+        }
+
+        fn mirrors(&self) -> Vec<String> {
+            self.mirrors.clone()
+        }
+    }
+
+    fn story_spec(dir: &Path, owner: &str, repo: &str) -> ReleaseSpec {
+        ReleaseSpec {
+            owner: owner.into(),
+            repo: repo.into(),
+            asset_name: "zh_CN.zip".into(),
+            local_zip: dir.join("storyjson/zh_CN.zip"),
+            verify_manifest: true,
+            validator: ZipValidator::StoryJson,
+        }
+    }
+
+    #[tokio::test]
+    async fn default_source_data_and_datarev_sync_with_sig_and_fail_closed_on_attacks() {
+        let signer = EphemeralSigner::generate(0xAA00_0000_0000_0001);
+        let rogue = EphemeralSigner::generate(0xBB00_0000_0000_0002);
+        let policy = signer_policy(&signer);
+        let vid = "26-10-10-00-00-00_abcdef";
+
+        // 1. Both data-* and datarev-* succeed with valid .sig.
+        for (tag, rev) in [
+            (format!("data-{vid}"), 1u64),
+            (format!("datarev-{vid}-r2"), 2u64),
+        ] {
+            let tmp = TempDir::new("valid-data");
+            let spec = story_spec(&tmp.0, "3aKHP", "arknights-data-pipeline");
+            let zip = story_zip("{\"v\":1}");
+            let manifest = serde_json::to_vec(&json!({
+                "contractVersion": "prts-mcp-data/v1",
+                "source": {"versionId": vid},
+                "publicationRevision": rev,
+                "assets": {"zh_CN.zip": {"size": zip.len(), "sha256": sha256_hex(&zip)}},
+            }))
+            .unwrap();
+            let sig =
+                signer.sign_prehashed(&manifest, &format!("tag={tag}\tfile=manifest.json"), "\n");
+            let transport = MultiSourceTransport {
+                releases: json!([{
+                    "tag_name": tag,
+                    "assets": [
+                        {"name": "zh_CN.zip", "browser_download_url": format!("https://github.com/3aKHP/arknights-data-pipeline/releases/download/{tag}/zh_CN.zip")}
+                    ]
+                }]),
+                mirrors: vec![],
+                source_bytes: HashMap::from([
+                    ((None, "manifest.json".into()), Ok(manifest)),
+                    ((None, "manifest.json.sig".into()), Ok(sig)),
+                ]),
+                downloads: HashMap::from([("zh_CN.zip".into(), zip.clone())]),
+                download_calls: Mutex::new(vec![]),
+                source_calls: Mutex::new(vec![]),
+            };
+            let result = sync_release_with_policy(&transport, &spec, true, &policy).await;
+            assert_eq!(
+                result.status,
+                SyncStatus::Updated,
+                "{tag}: {:?}",
+                result.error
+            );
+            assert_eq!(std::fs::read(&spec.local_zip).unwrap(), zip);
+        }
+
+        // 2. All attack cases fail closed BEFORE downloading the ZIP and keep the prior active ZIP.
+        let tag = format!("data-{vid}");
+        let zip = story_zip("{\"v\":2}");
+        let valid_manifest = serde_json::to_vec(&json!({
+            "contractVersion": "prts-mcp-data/v1",
+            "source": {"versionId": vid},
+            "assets": {"zh_CN.zip": {"size": zip.len(), "sha256": sha256_hex(&zip)}},
+        }))
+        .unwrap();
+        let valid_sig = signer.sign_prehashed(
+            &valid_manifest,
+            &format!("tag={tag}\tfile=manifest.json"),
+            "\n",
+        );
+        let mut tampered_manifest = valid_manifest.clone();
+        tampered_manifest[2] ^= 0x01;
+        let rogue_sig = rogue.sign_prehashed(
+            &valid_manifest,
+            &format!("tag={tag}\tfile=manifest.json"),
+            "\n",
+        );
+        let transplanted_tag_sig = signer.sign_prehashed(
+            &valid_manifest,
+            "tag=data-26-09-01-00-00-00_000000\tfile=manifest.json",
+            "\n",
+        );
+        let transplanted_file_sig = signer.sign_prehashed(
+            &valid_manifest,
+            &format!("tag={tag}\tfile=index.json"),
+            "\n",
+        );
+
+        let attack_cases: Vec<(&str, SourceMap)> = vec![
+            (
+                "missing sig",
+                HashMap::from([
+                    ((None, "manifest.json".into()), Ok(valid_manifest.clone())),
+                    ((None, "manifest.json.sig".into()), Err("404".into())),
+                ]),
+            ),
+            (
+                "corrupt sig",
+                HashMap::from([
+                    ((None, "manifest.json".into()), Ok(valid_manifest.clone())),
+                    (
+                        (None, "manifest.json.sig".into()),
+                        Ok(b"untrusted comment: raw-secret\ngarbage\n".to_vec()),
+                    ),
+                ]),
+            ),
+            (
+                "tampered manifest",
+                HashMap::from([
+                    ((None, "manifest.json".into()), Ok(tampered_manifest)),
+                    ((None, "manifest.json.sig".into()), Ok(valid_sig.clone())),
+                ]),
+            ),
+            (
+                "rogue key",
+                HashMap::from([
+                    ((None, "manifest.json".into()), Ok(valid_manifest.clone())),
+                    ((None, "manifest.json.sig".into()), Ok(rogue_sig)),
+                ]),
+            ),
+            (
+                "tag transplant",
+                HashMap::from([
+                    ((None, "manifest.json".into()), Ok(valid_manifest.clone())),
+                    ((None, "manifest.json.sig".into()), Ok(transplanted_tag_sig)),
+                ]),
+            ),
+            (
+                "file transplant",
+                HashMap::from([
+                    ((None, "manifest.json".into()), Ok(valid_manifest.clone())),
+                    (
+                        (None, "manifest.json.sig".into()),
+                        Ok(transplanted_file_sig),
+                    ),
+                ]),
+            ),
+            (
+                "manifest 404 on data-* (backdoor closed)",
+                HashMap::from([
+                    ((None, "manifest.json".into()), Err("404".into())),
+                    ((None, "manifest.json.sig".into()), Ok(valid_sig)),
+                ]),
+            ),
+        ];
+
+        for (label, source_bytes) in attack_cases {
+            let tmp = TempDir::new("attack");
+            let spec = story_spec(&tmp.0, "3aKHP", "arknights-data-pipeline");
+            let old_zip = story_zip("{\"v\":0}");
+            std::fs::create_dir_all(spec.local_zip.parent().unwrap()).unwrap();
+            std::fs::write(&spec.local_zip, &old_zip).unwrap();
+
+            let transport = MultiSourceTransport {
+                releases: json!([{
+                    "tag_name": tag,
+                    "assets": [
+                        {"name": "zh_CN.zip", "browser_download_url": format!("https://github.com/3aKHP/arknights-data-pipeline/releases/download/{tag}/zh_CN.zip")}
+                    ]
+                }]),
+                mirrors: vec![],
+                source_bytes,
+                downloads: HashMap::from([("zh_CN.zip".into(), zip.clone())]),
+                download_calls: Mutex::new(vec![]),
+                source_calls: Mutex::new(vec![]),
+            };
+            let result = sync_release_with_policy(&transport, &spec, true, &policy).await;
+            assert_eq!(result.status, SyncStatus::OfflineFallback, "{label}");
+            assert!(
+                transport.download_calls.lock().unwrap().is_empty(),
+                "{label}: ZIP must never be downloaded before signature verification passes"
+            );
+            assert_eq!(
+                std::fs::read(&spec.local_zip).unwrap(),
+                old_zip,
+                "{label}: prior active ZIP must remain untouched"
+            );
+            let err = result.error.unwrap_or_default();
+            assert!(!err.contains("github.com"), "{label}: URL leaked in {err}");
+            assert!(
+                !err.contains("raw-secret"),
+                "{label}: raw sig leaked in {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malicious_mirror_falls_back_to_healthy_mirror_and_never_mixes_across_sources() {
+        let signer = EphemeralSigner::generate(0xCC00_0000_0000_0003);
+        let policy = signer_policy(&signer);
+        let vid = "26-10-11-00-00-00_123456";
+        let tag = format!("data-{vid}");
+        let zip = story_zip("{\"healthy\":true}");
+        let valid_manifest = serde_json::to_vec(&json!({
+            "contractVersion": "prts-mcp-data/v1",
+            "source": {"versionId": vid},
+            "assets": {"zh_CN.zip": {"size": zip.len(), "sha256": sha256_hex(&zip)}},
+        }))
+        .unwrap();
+        let valid_sig = signer.sign_prehashed(
+            &valid_manifest,
+            &format!("tag={tag}\tfile=manifest.json"),
+            "\n",
+        );
+        let evil_manifest = serde_json::to_vec(&json!({
+            "contractVersion": "prts-mcp-data/v1",
+            "source": {"versionId": vid},
+            "assets": {"zh_CN.zip": {"size": 1, "sha256": "0".repeat(64)}},
+        }))
+        .unwrap();
+
+        let mirror_evil = "https://evil.mirror.example".to_string();
+        let mirror_good = "https://good.mirror.example".to_string();
+
+        // Case A: Direct unreachable, mirror #1 tampers manifest (or strips sig), mirror #2 healthy -> succeeds!
+        for (case_name, evil_sig) in [
+            ("evil mirror tampered sig", Ok(valid_sig.clone())),
+            ("evil mirror stripped sig", Err("404".into())),
+        ] {
+            let tmp = TempDir::new("mirror-fallback");
+            let spec = story_spec(&tmp.0, "3aKHP", "arknights-data-pipeline");
+            let transport = MultiSourceTransport {
+                releases: json!([{
+                    "tag_name": tag,
+                    "assets": [
+                        {"name": "zh_CN.zip", "browser_download_url": format!("https://github.com/3aKHP/arknights-data-pipeline/releases/download/{tag}/zh_CN.zip")}
+                    ]
+                }]),
+                mirrors: vec![mirror_evil.clone(), mirror_good.clone()],
+                source_bytes: HashMap::from([
+                    ((None, "manifest.json".into()), Err("direct offline".into())),
+                    (
+                        (Some(mirror_evil.clone()), "manifest.json".into()),
+                        Ok(evil_manifest.clone()),
+                    ),
+                    (
+                        (Some(mirror_evil.clone()), "manifest.json.sig".into()),
+                        evil_sig,
+                    ),
+                    (
+                        (Some(mirror_good.clone()), "manifest.json".into()),
+                        Ok(valid_manifest.clone()),
+                    ),
+                    (
+                        (Some(mirror_good.clone()), "manifest.json.sig".into()),
+                        Ok(valid_sig.clone()),
+                    ),
+                ]),
+                downloads: HashMap::from([("zh_CN.zip".into(), zip.clone())]),
+                download_calls: Mutex::new(vec![]),
+                source_calls: Mutex::new(vec![]),
+            };
+            let result = sync_release_with_policy(&transport, &spec, true, &policy).await;
+            assert_eq!(
+                result.status,
+                SyncStatus::Updated,
+                "{case_name}: {:?}",
+                result.error
+            );
+            assert_eq!(std::fs::read(&spec.local_zip).unwrap(), zip);
+        }
+
+        // Case B: Anti-mix-and-match — direct has ONLY manifest.json, mirror #1 has ONLY manifest.json.sig.
+        // Must NEVER combine manifest from direct with sig from mirror #1!
+        let tmp = TempDir::new("no-cross-mix");
+        let spec = story_spec(&tmp.0, "3aKHP", "arknights-data-pipeline");
+        let old_zip = story_zip("{\"old\":true}");
+        std::fs::create_dir_all(spec.local_zip.parent().unwrap()).unwrap();
+        std::fs::write(&spec.local_zip, &old_zip).unwrap();
+        let transport = MultiSourceTransport {
+            releases: json!([{
+                "tag_name": tag,
+                "assets": [
+                    {"name": "zh_CN.zip", "browser_download_url": format!("https://github.com/3aKHP/arknights-data-pipeline/releases/download/{tag}/zh_CN.zip")}
+                ]
+            }]),
+            mirrors: vec![mirror_good.clone()],
+            source_bytes: HashMap::from([
+                ((None, "manifest.json".into()), Ok(valid_manifest)),
+                ((None, "manifest.json.sig".into()), Err("404".into())),
+                (
+                    (Some(mirror_good.clone()), "manifest.json".into()),
+                    Err("404".into()),
+                ),
+                (
+                    (Some(mirror_good), "manifest.json.sig".into()),
+                    Ok(valid_sig),
+                ),
+            ]),
+            downloads: HashMap::from([("zh_CN.zip".into(), zip)]),
+            download_calls: Mutex::new(vec![]),
+            source_calls: Mutex::new(vec![]),
+        };
+        let result = sync_release_with_policy(&transport, &spec, true, &policy).await;
+        assert_eq!(result.status, SyncStatus::OfflineFallback);
+        assert!(transport.download_calls.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(&spec.local_zip).unwrap(), old_zip);
+    }
+
+    #[tokio::test]
+    async fn images_v1_signing_falls_back_across_mirrors_and_ignores_newer_images2() {
+        let signer = EphemeralSigner::generate(0xDD00_0000_0000_0004);
+        let policy = signer_policy(&signer);
+        let base = "26-01-01-00-00-00_base";
+        let cur = "26-02-01-00-00-00_cur";
+        let v1_tag = format!("images-{cur}");
+        let v2_tag = "images2-26-09-01-00-00-00_newer";
+
+        let img_large = png("amiya:large");
+        let img_preview = png("amiya:preview");
+        let index_bytes = serde_json::to_vec(&json!({
+            "schemaVersion": "akdp-images/v1",
+            "baselineVersion": base,
+            "currentVersion": cur,
+            "shards": {
+                "chararts-large": "chararts-large.zip",
+                "chararts-preview": "chararts-preview.zip",
+                "skinpack-large": "skinpack-large.zip",
+                "skinpack-preview": "skinpack-preview.zip",
+            },
+            "artworks": {
+                "char_002_amiya#1": {
+                    "kind": "base", "shard": "chararts", "sinceVersion": base,
+                    "large": {"file": "chararts/char_002_amiya#1.large.png", "w": 1024, "h": 1024, "bytes": img_large.len(), "sha256": sha256_hex(&img_large)},
+                    "preview": {"file": "chararts/char_002_amiya#1.preview.png", "w": 256, "h": 256, "bytes": img_preview.len(), "sha256": sha256_hex(&img_preview)},
+                }
+            }
+        }))
+        .unwrap();
+        let valid_sig = signer.sign_prehashed(
+            &index_bytes,
+            &format!("tag={v1_tag}\tfile=index.json"),
+            "\n",
+        );
+
+        let gh = |tag: &str, name: &str| {
+            format!(
+                "https://github.com/3aKHP/arknights-data-pipeline/releases/download/{tag}/{name}"
+            )
+        };
+        let releases = json!([
+            {
+                "tag_name": v2_tag,
+                "created_at": "2026-09-01T00:00:00Z",
+                "assets": [{"name": "index.json", "browser_download_url": gh(v2_tag, "index.json")}]
+            },
+            {
+                "tag_name": v1_tag,
+                "created_at": "2026-02-01T00:00:00Z",
+                "assets": [
+                    {"name": "index.json", "browser_download_url": gh(&v1_tag, "index.json")},
+                    {"name": "index.json.sig", "browser_download_url": gh(&v1_tag, "index.json.sig")},
+                    {"name": format!("images-delta-{cur}.zip"), "browser_download_url": gh(&v1_tag, &format!("images-delta-{cur}.zip"))},
+                ]
+            },
+            {
+                "tag_name": format!("images-baseline-{base}"),
+                "created_at": "2026-01-01T00:00:00Z",
+                "assets": []
+            }
+        ]);
+
+        let mirror_bad = "https://bad.images.example".to_string();
+        let mirror_good = "https://good.images.example".to_string();
+
+        // Direct offline, mirror_bad strips index.json.sig, mirror_good has valid pair -> succeeds on v1, ignores images2-*!
+        let tmp = TempDir::new("images-sig");
+        let transport = MultiSourceTransport {
+            releases: releases.clone(),
+            mirrors: vec![mirror_bad.clone(), mirror_good.clone()],
+            source_bytes: HashMap::from([
+                ((None, "index.json".into()), Err("direct down".into())),
+                (
+                    (Some(mirror_bad.clone()), "index.json".into()),
+                    Ok(index_bytes.clone()),
+                ),
+                (
+                    (Some(mirror_bad), "index.json.sig".into()),
+                    Err("404".into()),
+                ),
+                (
+                    (Some(mirror_good.clone()), "index.json".into()),
+                    Ok(index_bytes.clone()),
+                ),
+                ((Some(mirror_good), "index.json.sig".into()), Ok(valid_sig)),
+            ]),
+            downloads: HashMap::from([
+                (
+                    "chararts-large.zip".into(),
+                    zip_of(&[("chararts/char_002_amiya#1.large.png", &img_large)]),
+                ),
+                (
+                    "chararts-preview.zip".into(),
+                    zip_of(&[("chararts/char_002_amiya#1.preview.png", &img_preview)]),
+                ),
+                ("skinpack-large.zip".into(), zip_of(&[])),
+                ("skinpack-preview.zip".into(), zip_of(&[])),
+                (format!("images-delta-{cur}.zip"), zip_of(&[])),
+            ]),
+            download_calls: Mutex::new(vec![]),
+            source_calls: Mutex::new(vec![]),
+        };
+        let result = sync_images_with_policy(
+            &tmp.0,
+            &transport,
+            ImagesSyncOpts {
+                include_original: false,
+                force_check: true,
+            },
+            &DataSource::default(),
+            &policy,
+        )
+        .await;
+        assert_eq!(result.status, SyncStatus::Updated, "{:?}", result.error);
+        assert_eq!(result.commit_sha.as_deref(), Some(cur));
+        assert!(active_generation(&tmp.0).is_some());
+        assert!(
+            transport
+                .source_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, url)| !url.contains("images2-")),
+            "images2-* must never be fetched"
+        );
+        assert!(
+            transport
+                .download_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|url| !url.contains("images2-")),
+            "images2-* payloads must never be downloaded"
+        );
+
+        // Next sync with corrupted signature fails closed BEFORE downloading shards and keeps prior generation.
+        let before_gen = active_generation(&tmp.0).unwrap();
+        let cur2 = "26-03-01-00-00-00_cur2";
+        let v1_tag2 = format!("images-{cur2}");
+        let fail_transport = MultiSourceTransport {
+            releases: json!([{
+                "tag_name": v1_tag2,
+                "created_at": "2026-03-01T00:00:00Z",
+                "assets": [
+                    {"name": "index.json", "browser_download_url": gh(&v1_tag2, "index.json")},
+                    {"name": "index.json.sig", "browser_download_url": gh(&v1_tag2, "index.json.sig")},
+                ]
+            }]),
+            mirrors: vec![],
+            source_bytes: HashMap::from([
+                ((None, "index.json".into()), Ok(index_bytes)),
+                (
+                    (None, "index.json.sig".into()),
+                    Ok(b"untrusted comment: bad\nbad\n".to_vec()),
+                ),
+            ]),
+            downloads: HashMap::new(),
+            download_calls: Mutex::new(vec![]),
+            source_calls: Mutex::new(vec![]),
+        };
+        let fail_res = sync_images_with_policy(
+            &tmp.0,
+            &fail_transport,
+            ImagesSyncOpts {
+                include_original: false,
+                force_check: true,
+            },
+            &DataSource::default(),
+            &policy,
+        )
+        .await;
+        assert_eq!(fail_res.status, SyncStatus::OfflineFallback);
+        assert!(fail_transport.download_calls.lock().unwrap().is_empty());
+        assert_eq!(active_generation(&tmp.0).unwrap(), before_gen);
+    }
+
+    #[tokio::test]
+    async fn custom_source_policy_matrix_and_default_source_pubkey_rejection() {
+        let custom_signer = EphemeralSigner::generate(0xEE00_0000_0000_0005);
+        let other_signer = EphemeralSigner::generate(0xFF00_0000_0000_0006);
+
+        // 1. Default source + PRTS_DATA_SOURCE_PUBKEY is rejected at config resolution.
+        assert!(RuntimeConfig::try_from_lookup(|k| match k {
+            "PRTS_DATA_SOURCE_PUBKEY" => Some(custom_signer.minisign_pubkey.clone()),
+            _ => None,
+        })
+        .is_err());
+        assert!(RuntimeConfig::try_from_lookup(|k| match k {
+            "PRTS_DATA_SOURCE_REPO" => Some("3aKHP/arknights-data-pipeline".into()),
+            "PRTS_DATA_SOURCE_PUBKEY" => Some(custom_signer.minisign_pubkey.clone()),
+            _ => None,
+        })
+        .is_err());
+
+        // 2. Custom source without PRTS_DATA_SOURCE_PUBKEY -> DisabledCustomSource, unsigned sync works.
+        let unsigned_cfg = RuntimeConfig::try_from_lookup(|k| match k {
+            "PRTS_DATA_SOURCE_REPO" => Some("team/custom-mirror".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            unsigned_cfg.signature_policy,
+            SignaturePolicy::DisabledCustomSource
+        );
+
+        let vid = "26-10-12-00-00-00_abcdef";
+        let tag = format!("data-{vid}");
+        let zip = story_zip("{\"custom\":true}");
+        let manifest = serde_json::to_vec(&json!({
+            "contractVersion": "prts-mcp-data/v1",
+            "source": {"versionId": vid},
+            "assets": {"zh_CN.zip": {"size": zip.len(), "sha256": sha256_hex(&zip)}},
+        }))
+        .unwrap();
+        let make_transport = |sig: Result<Vec<u8>, String>| MultiSourceTransport {
+            releases: json!([{
+                "tag_name": tag,
+                "assets": [
+                    {"name": "zh_CN.zip", "browser_download_url": format!("https://github.com/team/custom-mirror/releases/download/{tag}/zh_CN.zip")}
+                ]
+            }]),
+            mirrors: vec![],
+            source_bytes: HashMap::from([
+                ((None, "manifest.json".into()), Ok(manifest.clone())),
+                ((None, "manifest.json.sig".into()), sig),
+            ]),
+            downloads: HashMap::from([("zh_CN.zip".into(), zip.clone())]),
+            download_calls: Mutex::new(vec![]),
+            source_calls: Mutex::new(vec![]),
+        };
+
+        let tmp1 = TempDir::new("custom-unsigned");
+        let spec1 = story_spec(&tmp1.0, "team", "custom-mirror");
+        let res = sync_release_with_policy(
+            &make_transport(Err("404".into())),
+            &spec1,
+            true,
+            &unsigned_cfg.signature_policy,
+        )
+        .await;
+        assert_eq!(res.status, SyncStatus::Updated);
+
+        // 3. Custom source WITH PRTS_DATA_SOURCE_PUBKEY -> fail-closed enforcement!
+        let signed_cfg = RuntimeConfig::try_from_lookup(|k| match k {
+            "PRTS_DATA_SOURCE_REPO" => Some("team/custom-mirror".into()),
+            "PRTS_DATA_SOURCE_PUBKEY" => Some(custom_signer.minisign_pubkey.clone()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(signed_cfg.signature_policy.is_required());
+
+        // Missing sig -> rejected.
+        let tmp2 = TempDir::new("custom-signed-missing");
+        let spec2 = story_spec(&tmp2.0, "team", "custom-mirror");
+        let res = sync_release_with_policy(
+            &make_transport(Err("404".into())),
+            &spec2,
+            true,
+            &signed_cfg.signature_policy,
+        )
+        .await;
+        assert_eq!(res.status, SyncStatus::NoData);
+
+        // Wrong key sig -> rejected.
+        let wrong_sig =
+            other_signer.sign_prehashed(&manifest, &format!("tag={tag}\tfile=manifest.json"), "\n");
+        let res = sync_release_with_policy(
+            &make_transport(Ok(wrong_sig)),
+            &spec2,
+            true,
+            &signed_cfg.signature_policy,
+        )
+        .await;
+        assert_eq!(res.status, SyncStatus::NoData);
+
+        // Matching custom key sig -> succeeds!
+        let good_sig = custom_signer.sign_prehashed(
+            &manifest,
+            &format!("tag={tag}\tfile=manifest.json"),
+            "\n",
+        );
+        let res = sync_release_with_policy(
+            &make_transport(Ok(good_sig)),
+            &spec2,
+            true,
+            &signed_cfg.signature_policy,
+        )
+        .await;
+        assert_eq!(res.status, SyncStatus::Updated);
+    }
+
+    #[tokio::test]
+    async fn sqlite_sync_enforces_signature_before_download_and_falls_back_across_mirrors() {
+        let signer = EphemeralSigner::generate(0xAA11_BB22_CC33_DD44);
+        let policy = signer_policy(&signer);
+        let vid = "26-10-15-00-00-00_fedcba";
+        let tag = format!("datarev-{vid}-r2");
+        let gh = |name: &str| {
+            format!(
+                "https://github.com/3aKHP/arknights-data-pipeline/releases/download/{tag}/{name}"
+            )
+        };
+
+        // 1. Missing manifest.json.sig in release assets fails closed before any .sqlite.gz download.
+        let tmp = TempDir::new("sqlite-sig-missing");
+        let missing_sig_transport = MultiSourceTransport {
+            releases: json!([{
+                "tag_name": tag,
+                "assets": [
+                    {"name": "manifest.json", "browser_download_url": gh("manifest.json")},
+                    {"name": "zh_CN.sqlite.gz", "browser_download_url": gh("zh_CN.sqlite.gz")},
+                ]
+            }]),
+            mirrors: vec![],
+            source_bytes: HashMap::new(),
+            downloads: HashMap::new(),
+            download_calls: Mutex::new(vec![]),
+            source_calls: Mutex::new(vec![]),
+        };
+        let err = prts_mcp_rust::sync::database::sync_with_policy(
+            &missing_sig_transport,
+            &tmp.0,
+            prts_mcp_rust::config::ValidationMode::Normal,
+            &DataSource::default(),
+            &policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("manifest.json.sig"), "{err}");
+        assert!(missing_sig_transport
+            .download_calls
+            .lock()
+            .unwrap()
+            .is_empty());
+
+        // 2. Evil mirror #1 strips/tampers sig -> falls back to healthy mirror #2,
+        //    verifies signature, and reaches manifest validation (fails on invalid schema,
+        //    proving mirror #2's verified manifest was parsed, with zero downloads).
+        let mirror_evil = "https://evil-sqlite.example".to_string();
+        let mirror_good = "https://good-sqlite.example".to_string();
+        let signed_manifest = serde_json::to_vec(&json!({
+            "contractVersion": "prts-mcp-data/v1",
+            "source": {"versionId": vid},
+            "publicationRevision": 2,
+            "assets": {},
+            "sqlite": {"schemaVersion": "invalid-on-purpose"},
+        }))
+        .unwrap();
+        let valid_sig = signer.sign_prehashed(
+            &signed_manifest,
+            &format!("tag={tag}\tfile=manifest.json"),
+            "\n",
+        );
+        let fallback_transport = MultiSourceTransport {
+            releases: json!([{
+                "tag_name": tag,
+                "assets": [
+                    {"name": "manifest.json", "browser_download_url": gh("manifest.json")},
+                    {"name": "manifest.json.sig", "browser_download_url": gh("manifest.json.sig")},
+                    {"name": "zh_CN.sqlite.gz", "browser_download_url": gh("zh_CN.sqlite.gz")},
+                ]
+            }]),
+            mirrors: vec![mirror_evil.clone(), mirror_good.clone()],
+            source_bytes: HashMap::from([
+                ((None, "manifest.json".into()), Err("direct offline".into())),
+                (
+                    (Some(mirror_evil.clone()), "manifest.json".into()),
+                    Ok(b"{\"tampered\":true}".to_vec()),
+                ),
+                (
+                    (Some(mirror_evil), "manifest.json.sig".into()),
+                    Ok(valid_sig.clone()),
+                ),
+                (
+                    (Some(mirror_good.clone()), "manifest.json".into()),
+                    Ok(signed_manifest),
+                ),
+                (
+                    (Some(mirror_good), "manifest.json.sig".into()),
+                    Ok(valid_sig),
+                ),
+            ]),
+            downloads: HashMap::new(),
+            download_calls: Mutex::new(vec![]),
+            source_calls: Mutex::new(vec![]),
+        };
+        let tmp2 = TempDir::new("sqlite-sig-fallback");
+        let err = prts_mcp_rust::sync::database::sync_with_policy(
+            &fallback_transport,
+            &tmp2.0,
+            prts_mcp_rust::config::ValidationMode::Normal,
+            &DataSource::default(),
+            &policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !err.contains("signature"),
+            "mirror #2 should pass signature check and reach DatabaseManifest validation: {err}"
+        );
+        assert!(fallback_transport.download_calls.lock().unwrap().is_empty());
+    }
+}

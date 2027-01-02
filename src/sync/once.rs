@@ -109,11 +109,12 @@ pub async fn run(
             if target != "images" && !control.cancelled() {
                 match cfg.data_backend {
                     DataBackend::Sqlite if cfg.custom_database.is_none() => {
-                        match super::database::sync_with_source(
+                        match super::database::sync_with_policy(
                             &t,
                             &cfg.database_dir,
                             cfg.validation_mode,
                             &cfg.data_source,
+                            &cfg.signature_policy,
                         )
                         .await
                         {
@@ -145,8 +146,14 @@ pub async fn run(
                                 &cfg.levels_path,
                                 &cfg.data_source,
                             );
-                            match super::pair::sync_release_archive_pair(&t, &excel, &levels, true)
-                                .await
+                            match super::pair::sync_release_archive_pair_with_policy(
+                                &t,
+                                &excel,
+                                &levels,
+                                true,
+                                &cfg.signature_policy,
+                            )
+                            .await
                             {
                                 Ok((a, b)) => {
                                     results.push(Outcome::result("excel", a));
@@ -164,11 +171,12 @@ pub async fn run(
                             );
                             results.push(Outcome::result(
                                 "story",
-                                super::release::sync_release_with_source(
+                                super::release::sync_release_with_source_and_policy(
                                     &t,
                                     &spec,
                                     true,
                                     &cfg.data_source,
+                                    &cfg.signature_policy,
                                 )
                                 .await,
                             ));
@@ -179,7 +187,7 @@ pub async fn run(
             if target != "game" && control.exit_code().is_none() {
                 results.push(Outcome::result(
                     "images",
-                    super::images_sync::sync_images_with_source(
+                    super::images_sync::sync_images_with_policy(
                         &cfg.images_path,
                         &t,
                         super::images_sync::ImagesSyncOpts {
@@ -187,6 +195,7 @@ pub async fn run(
                             force_check: true,
                         },
                         &cfg.data_source,
+                        &cfg.signature_policy,
                     )
                     .await,
                 ));

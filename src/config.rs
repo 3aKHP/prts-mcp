@@ -88,6 +88,10 @@ pub struct RuntimeConfig {
     pub control_endpoint: Option<PathBuf>,
     pub instance_name: String,
     pub data_source: DataSource,
+    /// Optional custom data source public key (`PRTS_DATA_SOURCE_PUBKEY`).
+    pub data_source_pubkey: Option<String>,
+    /// Effective detached release signature verification policy.
+    pub signature_policy: crate::sync::signature::SignaturePolicy,
     pub data_backend: DataBackend,
     /// Default preference may serve JSON until a validated database is ready.
     pub allow_json_fallback: bool,
@@ -376,6 +380,13 @@ impl RuntimeConfig {
         home: Option<&Path>,
     ) -> Result<Self, String> {
         let data_source = DataSource::parse(lookup("PRTS_DATA_SOURCE_REPO").as_deref())?;
+        let data_source_pubkey = lookup("PRTS_DATA_SOURCE_PUBKEY")
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty());
+        let signature_policy = crate::sync::signature::SignaturePolicy::resolve(
+            data_source.is_default(),
+            data_source_pubkey.as_deref(),
+        )?;
         let is_custom_gamedata = lookup("GAMEDATA_PATH").is_some();
         let gamedata_path = lookup("GAMEDATA_PATH")
             .map(PathBuf::from)
@@ -451,6 +462,8 @@ impl RuntimeConfig {
                 .map(PathBuf::from),
             instance_name: lookup("PRTS_INSTANCE_NAME").unwrap_or_else(|| "main".into()),
             data_source,
+            data_source_pubkey,
+            signature_policy,
             validation_mode: ValidationMode::parse(lookup("PRTS_VALIDATION_MODE").as_deref())?,
             data_backend,
             allow_json_fallback,

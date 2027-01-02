@@ -8,8 +8,17 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+### Added
+
+- **Optional custom data source signing key (`PRTS_DATA_SOURCE_PUBKEY`) & CLI signature reporting**: Added startup-only `PRTS_DATA_SOURCE_PUBKEY` (environment variable and `[runtime]` TOML field, accepting bare Minisign `RW...`, `minisign-ed25519:RW...`, or two-line `.pub` text) for enforcing fail-closed detached signature verification on custom `PRTS_DATA_SOURCE_REPO` repositories while keeping unsigned custom sources working unchanged; rejecting non-empty `PRTS_DATA_SOURCE_PUBKEY` on the default source so the embedded official keyring cannot be overridden; and reporting effective release signature status (`official_required`, `custom_required`, `custom_disabled`) in `prtsctl config show` and `prtsctl doctor`.
+
+### Changed
+
+- **Retire `images2-*` automatic discovery probe (`ADR-0032`)**: Disabled the automatic `images2-*` release probe in `src/sync/images_sync.rs` so online local artwork synchronization deterministically targets the single `images-*` (`akdp-images/v1`) channel while retaining read-only parsing compatibility for existing on-disk v2 generations.
+
 ### Security
 
+- **Fail-closed release signature verification across game data and local artwork sync (`ADR-0031`)**: Enforced detached signature verification (`manifest.json.sig` for `data-*` / `datarev-*` ZIP and SQLite releases, and `index.json.sig` for `images-*` releases) against the embedded dual-key official keyring (`contracts/trusted-keys.json`) before downloading large payloads, with strict `tag`/`file` trusted-comment binding, per-source paired `(document, .sig)` fetching and mirror fallback (never mixing across sources), redacted failure diagnostics, and closure of the legacy non-`datarev-*` HTTP 404 manifest bypass whenever signature verification is active; offline restarts reading activated local generations require no network re-verification.
 - **Query blocking isolation, 30s timeout & 16 MiB native regex heap limit**: Routed synchronous SQLite- and JSON-backed tool execution and local `operator_artwork` reads onto bounded `spawn_blocking` workers with cooperative cancellation and a 30-second combined queueing and execution deadline (returning JSON-RPC `-32000` on timeout), and isolated `/debug/cache` and `/debug/metrics` snapshots onto bounded diagnostic workers with cooperative cancellation and the same 30-second deadline (returning HTTP `504` with a plain JSON error object on timeout); enforced a 16 MiB per-call heap cap inside `native/regexp.c` with OOM bytecode guards and compilation-loop cancellation in vendored `libregexp.c` (`vendor/quickjs-regexp/SOURCE.json` updated); and added a `Drop` guard on HTTP metrics `RequestToken` so aborted requests release `in_flight` counters (#424).
 - **Storage, archive, local artwork & `issue-seal` integrity hardening**: Rejected Windows drive prefixes, NTFS alternate data streams (`:`), and NUL bytes in archive/directory path resolution; acquired `.sqlite.lease` before hashing during SQLite admission and verified SHA-256 digests before opening untrusted SQLite files during inspection; enforced PNG magic-header, size-cap, SHA-256 digest, and symlink-containment checks on local `operator_artwork` reads; and verified SHA-256 integrity pins for `.github/pages/seal/vendor-crypto.js` and `seal.js` before `node:vm` evaluation in `tools/ci/issue-seal.mjs`.
 

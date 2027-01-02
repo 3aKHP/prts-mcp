@@ -178,6 +178,63 @@ pub struct Keyring {
     keys: Vec<TrustedKey>,
 }
 
+/// Release signature verification policy for a configured data source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignaturePolicy {
+    /// Fail-closed detached signature verification using a pinned keyring.
+    Required(Keyring),
+    /// Custom source without a configured public key: retains TLS + SHA-256 only.
+    DisabledCustomSource,
+}
+
+impl SignaturePolicy {
+    /// Resolve the signature verification policy for a data source and optional
+    /// `PRTS_DATA_SOURCE_PUBKEY` specification.
+    ///
+    /// - Default source (`is_default_source == true`): always enforces the built-in
+    ///   official keyring and rejects any non-empty `custom_pubkey` override.
+    /// - Custom source (`is_default_source == false`): enforces `custom_pubkey` when
+    ///   configured, or disables signature verification when unset/empty.
+    pub fn resolve(is_default_source: bool, custom_pubkey: Option<&str>) -> Result<Self, String> {
+        let custom_pubkey = custom_pubkey.map(str::trim).filter(|s| !s.is_empty());
+        if is_default_source {
+            if custom_pubkey.is_some() {
+                return Err(
+                    "PRTS_DATA_SOURCE_PUBKEY cannot be set for the default data source; the built-in official keyring is always enforced"
+                        .into(),
+                );
+            }
+            let keyring = Keyring::official()
+                .map_err(|err| format!("failed to load built-in official keyring: {err}"))?;
+            Ok(Self::Required(keyring))
+        } else if let Some(spec) = custom_pubkey {
+            let keyring = Keyring::from_custom_pubkey(spec)
+                .map_err(|err| format!("PRTS_DATA_SOURCE_PUBKEY 无效: {err}"))?;
+            Ok(Self::Required(keyring))
+        } else {
+            Ok(Self::DisabledCustomSource)
+        }
+    }
+
+    /// Return the embedded official policy for the default data source.
+    pub fn official() -> Result<Self, SignatureError> {
+        Keyring::official().map(Self::Required)
+    }
+
+    /// Return the pinned keyring when signature verification is enforced.
+    pub fn keyring(&self) -> Option<&Keyring> {
+        match self {
+            Self::Required(keyring) => Some(keyring),
+            Self::DisabledCustomSource => None,
+        }
+    }
+
+    /// Whether detached release signature verification is enforced.
+    pub fn is_required(&self) -> bool {
+        matches!(self, Self::Required(_))
+    }
+}
+
 /// Expected release context that a signature's `trusted comment` must bind to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifyContext<'a> {
@@ -253,6 +310,44 @@ pub enum SignatureError {
 
     #[error("keyId mismatch: declared {declared}, embedded keynum derives {derived}")]
     KeyIdMismatch { declared: String, derived: String },
+}
+
+impl SignatureError {
+    /// Return a log- and error-safe summary containing only fixed reasons and
+    /// validated key IDs (never raw signature bytes, URLs, or untrusted text).
+    pub fn redacted_summary(&self) -> String {
+        match self {
+            Self::SignatureTooLarge { actual, max } => {
+                format!("signature exceeds maximum size ({actual} > {max} bytes)")
+            }
+            Self::InvalidUtf8 => "signature is not valid UTF-8".into(),
+            Self::InvalidFormat(_) => "invalid signature format".into(),
+            Self::UnsupportedAlgorithm { .. } => "unsupported signature algorithm".into(),
+            Self::UnknownKey { key_id } => format!("unknown signing keyId {key_id}"),
+            Self::RevokedKey { key_id, .. } => format!("revoked signing keyId {key_id}"),
+            Self::AlgorithmMismatch { key_id, .. } => {
+                format!("algorithm mismatch for signing keyId {key_id}")
+            }
+            Self::InvalidTrustedComment(_) => "invalid trusted comment".into(),
+            Self::MissingTrustedCommentField { field } => {
+                format!("trusted comment missing required field {field}")
+            }
+            Self::DuplicateTrustedCommentKey { .. } => {
+                "trusted comment contains duplicate key".into()
+            }
+            Self::TagMismatch { .. } => "trusted comment tag mismatch".into(),
+            Self::FileMismatch { .. } => "trusted comment file mismatch".into(),
+            Self::InvalidMainSignature { key_id } => {
+                format!("main signature verification failed for keyId {key_id}")
+            }
+            Self::InvalidGlobalSignature { key_id } => {
+                format!("global signature verification failed for keyId {key_id}")
+            }
+            Self::InvalidKeyring(_) => "invalid trusted keyring".into(),
+            Self::InvalidPublicKey(_) => "invalid public key".into(),
+            Self::KeyIdMismatch { .. } => "keyring keyId mismatch".into(),
+        }
+    }
 }
 
 #[derive(Deserialize)]

@@ -129,6 +129,37 @@ pub trait Transport: Send + Sync {
         Ok(stats)
     }
 
+    /// Fetch raw bytes from a single candidate source without internal mirror cascade.
+    ///
+    /// - `mirror == None`: fetch `url` directly.
+    /// - `mirror == Some(prefix)`: fetch `<prefix>/<url>` from that mirror.
+    ///
+    /// Detached signature verification uses this method to fetch `(payload, payload.sig)`
+    /// from the exact same source before falling back to the next mirror.
+    async fn fetch_bytes_from_source(
+        &self,
+        url: &str,
+        mirror: Option<&str>,
+        timeout_ms: u64,
+        limit: u64,
+    ) -> Result<Vec<u8>, TransportError> {
+        let candidate = match mirror {
+            Some(prefix) => format!("{prefix}/{url}"),
+            None => url.to_string(),
+        };
+        let tmp =
+            std::env::temp_dir().join(format!(".prts-fetch-{}.tmp", uuid::Uuid::new_v4().simple()));
+        let result = self
+            .download_file_limited(&candidate, &tmp, timeout_ms, limit)
+            .await;
+        let bytes = match result {
+            Ok(_) => std::fs::read(&tmp).map_err(TransportError::LocalIo),
+            Err(err) => Err(err),
+        };
+        let _ = std::fs::remove_file(&tmp);
+        bytes
+    }
+
     /// `parseMirrors()` at construction time — the blind-download fallback
     /// only exists when mirrors are configured.
     fn mirrors(&self) -> Vec<String>;
@@ -603,6 +634,33 @@ impl Transport for ReqwestTransport {
         self.stream_file(url, dest, timeout_ms, limit, false)
             .await
             .map(|(bytes, _)| bytes)
+    }
+
+    async fn fetch_bytes_from_source(
+        &self,
+        url: &str,
+        mirror: Option<&str>,
+        timeout_ms: u64,
+        limit: u64,
+    ) -> Result<Vec<u8>, TransportError> {
+        let primary = self.public_url(url)?;
+        let candidate = match mirror {
+            None => primary.clone(),
+            Some(prefix) => self.public_url(&format!("{prefix}/{primary}"))?,
+        };
+        let transfer = self.attempt(Target::Public(&candidate), timeout_ms).await?;
+        let status = transfer.response.status();
+        if status.is_success() {
+            let limit = limit.min(MAX_ASSET_BYTES);
+            transfer.check_length(limit)?;
+            let mut bytes = Vec::new();
+            transfer.write_to(&mut bytes, limit, None).await?;
+            Ok(bytes)
+        } else if mirror.is_none() && status == StatusCode::NOT_FOUND {
+            Err(TransportError::AssetNotFound(primary.to_string()))
+        } else {
+            Err(TransportError::Http(status.as_u16()))
+        }
     }
 
     fn mirrors(&self) -> Vec<String> {

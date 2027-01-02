@@ -63,11 +63,12 @@ async fn run(owner: &Arc<Coordinator>, dataset: Dataset, force: bool) -> Outcome
                 Dataset::Game => scheduler::run_gamedata_sync(cfg, &transport, force).await,
                 Dataset::Story => scheduler::run_story_sync(cfg, &transport, force).await,
                 Dataset::Images => scheduler::run_images_sync(cfg, &transport, force).await,
-                Dataset::Database => match super::database::sync_with_source(
+                Dataset::Database => match super::database::sync_with_policy(
                     &transport,
                     &cfg.database_dir,
                     cfg.validation_mode,
                     &cfg.data_source,
+                    &cfg.signature_policy,
                 )
                 .await
                 {

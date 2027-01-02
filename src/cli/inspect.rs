@@ -358,13 +358,42 @@ pub fn local_doctor(cfg: &RuntimeConfig) -> Value {
         "配置已解析；当前检查不代表运行中实例",
         None,
     ));
+    let release_signature = super::report::signature_summary(cfg);
+    checks.push(release_signature_check(cfg));
     for root in source_guard::sync_roots(cfg) {
         if let Some(entry) = inspect_sync_directory(cfg, &root, &mut checks) {
             disk_space.push(entry);
         }
     }
     check_custom_paths(cfg, &data, &mut checks);
-    json!({"schema_version":1,"scope":"local","ok":successful(&checks),"checks":checks,"disk_space":disk_space,"data":data})
+    json!({"schema_version":1,"scope":"local","ok":successful(&checks),"release_signature":release_signature,"checks":checks,"disk_space":disk_space,"data":data})
+}
+
+fn release_signature_check(cfg: &RuntimeConfig) -> Value {
+    use crate::sync::signature::{KeyStatus, SignaturePolicy};
+    let message = match &cfg.signature_policy {
+        SignaturePolicy::Required(keyring) if cfg.data_source.is_default() => {
+            let active = keyring
+                .keys()
+                .iter()
+                .filter(|k| k.status == KeyStatus::Active)
+                .count();
+            format!("默认源已强制启用发布签名校验（内置官方钥匙串，{active} 把活跃公钥）")
+        }
+        SignaturePolicy::Required(keyring) => {
+            let key_id = keyring
+                .keys()
+                .first()
+                .map(|k| k.key_id.as_str())
+                .unwrap_or("unknown");
+            format!("自定义源已启用强制发布签名校验（PRTS_DATA_SOURCE_PUBKEY keyId={key_id}）")
+        }
+        SignaturePolicy::DisabledCustomSource => {
+            "自定义源未配置 PRTS_DATA_SOURCE_PUBKEY；发布签名未启用，仅执行 TLS 与 SHA-256 校验"
+                .into()
+        }
+    };
+    check("release_signature", "ok", &message, None)
 }
 
 fn inspect_sync_directory(

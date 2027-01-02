@@ -2,11 +2,13 @@
 mod artwork;
 
 use async_trait::async_trait;
+use prts_mcp_rust::config::DataSource;
 use prts_mcp_rust::sync::{
-    images_meta::active_generation,
-    images_sync::{sync_images, ImagesSyncOpts},
+    images_meta::{active_generation, load_meta},
+    images_sync::{sync_images as production_sync_images, ImagesSyncOpts},
+    images_v2_sync,
     transport::{DownloadStats, Transport, TransportError},
-    types::SyncStatus,
+    types::{SyncResult, SyncStatus},
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -14,8 +16,99 @@ use std::{
     collections::HashMap,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
+
+/// Direct helper invoking the dormant `images_v2_sync::run_selected` module
+/// now that `images_sync::sync_images` no longer auto-probes `images2-*`
+/// (ADR-0032).
+async fn sync_images(root: &Path, transport: &dyn Transport, opts: ImagesSyncOpts) -> SyncResult {
+    let offline = |error: &str| {
+        if active_generation(root).is_some() {
+            let ver = load_meta(root).and_then(|m| {
+                m.get("currentVersion")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
+            SyncResult::new(SyncStatus::OfflineFallback, ver, Some(error.to_string()))
+        } else {
+            SyncResult::new(SyncStatus::NoData, None, Some(error.to_string()))
+        }
+    };
+    let source = DataSource::default();
+    let Some(releases) =
+        prts_mcp_rust::sync::discovery::list_releases(transport, &source, 10_000).await
+    else {
+        return offline("Network unavailable");
+    };
+    let v2 = releases
+        .iter()
+        .filter(|r| {
+            r["tag_name"].as_str().is_some_and(|tag| {
+                tag.starts_with("images2-") && !tag.starts_with("images2-baseline-")
+            })
+        })
+        .max_by_key(|r| r["tag_name"].as_str().unwrap_or_default())
+        .cloned();
+    let Some(release) = v2 else {
+        return offline("No v2 release available; keeping active v2 generation");
+    };
+    let tag = release["tag_name"].as_str().unwrap_or_default();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".images-writer.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let lease = Arc::new(lock);
+    match images_v2_sync::run_selected(root, transport, &source, opts.include_original, tag, lease)
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => offline(&error),
+    }
+}
+
+#[tokio::test]
+async fn production_sync_images_never_auto_probes_images2_releases_per_adr_0032() {
+    let root = Temp::new();
+    let mut world = World::new();
+    world.add("26-01-01", None, b"first");
+    // Only `images2-*` exists remotely -> production `sync_images` MUST NOT touch it.
+    let result = production_sync_images(&root.0, &world, opts()).await;
+    assert_eq!(result.status, SyncStatus::NoData);
+    assert_eq!(
+        result.error.as_deref(),
+        Some("No images delta release found")
+    );
+    assert!(
+        world.downloads.lock().unwrap().is_empty(),
+        "production sync_images must not download any images2-* asset"
+    );
+    assert!(active_generation(&root.0).is_none());
+}
+
+#[tokio::test]
+async fn on_disk_v2_generation_remains_readable_by_readonly_inspection() {
+    let root = Temp::new();
+    let mut world = World::new();
+    world.add("26-01-01", None, b"readable-v2");
+    assert_eq!(
+        sync_images(&root.0, &world, opts()).await.status,
+        SyncStatus::Updated
+    );
+    let gen = active_generation(&root.0).expect("v2 generation active");
+    let index_bytes = std::fs::read(gen.join("index.json")).unwrap();
+    let value: Value = serde_json::from_slice(&index_bytes).unwrap();
+    let parsed = prts_mcp_rust::contracts::images::parse_index(&value).expect("v2 index readable");
+    assert_eq!(parsed.current_version, "26-01-01");
+    let variant = &parsed.artworks["a"].variants["large"];
+    let disk_bytes = std::fs::read(gen.join(&variant.file)).unwrap();
+    assert_eq!(disk_bytes, png(b"readable-v2"));
+    assert_eq!(hash(&disk_bytes), variant.sha256);
+}
 fn png(payload: &[u8]) -> Vec<u8> {
     [b"\x89PNG\r\n\x1a\n".as_slice(), payload].concat()
 }

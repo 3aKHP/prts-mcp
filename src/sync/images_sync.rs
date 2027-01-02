@@ -19,12 +19,16 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::activation::safe_extract_zip;
-use super::discovery::{asset_url_with_mirrors, list_releases, list_releases_paginated, published};
+use super::discovery::{
+    asset_url_with_mirrors, list_releases, list_releases_paginated, published,
+    resolve_asset_url_with_mirrors, AssetUrlStatus,
+};
 use super::images_meta::{
     active_generation, generation_meta, load_meta, parse_index, save_meta, version_hash,
     ImagesIndex, IMAGES_META,
 };
 use super::primitives::{prune_old_trees, random_suffix, TempFileGuard};
+use super::signature::{signature_asset_name, SignaturePolicy, VerifyContext};
 use super::transport::Transport;
 use super::types::SyncError;
 use super::types::{SyncResult, SyncStatus};
@@ -158,6 +162,20 @@ pub async fn sync_images_with_source(
     opts: ImagesSyncOpts,
     source: &DataSource,
 ) -> SyncResult {
+    let policy = match SignaturePolicy::resolve(source.is_default(), None) {
+        Ok(policy) => policy,
+        Err(error) => return SyncResult::new(SyncStatus::NoData, None, Some(error)),
+    };
+    sync_images_with_policy(image_dir, transport, opts, source, &policy).await
+}
+
+pub async fn sync_images_with_policy(
+    image_dir: &Path,
+    transport: &dyn Transport,
+    opts: ImagesSyncOpts,
+    source: &DataSource,
+    policy: &SignaturePolicy,
+) -> SyncResult {
     if let Err(error) = super::source_guard::ensure_async(image_dir, source).await {
         return SyncResult::new(SyncStatus::NoData, None, Some(error));
     }
@@ -166,7 +184,7 @@ pub async fn sync_images_with_source(
     }
     let shard_keys = needed_shard_keys(opts.include_original);
     let lock_dir = image_dir.to_path_buf();
-    let locked = super::images_lock::with_images_lease(&lock_dir, |lease| async {
+    let locked = super::images_lock::with_images_lease(&lock_dir, |_lease| async {
         if let Err(error) = super::source_guard::ensure_async(image_dir, source).await {
             return SyncResult::new(SyncStatus::NoData, None, Some(error));
         }
@@ -176,7 +194,7 @@ pub async fn sync_images_with_source(
             &shard_keys,
             opts.force_check,
             source,
-            lease,
+            policy,
         )
         .await
     })
@@ -206,53 +224,23 @@ async fn sync_images_locked(
     shard_keys: &[String],
     _force_check: bool,
     source: &DataSource,
-    lease: std::sync::Arc<std::fs::File>,
+    policy: &SignaturePolicy,
 ) -> SyncResult {
     let Some(releases) = list_releases(transport, source, 10_000).await else {
         return offline_or_no_data(image_dir, "Network unavailable");
     };
 
-    let v2 = latest_images_release(&releases, "images2-", Some("images2-baseline-"));
-    let v1 = latest_images_release(&releases, DELTA_PREFIX, Some(BASELINE_PREFIX));
-    let active_v2 =
-        load_meta(image_dir).is_some_and(|meta| meta["schemaVersion"] == super::images_v2::SCHEMA);
-    if let Some(release) = v2 {
-        let tag = release["tag_name"].as_str().unwrap_or_default();
-        let version = tag.strip_prefix("images2-").unwrap_or_default();
-        let v1_version = v1
-            .as_ref()
-            .and_then(|release| release["tag_name"].as_str())
-            .and_then(|tag| tag.strip_prefix(DELTA_PREFIX));
-        if active_v2 || v1_version.is_none_or(|v1| version >= v1) {
-            return match super::images_v2_sync::run_selected(
-                image_dir,
-                transport,
-                source,
-                shard_keys.iter().any(|key| key.ends_with("-original")),
-                tag,
-                lease,
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(error) => offline_or_no_data(image_dir, &error),
-            };
-        }
-    }
-    if active_v2 {
-        return offline_or_no_data(
-            image_dir,
-            "No v2 release available; keeping active v2 generation",
-        );
-    }
-
-    let Some(delta_release) = v1 else {
+    // Per ADR-0032, automatic `images2-*` discovery is retired; online local
+    // artwork synchronization deterministically targets the `images-*` v1 channel.
+    let Some(delta_release) = latest_images_release(&releases, DELTA_PREFIX, Some(BASELINE_PREFIX))
+    else {
         return offline_or_no_data(image_dir, "No images delta release found");
     };
     sync_v1(
         image_dir,
         transport,
         source,
+        policy,
         shard_keys,
         delta_release,
         releases,
@@ -264,16 +252,24 @@ async fn sync_v1(
     image_dir: &Path,
     transport: &dyn Transport,
     source: &DataSource,
+    policy: &SignaturePolicy,
     shard_keys: &[String],
     delta_release: Value,
     releases: Vec<Value>,
 ) -> SyncResult {
-    let tag_version = images_tag_version(delta_release["tag_name"].as_str().unwrap_or_default())
-        .expect("filtered delta tag");
+    let latest_tag = delta_release["tag_name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let tag_version = images_tag_version(&latest_tag).expect("filtered delta tag");
     let meta = load_meta(image_dir);
+    let is_v2_meta = meta
+        .as_ref()
+        .is_some_and(|m| m["schemaVersion"] == super::images_v2::SCHEMA);
     let gen_dir = active_generation_for_sync(image_dir);
     let same_shards = same_shards(meta.as_ref(), shard_keys);
     if gen_dir.is_some()
+        && !is_v2_meta
         && same_shards
         && meta.as_ref().and_then(|m| m["currentVersion"].as_str()) == Some(&tag_version)
     {
@@ -284,18 +280,26 @@ async fn sync_v1(
         Ok(dir) => dir,
         Err(err) => return offline_or_no_data(image_dir, &err.to_string()),
     };
-    let (index_bytes, index) =
-        match fetch_index(transport, &delta_release, image_dir, &rel_dir).await {
-            Ok(pair) => pair,
-            Err(result) => return result,
-        };
+    let (index_bytes, index) = match fetch_index(
+        transport,
+        &delta_release,
+        &latest_tag,
+        policy,
+        image_dir,
+        &rel_dir,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(result) => return result,
+    };
     if index.current_version.is_empty() || index.current_version != tag_version {
         return offline_or_no_data(
             image_dir,
             "index.json currentVersion does not match the latest images delta tag",
         );
     }
-    let prior = gen_dir.filter(|_| can_reuse(meta.as_ref(), same_shards, &index));
+    let prior = gen_dir.filter(|_| !is_v2_meta && can_reuse(meta.as_ref(), same_shards, &index));
     let apply_after = if prior.is_some() {
         meta.as_ref()
             .and_then(|m| m["currentVersion"].as_str())
@@ -332,29 +336,74 @@ pub(super) fn same_shards(meta: Option<&Value>, keys: &[String]) -> bool {
 async fn fetch_index(
     transport: &dyn Transport,
     release: &Value,
+    latest_tag: &str,
+    policy: &SignaturePolicy,
     root: &Path,
     rel_dir: &Path,
 ) -> Result<(Vec<u8>, ImagesIndex), SyncResult> {
     let failed = || offline_or_no_data(root, "Failed to download index.json");
-    let url =
-        asset_url_with_mirrors(release, INDEX_FILE, &transport.mirrors()).ok_or_else(failed)?;
-    let tmp = TempFileGuard::new(rel_dir.join(format!(".index.{}.tmp", random_suffix())));
-    transport
-        .download_file_limited(&url, tmp.path(), 30_000, MAX_ARTWORK_INDEX_BYTES)
-        .await
-        .map_err(|_| failed())?;
+    let mirrors = transport.mirrors();
+    let url = asset_url_with_mirrors(release, INDEX_FILE, &mirrors).ok_or_else(failed)?;
+    let bytes = match policy {
+        SignaturePolicy::Required(keyring) => {
+            let sig_name = signature_asset_name(INDEX_FILE);
+            let sig_url = match resolve_asset_url_with_mirrors(release, &sig_name, &mirrors) {
+                AssetUrlStatus::Found(sig_url) => sig_url,
+                AssetUrlStatus::Missing => {
+                    return Err(offline_or_no_data(
+                        root,
+                        "Images release is missing index.json.sig",
+                    ));
+                }
+                AssetUrlStatus::Rejected => {
+                    return Err(offline_or_no_data(
+                        root,
+                        "Images release has untrusted index.json.sig URL",
+                    ));
+                }
+            };
+            let ctx = VerifyContext {
+                expected_tag: latest_tag,
+                expected_file: INDEX_FILE,
+            };
+            let (bytes, _verified) = super::release::fetch_verified_signed_bytes(
+                transport,
+                &url,
+                &sig_url,
+                &ctx,
+                keyring,
+                30_000,
+                MAX_ARTWORK_INDEX_BYTES,
+            )
+            .await
+            .map_err(|reason| offline_or_no_data(root, &reason))?;
+            bytes
+        }
+        SignaturePolicy::DisabledCustomSource => {
+            let tmp = TempFileGuard::new(rel_dir.join(format!(".index.{}.tmp", random_suffix())));
+            transport
+                .download_file_limited(&url, tmp.path(), 30_000, MAX_ARTWORK_INDEX_BYTES)
+                .await
+                .map_err(|_| failed())?;
+            let fallback_root = root.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::File::open(tmp.path())
+                    .map_err(|e| e.to_string())
+                    .and_then(read_index_bytes)
+                    .map_err(|err| offline_or_no_data(&fallback_root, &err))?;
+                drop(tmp);
+                Ok(bytes)
+            })
+            .await
+            .map_err(|err| offline_or_no_data(root, &err.to_string()))??
+        }
+    };
     let fallback_root = root.to_owned();
     tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::File::open(tmp.path())
-            .map_err(|e| e.to_string())
-            .and_then(read_index_bytes)
-            .map_err(|err| offline_or_no_data(&fallback_root, &err))?;
-        drop(tmp);
-        let invalid =
-            |message: &str| SyncResult::new(SyncStatus::NoData, None, Some(message.to_owned()));
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("index.json is unreadable"))?;
-        let index = parse_index(&value).ok_or_else(|| invalid("index.json schema mismatch"))?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| offline_or_no_data(&fallback_root, "index.json is unreadable"))?;
+        let index = parse_index(&value)
+            .ok_or_else(|| offline_or_no_data(&fallback_root, "index.json schema mismatch"))?;
         Ok((bytes, index))
     })
     .await

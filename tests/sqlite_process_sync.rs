@@ -43,15 +43,22 @@ async fn missing_data_background_sync_readable_without_restart() {
     let mirror = &run.mirror;
     let xdg = &run.volume.0;
     // Runtime writes only immutable SQLite files, their lease, and text pointers.
-    let database = xdg.join("prts-mcp/database");
+    let source_root = xdg.join(format!("prts-mcp/sources/{}", harness::SOURCE_REPO));
+    let database = source_root.join("database");
     let pointer = prts_mcp_rust::storage::database::active(&database)
         .unwrap()
         .unwrap();
     assert_eq!(pointer.source_version, VID);
     assert!(pointer.path(&database).is_file());
-    assert!(!xdg.join("prts-mcp/gamedata/archives").exists());
-    assert!(!xdg.join("prts-mcp/storyjson/zh_CN.zip").exists());
-    assert!(mirror.hits() >= 3);
+    assert!(!source_root.join("gamedata/archives").exists());
+    assert!(!source_root.join("storyjson/zh_CN.zip").exists());
+    assert!(mirror.hits() >= 4);
+    assert!(mirror
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|path| path.ends_with("manifest.json.sig")));
     assert!(mirror
         .requests
         .lock()

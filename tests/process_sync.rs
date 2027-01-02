@@ -113,16 +113,17 @@ async fn missing_data_background_sync_readable_without_restart() {
     let mirror = &run.mirror;
     let xdg = &run.volume.0;
     // Volume state: pair published at the release generation, both datasets
-    // same commit, story pack swapped in.
-    let gamedata = xdg.join("prts-mcp/gamedata");
-    let pair_path = xdg.join("prts-mcp/.gamedata_pair.json");
+    // same commit, story pack swapped in (isolated under signed custom source).
+    let source_root = xdg.join(format!("prts-mcp/sources/{}", harness::SOURCE_REPO));
+    let gamedata = source_root.join("gamedata");
+    let pair_path = source_root.join(".gamedata_pair.json");
     // A tool may read the activated excel archive before the startup task
     // finishes publishing the pair and story. Wait for the state this next
     // assertion actually examines; first readable data is not sync completion.
     let deadline = Instant::now() + Duration::from_secs(90);
     while !pair_path.is_file()
         || !gamedata.join("archives/release_meta.json").is_file()
-        || !xdg.join("prts-mcp/storyjson/zh_CN.zip").is_file()
+        || !source_root.join("storyjson/zh_CN.zip").is_file()
     {
         assert!(
             Instant::now() < deadline,
@@ -133,8 +134,8 @@ async fn missing_data_background_sync_readable_without_restart() {
     let pair: Value = serde_json::from_str(&std::fs::read_to_string(pair_path).unwrap()).unwrap();
     assert_eq!(pair["commit_sha"], VID);
     let excel_root = gamedata.join(pair["excel_data_root"].as_str().unwrap());
-    let levels_root = xdg
-        .join("prts-mcp/gamedata-levels")
+    let levels_root = source_root
+        .join("gamedata-levels")
         .join(pair["levels_data_root"].as_str().unwrap());
     assert!(excel_root
         .join("zh_CN/gamedata/excel/stage_table.json")
@@ -147,9 +148,15 @@ async fn missing_data_background_sync_readable_without_restart() {
     )
     .unwrap();
     assert_eq!(release_meta["commit_sha"], VID);
-    assert!(xdg.join("prts-mcp/storyjson/zh_CN.zip").is_file());
-    // The mirror actually served the release (API + manifest + assets).
-    assert!(mirror.hits() >= 5);
+    assert!(source_root.join("storyjson/zh_CN.zip").is_file());
+    // The mirror actually served the release (API + manifest + sig + assets).
+    assert!(mirror.hits() >= 6);
+    assert!(mirror
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|path| path.ends_with("manifest.json.sig")));
     assert!(mirror
         .requests
         .lock()
@@ -162,7 +169,7 @@ async fn missing_data_background_sync_readable_without_restart() {
         .unwrap()
         .iter()
         .any(|path| path.ends_with(".sqlite.gz")));
-    assert!(!xdg.join("prts-mcp/database").exists());
+    assert!(!source_root.join("database").exists());
 }
 
 #[test]
