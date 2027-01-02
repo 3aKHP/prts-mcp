@@ -70,7 +70,7 @@ prtsctl serve
 | 子命令 | 功能说明 |
 | --- | --- |
 | `config show [--sources]` | 显示本次调用的最终生效配置、各字段来源及配置联动说明 |
-| `config validate` | 校验 TOML 配置文件与合并后的最终配置，并严格校验 `GITHUB_MIRRORS`、`PRTS_INSTANCE_NAME` 与 `PRTS_CONTROL_ENDPOINT`（其余环境变量继续遵循既有的解析与回退规则） |
+| `config validate` | 校验 TOML 配置文件与合并后的最终配置，并严格校验 `GITHUB_MIRRORS`、`PRTS_DATA_SOURCE_REPO`、`PRTS_DATA_SOURCE_PUBKEY`、`PRTS_INSTANCE_NAME` 与 `PRTS_CONTROL_ENDPOINT`（其余环境变量继续遵循既有的解析与回退规则） |
 | `config init [--force] [--dry-run]` | 在目标路径创建带注释的 TOML 配置模板；覆盖已有文件须显式加 `--force` |
 | `config set <key> <value> [--dry-run]` | 修改已有配置文件中的指定字段（保留原有注释与排版） |
 | `config unset <key> [--dry-run]` | 从配置文件中删除指定字段；若字段原本不存在也视为成功 |
@@ -95,7 +95,7 @@ prtsctl serve
 
 ### 2.3 环境诊断（`doctor`）
 
-- **默认本地只读检查**：`prtsctl doctor` 默认完全在本地运行，检查配置文件与环境变量组合、数据目录路径、自定义数据源归属绑定（见 `PRTS_DATA_SOURCE_REPO`）、目录读写权限条件，以及各同步目录所在文件系统的可用磁盘空间。权限检查不会尝试在磁盘上创建测试文件；当受操作系统机制限制无法仅凭元数据可靠判断写权限时，状态会诚实标记为 `unknown`。磁盘空间检查只读查询最近已存在祖先目录所在文件系统的可用余量，并对照同步更新建议余量（SQLite 约 1.1 GiB、JSON 512 MiB、本地立绘 3 GiB / 含原图 6 GiB）在 JSON 的 `disk_space` 字段及 `checks` 中输出 `ok` / `warning` / `unknown`，不会自动清理任何文件。
+- **默认本地只读检查**：`prtsctl doctor` 默认完全在本地运行，检查配置文件与环境变量组合、发布签名策略状态（输出 `release_signature` 摘要与检查项：默认源显示强制启用内置官方钥匙串，自定义源按是否配置 `PRTS_DATA_SOURCE_PUBKEY` 中性标明已启用或未启用）、数据目录路径、自定义数据源归属绑定（见 `PRTS_DATA_SOURCE_REPO`）、目录读写权限条件，以及各同步目录所在文件系统的可用磁盘空间。权限检查不会尝试在磁盘上创建测试文件；当受操作系统机制限制无法仅凭元数据可靠判断写权限时，状态会诚实标记为 `unknown`。磁盘空间检查只读查询最近已存在祖先目录所在文件系统的可用余量，并对照同步更新建议余量（SQLite 约 1.1 GiB、JSON 512 MiB、本地立绘 3 GiB / 含原图 6 GiB）在 JSON 的 `disk_space` 字段及 `checks` 中输出 `ok` / `warning` / `unknown`，不会自动清理任何文件。
 - **可选上游网络探测（`--network`）**：传入 `prtsctl doctor --network` 时，会额外对 GitHub 数据源与 PRTS Wiki 发起轻量连通性探测（每项超时上限为 5 秒，仅测试连接与响应，不下载实际数据资产）。
 
 ### 2.4 数据检查与完整性校验（`data status` 与 `data verify`）
@@ -170,7 +170,7 @@ LOCAL_IMAGE = false
 
 编写与修改配置文件时请注意：
 
-- **字段命名与范围**：`[runtime]` 表下的键名直接沿用[运行时环境变量完整参考](environment-variables.md)中的业务变量名，涵盖运行参数、网络代理（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`，环境变量兼容小写别名且优先级更高）、Wiki 附加 CA（`NODE_EXTRA_CA_CERTS`）及本机管理设置（`PRTS_CONTROL_ENDPOINT`、`PRTS_INSTANCE_NAME`）。操作系统基础目录发现（如 `XDG_DATA_HOME`、`LOCALAPPDATA`）、容器内部布局标记（`PRTS_MCP_ROOT`）以及内部启动桥参数不属于配置文件字段。
+- **字段命名与范围**：`[runtime]` 表下的键名直接沿用[运行时环境变量完整参考](environment-variables.md)中的业务变量名，涵盖运行参数、自定义数据源与签名公钥（`PRTS_DATA_SOURCE_REPO`、`PRTS_DATA_SOURCE_PUBKEY`；其中 `PRTS_DATA_SOURCE_PUBKEY` 仅允许配合自定义 `PRTS_DATA_SOURCE_REPO` 使用，为默认源设置将被拒绝）、网络代理（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`，环境变量兼容小写别名且优先级更高）、Wiki 附加 CA（`NODE_EXTRA_CA_CERTS`）及本机管理设置（`PRTS_CONTROL_ENDPOINT`、`PRTS_INSTANCE_NAME`）。操作系统基础目录发现（如 `XDG_DATA_HOME`、`LOCALAPPDATA`）、容器内部布局标记（`PRTS_MCP_ROOT`）以及内部启动桥参数不属于配置文件字段。
 - **强类型校验**：不同于环境变量的宽松回退，TOML 文件中的字段执行严格校验——布尔开关必须使用原生布尔字面量 `true` / `false`，端口与同步间隔秒数使用整数，会话超时毫秒数允许有限数值，路径必须为非空字符串。未知字段名、非法枚举值或互相冲突的配置组合均会被拒绝。
 - **切勿盲目取消所有注释**：模板中被注释掉的高级选项具有特定联动语义。例如，显式写入 `PRTS_DATA_BACKEND = "sqlite"` 会关闭首次同步完成前的默认 JSON 备用回退；写入 `GAMEDATA_PATH` 则会直接关闭对应的 JSON 自动同步。只需取消注释你需要修改的字段即可。
 
@@ -210,7 +210,7 @@ prts-mcp --config ./server.toml
 
 - **通道隔离**：启用 `-o json` 时，标准输出（`stdout`）仅输出单个合法的完整 JSON 文档，所有运行日志与报错信息均输出至标准错误（`stderr`）。CLI 的 `--output` 仅控制管理命令自身的终端输出格式，与控制 MCP 工具返回结构的 `PRTS_OUTPUT_CHANNEL` 完全独立；`prtsctl serve` 不接受 `--output` 参数。
 - **Schema 稳定性承诺**：JSON 报告使用稳定的英文键名，数值与布尔值使用原生 JSON 类型，集合字段始终序列化为数组，并通过顶层 `schema_version` 标识报告结构版本。已有字段的类型与语义受版本兼容性承诺保护；编写消费脚本时请忽略未知的新增字段，且不要依赖 JSON 对象键的排列顺序。
-- **`config show` 字段结构**：顶层包含 `schema_version`、`scope`（`"invocation"` 或 `"runtime"`）、`config_file`、`fields`、`network_environment`（代理与 CA 变量快照，代理地址自动脱敏）以及 `derived`（合并推导出的生效后端、备用策略与各同步开关）。`fields` 数组中的每个条目均包含 `key`（字段名）、`value`（最终生效值）、`input`（原始输入值）、`source`（来源：`argument`、`environment`、`file` 或 `default`）以及 `explanation`（联动说明）。
+- **`config show` 字段结构**：顶层包含 `schema_version`、`scope`（`"invocation"` 或 `"runtime"`）、`config_file`、`fields`、`network_environment`（代理与 CA 变量快照，代理地址自动脱敏）以及 `derived`（合并推导出的生效后端、备用策略、各同步开关与 `release_signature` 签名策略摘要）。`fields` 数组中的每个条目均包含 `key`（字段名）、`value`（最终生效值）、`input`（原始输入值）、`source`（来源：`argument`、`environment`、`file` 或 `default`）以及 `explanation`（联动说明）。
 
 **PowerShell 调用示例**：
 
@@ -340,7 +340,7 @@ prtsctl runtime config reload --expected-revision 1 -o json
 
 - **白名单字段与原子校验**：
   - 支持在线热重载的字段为 `PRTS_AUTO_SYNC_INTERVAL_SECONDS`、`GITHUB_TOKEN` 与 `GITHUB_MIRRORS`。
-  - 代理、附加 CA、本机管理端点与实例名称修改后需重启服务生效；配置差异对比基于实际值，不会因脱敏显示相同而遗漏变更。
+  - 代理、附加 CA、数据源仓库与公钥（`PRTS_DATA_SOURCE_REPO`、`PRTS_DATA_SOURCE_PUBKEY`）、本机管理端点与实例名称修改后需重启服务生效；配置差异对比基于实际值，不会因脱敏显示相同而遗漏变更。
   - 重载时服务端会对整个候选配置文件执行完整校验：只要候选配置中包含任何需要重启才能生效的变更，或存在语法/类型错误，整批重载都会被原子拒绝。
   - 若在查看差异后已有其他管理员完成了重载，旧的 `--expected-revision` 会被拒绝，请重新执行 `runtime config diff` 确认最新 `revision`。
 - **覆盖优先级与作用范围**：

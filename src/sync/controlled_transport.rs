@@ -68,6 +68,20 @@ impl Transport for Controlled<'_> {
             .transfer(self.inner.download_limited(url, dest, timeout, limit))
             .await
     }
+    async fn fetch_bytes_from_source(
+        &self,
+        url: &str,
+        mirror: Option<&str>,
+        timeout: u64,
+        limit: u64,
+    ) -> Result<Vec<u8>, TransportError> {
+        self.control
+            .transfer(
+                self.inner
+                    .fetch_bytes_from_source(url, mirror, timeout, limit),
+            )
+            .await
+    }
     fn mirrors(&self) -> Vec<String> {
         self.inner.mirrors()
     }

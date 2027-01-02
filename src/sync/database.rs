@@ -1,6 +1,10 @@
 //! SQLite-only game data discovery, transfer, validation and activation.
 use super::{
-    database_io as io, database_manifest::DatabaseManifest, discovery, transport::Transport,
+    database_io as io,
+    database_manifest::DatabaseManifest,
+    discovery,
+    signature::{signature_asset_name, SignaturePolicy, VerifyContext},
+    transport::Transport,
 };
 use crate::{
     config::{DataSource, ValidationMode},
@@ -26,6 +30,17 @@ pub async fn sync_with_source(
     root: &Path,
     mode: ValidationMode,
     source: &DataSource,
+) -> Result<bool, String> {
+    let policy = SignaturePolicy::resolve(source.is_default(), None)?;
+    sync_with_policy(transport, root, mode, source, &policy).await
+}
+
+pub async fn sync_with_policy(
+    transport: &dyn Transport,
+    root: &Path,
+    mode: ValidationMode,
+    source: &DataSource,
+    policy: &SignaturePolicy,
 ) -> Result<bool, String> {
     super::source_guard::ensure_async(root, source).await?;
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
@@ -58,10 +73,41 @@ pub async fn sync_with_source(
     let mirrors = transport.mirrors();
     let manifest_url = discovery::asset_url_with_mirrors(&release, "manifest.json", &mirrors)
         .ok_or("SQLite release has no manifest")?;
-    let value = transport
-        .fetch_json(&manifest_url, 30_000)
-        .await
-        .map_err(|e| e.to_string())?;
+    let value = match policy {
+        SignaturePolicy::Required(keyring) => {
+            let sig_name = signature_asset_name("manifest.json");
+            let sig_url =
+                match discovery::resolve_asset_url_with_mirrors(&release, &sig_name, &mirrors) {
+                    discovery::AssetUrlStatus::Found(url) => url,
+                    discovery::AssetUrlStatus::Missing => {
+                        return Err("SQLite release is missing manifest.json.sig".into())
+                    }
+                    discovery::AssetUrlStatus::Rejected => {
+                        return Err("SQLite release has untrusted manifest.json.sig URL".into())
+                    }
+                };
+            let ctx = VerifyContext {
+                expected_tag: tag,
+                expected_file: "manifest.json",
+            };
+            let (bytes, _verified) = super::release::fetch_verified_signed_bytes(
+                transport,
+                &manifest_url,
+                &sig_url,
+                &ctx,
+                keyring,
+                30_000,
+                super::release::MAX_MANIFEST_BYTES,
+            )
+            .await?;
+            serde_json::from_slice(&bytes)
+                .map_err(|_| "SQLite manifest is invalid JSON".to_string())?
+        }
+        SignaturePolicy::DisabledCustomSource => transport
+            .fetch_json(&manifest_url, 30_000)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
     let manifest = DatabaseManifest::from_release(&value, &version.version_id, version.revision)?;
     let check_root = root.to_owned();
     let check_manifest = manifest.clone();

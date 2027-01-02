@@ -8,8 +8,17 @@
 
 ## [未发布]
 
+### 新增
+
+- **自定义数据源可选发布签名公钥（`PRTS_DATA_SOURCE_PUBKEY`）与 CLI 状态展示**：新增启动期配置项 `PRTS_DATA_SOURCE_PUBKEY`（同时支持环境变量与 TOML `[runtime]` 字段，接受裸 Minisign `RW...`、`minisign-ed25519:RW...` 前缀或标准两行 `.pub` 文本），供自定义 `PRTS_DATA_SOURCE_REPO` 按需启用 fail-closed 发布验签，未配置公钥的自定义源保持既有可用性不变；为默认源显式配置非空公钥将在启动与校验阶段直接拒绝以保护内置官方钥匙串；并在 `prtsctl config show` 与 `prtsctl doctor` 中展示当前生效的发布签名策略状态（`official_required`、`custom_required`、`custom_disabled`）。
+
+### 变更
+
+- **停用 `images2-*` 自动发现探针（`ADR-0032`）**：移除 `src/sync/images_sync.rs` 中对 `images2-*` Release 的自动探测与切换分支，使联网本地立绘同步确定性走单一 `images-*`（`akdp-images/v1`）通道，同时保留对磁盘上已有 v2 代际元数据的只读解析兼容。
+
 ### 安全
 
+- **游戏数据与本地立绘同步强制发布签名校验（`ADR-0031`）**：在下载任何大体积 ZIP、SQLite 或立绘分片载荷之前，默认源强制使用内嵌官方双钥钥匙串（`contracts/trusted-keys.json`）对 `data-*` / `datarev-*` 的 `manifest.json.sig` 与 `images-*` 的 `index.json.sig` 执行分离签名校验与严格的 `tag`/`file` 上下文防平移绑定；支持按源成对拉取 `(清单, .sig)` 并在恶意镜像篡改或剥离签名时自动回退至健康镜像（绝不跨源拼凑），对验签失败日志与错误信息执行脱敏，并在启用验签时关闭非 `datarev-*` 遇 `manifest.json` HTTP 404 跳过校验的历史后门；进程重启读取本地已激活代际不触发网络重验。
 - **查询阻塞隔离、30 秒超时与 16 MiB 原生正则堆上限**：将同步 SQLite 与 JSON 后端工具执行以及本地 `operator_artwork` 读取统一迁入有界 `spawn_blocking` 工作池，配合协作式取消与覆盖排队加执行的 30 秒超时（超时返回 JSON-RPC `-32000`），并将 `/debug/cache` 与 `/debug/metrics` 快照隔离至带协作式取消的有界诊断工作池（同样 30 秒超时，超时返回 HTTP `504` 与纯 JSON 错误对象）；在 `native/regexp.c` 实施单次编译/执行 16 MiB 堆上限，并在内置 `libregexp.c` 补齐分配失败局部字节码防护与编译循环取消轮询（同步更新 `vendor/quickjs-regexp/SOURCE.json`）；为 HTTP 指标 `RequestToken` 增加 `Drop` 守卫，确保中断请求正确归还 `in_flight` 计数（#424）。
 - **存储路径、本地立绘与 `issue-seal` 完整性加固**：在归档与目录路径解析中拒绝 Windows 盘符前缀、NTFS 备用数据流（`:`）与 NUL 字节；SQLite 准入流程改为先持有 `.sqlite.lease` 再计算摘要，只读巡检改为先校验 SHA-256 再打开不可信 SQLite 文件；为本地 `operator_artwork` 读取补充 PNG 魔数、文件大小上限、SHA-256 摘要及符号链接隔离校验；并在 `tools/ci/issue-seal.mjs` 执行 `node:vm` 前校验 `.github/pages/seal/vendor-crypto.js` 与 `seal.js` 的 SHA-256 指纹。
 

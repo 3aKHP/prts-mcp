@@ -1,8 +1,8 @@
 //! Per-dataset sync attempts and retry decisions for the background workers.
 
 use super::datasets;
-use super::pair::sync_release_archive_pair;
-use super::release::sync_release_with_source;
+use super::pair::sync_release_archive_pair_with_policy;
+use super::release::sync_release_with_source_and_policy;
 use super::transport::Transport;
 use super::types::{SyncResult, SyncStatus};
 pub use crate::config::sync::{resolve_auto_sync_interval_ms, AUTO_SYNC_DEFAULT_INTERVAL_SECONDS};
@@ -62,14 +62,21 @@ pub(crate) async fn run_gamedata_sync(
     }
     let excel = datasets::excel_archive_spec_with_source(&cfg.gamedata_path, &cfg.data_source);
     let levels = datasets::levels_archive_spec_with_source(&cfg.levels_path, &cfg.data_source);
-    let (excel_result, levels_result) =
-        match sync_release_archive_pair(transport, &excel, &levels, force).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                log_err(&format!("Startup sync threw unexpectedly: {err}"));
-                return true;
-            }
-        };
+    let (excel_result, levels_result) = match sync_release_archive_pair_with_policy(
+        transport,
+        &excel,
+        &levels,
+        force,
+        &cfg.signature_policy,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            log_err(&format!("Startup sync threw unexpectedly: {err}"));
+            return true;
+        }
+    };
     log_sync_result("data", &excel_result, "Data", &cfg.data_source);
     log_sync_result("level data", &levels_result, "Level data", &cfg.data_source);
     // Cache clearing (TS) corresponds here to the DataView signature swap:
@@ -88,7 +95,14 @@ pub(crate) async fn run_story_sync(
         return true;
     }
     let spec = datasets::story_release_spec_with_source(&cfg.storyjson_zip, &cfg.data_source);
-    let result = sync_release_with_source(transport, &spec, force, &cfg.data_source).await;
+    let result = sync_release_with_source_and_policy(
+        transport,
+        &spec,
+        force,
+        &cfg.data_source,
+        &cfg.signature_policy,
+    )
+    .await;
     log_sync_result("storyjson", &result, "Storyjson", &cfg.data_source);
     should_retry(result.status)
 }
@@ -100,7 +114,7 @@ pub(crate) async fn run_images_sync(
     transport: &dyn Transport,
     force: bool,
 ) -> bool {
-    let result = super::images_sync::sync_images_with_source(
+    let result = super::images_sync::sync_images_with_policy(
         &cfg.images_path,
         transport,
         super::images_sync::ImagesSyncOpts {
@@ -108,6 +122,7 @@ pub(crate) async fn run_images_sync(
             force_check: force,
         },
         &cfg.data_source,
+        &cfg.signature_policy,
     )
     .await;
     let repo = cfg.data_source.log_label();

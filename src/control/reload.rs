@@ -354,4 +354,34 @@ mod tests {
         );
         assert!(configuration.evaluate(Some(1)).is_err());
     }
+
+    #[tokio::test]
+    async fn data_source_pubkey_change_requires_restart() {
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let keypair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut pub_blob = Vec::with_capacity(42);
+        pub_blob.extend_from_slice(b"Ed");
+        pub_blob.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        pub_blob.extend_from_slice(keypair.public_key().as_ref());
+        let pubkey = base64::engine::general_purpose::STANDARD.encode(&pub_blob);
+
+        let fixture = Fixture::new();
+        fixture.write("PRTS_DATA_SOURCE_REPO='team/assets'\n");
+        let (configuration, _) = fixture.load(BTreeMap::new(), BTreeMap::new());
+        fixture.write(&format!(
+            "PRTS_DATA_SOURCE_REPO='team/assets'\nPRTS_DATA_SOURCE_PUBKEY='{pubkey}'\n"
+        ));
+        let diff = configuration.evaluate(None).unwrap();
+        assert_eq!(diff["restart_required"], true);
+        assert!(diff["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["key"] == "PRTS_DATA_SOURCE_PUBKEY" && v["action"] == "restart"));
+        assert!(configuration.evaluate(Some(1)).is_err());
+    }
 }

@@ -163,6 +163,12 @@ pub const FIELDS: &[Field] = &[
         description: "GitHub 数据源 owner/repo",
     },
     Field {
+        key: "PRTS_DATA_SOURCE_PUBKEY",
+        kind: String,
+        example: "",
+        description: "自定义数据源发布签名公钥（仅配合自定义 PRTS_DATA_SOURCE_REPO 使用）",
+    },
+    Field {
         key: "GITHUB_TOKEN",
         kind: String,
         example: "",
@@ -301,6 +307,10 @@ impl Field {
         };
         if self.key == "PRTS_DATA_SOURCE_REPO" {
             crate::config::DataSource::parse(Some(&raw))?;
+        }
+        if self.key == "PRTS_DATA_SOURCE_PUBKEY" && !raw.trim().is_empty() {
+            crate::sync::signature::Keyring::from_custom_pubkey(&raw)
+                .map_err(|err| format!("PRTS_DATA_SOURCE_PUBKEY 无效: {err}"))?;
         }
         match self.key {
             "PRTS_INSTANCE_NAME" if !valid_name(&raw) => return Err(invalid()),

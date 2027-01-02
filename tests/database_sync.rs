@@ -1,16 +1,21 @@
 //! Exercise the real compiler artifact through the production sync state machine.
+#[path = "support/signing.rs"]
+mod signing;
 #[path = "support/sqlite.rs"]
 mod sqlite_fixture;
 use async_trait::async_trait;
 use prts_mcp_rust::{
+    config::{DataSource, ValidationMode},
     storage::{database, sqlite::GameDb},
     sync::{
         database as sync,
+        signature::SignaturePolicy,
         transport::{DownloadStats, Transport, TransportError},
     },
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use signing::EphemeralSigner;
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
@@ -20,15 +25,27 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+async fn run_sync(fake: &Fake, root: &Path) -> Result<bool, String> {
+    sync::sync_with_policy(
+        fake,
+        root,
+        ValidationMode::Normal,
+        &DataSource::default(),
+        &fake.policy(),
+    )
+    .await
+}
+
+async fn run_sync_mode(fake: &Fake, root: &Path, mode: ValidationMode) -> Result<bool, String> {
+    sync::sync_with_policy(fake, root, mode, &DataSource::default(), &fake.policy()).await
+}
+
 #[tokio::test]
 async fn both_modes_preserve_the_active_pointer_when_repair_download_is_corrupt() {
-    for mode in [
-        prts_mcp_rust::config::ValidationMode::Normal,
-        prts_mcp_rust::config::ValidationMode::Strict,
-    ] {
+    for mode in [ValidationMode::Normal, ValidationMode::Strict] {
         let (temp, mut fake) = artifact();
         let root = temp.0.join("mode-runtime");
-        sync::sync_with_mode(&fake, &root, mode).await.unwrap();
+        run_sync_mode(&fake, &root, mode).await.unwrap();
         let before = std::fs::read(root.join("active")).unwrap();
         let active = database::active(&root).unwrap().unwrap();
         assert!(root
@@ -36,13 +53,14 @@ async fn both_modes_preserve_the_active_pointer_when_repair_download_is_corrupt(
             .is_file());
         std::fs::write(active.path(&root), b"broken").unwrap();
         fake.payload[0] ^= 1;
-        assert!(sync::sync_with_mode(&fake, &root, mode).await.is_err());
+        assert!(run_sync_mode(&fake, &root, mode).await.is_err());
         assert_eq!(std::fs::read(root.join("active")).unwrap(), before);
     }
 }
 struct Fake {
     manifest: Value,
     payload: Vec<u8>,
+    signer: EphemeralSigner,
     requested: Mutex<Vec<String>>,
     pause: Mutex<
         Option<(
@@ -51,8 +69,44 @@ struct Fake {
         )>,
     >,
 }
+impl Fake {
+    fn tag(&self) -> String {
+        format!(
+            "datarev-{VERSION}-r{}",
+            self.manifest["publicationRevision"].as_u64().unwrap()
+        )
+    }
+    fn policy(&self) -> SignaturePolicy {
+        self.signer.policy()
+    }
+}
 #[async_trait]
 impl Transport for Fake {
+    async fn fetch_bytes_from_source(
+        &self,
+        url: &str,
+        _mirror: Option<&str>,
+        _timeout_ms: u64,
+        limit: u64,
+    ) -> Result<Vec<u8>, TransportError> {
+        self.requested.lock().unwrap().push(url.into());
+        let manifest_bytes = serde_json::to_vec(&self.manifest).unwrap();
+        let bytes = if url.ends_with("manifest.json.sig") {
+            self.signer
+                .sign(&manifest_bytes, &self.tag(), "manifest.json")
+        } else if url.ends_with("manifest.json") {
+            manifest_bytes
+        } else {
+            return Err(TransportError::AssetNotFound(url.into()));
+        };
+        if bytes.len() as u64 > limit {
+            return Err(TransportError::Network(
+                "download exceeds declared length".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
     async fn download_file_limited(
         &self,
         url: &str,
@@ -69,13 +123,12 @@ impl Transport for Fake {
     async fn fetch_json(&self, url: &str, _: u64) -> Result<Value, TransportError> {
         self.requested.lock().unwrap().push(url.into());
         if url.contains("api.github.com") {
-            Ok(
-                json!([{"tag_name":format!("datarev-{VERSION}-r{}",self.manifest["publicationRevision"].as_u64().unwrap()),"assets":[
-                    {"name":"manifest.json","browser_download_url":"https://github.com/artifact/manifest.json"},
-                    {"name":"zh_CN.sqlite.gz","browser_download_url":"https://github.com/artifact/zh_CN.sqlite.gz"},
-                    {"name":"zh_CN-excel.zip","browser_download_url":"https://forbidden/raw.zip"}
-                ]}]),
-            )
+            Ok(json!([{"tag_name":self.tag(),"assets":[
+                {"name":"manifest.json","browser_download_url":"https://github.com/artifact/manifest.json"},
+                {"name":"manifest.json.sig","browser_download_url":"https://github.com/artifact/manifest.json.sig"},
+                {"name":"zh_CN.sqlite.gz","browser_download_url":"https://github.com/artifact/zh_CN.sqlite.gz"},
+                {"name":"zh_CN-excel.zip","browser_download_url":"https://forbidden/raw.zip"}
+            ]}]))
         } else {
             Ok(self.manifest.clone())
         }
@@ -132,6 +185,7 @@ fn artifact() -> (Temp, Fake) {
         Fake {
             manifest,
             payload,
+            signer: EphemeralSigner::generate(0xD800_0000_0000_0001),
             requested: Mutex::new(vec![]),
             pause: Mutex::new(None),
         },
@@ -141,11 +195,11 @@ fn artifact() -> (Temp, Fake) {
 async fn sync_activates_only_valid_database_and_recovers_corrupt_active_file() {
     let (temp, fake) = artifact();
     let root = temp.0.join("runtime");
-    assert!(sync::sync(&fake, &root).await.unwrap());
+    assert!(run_sync(&fake, &root).await.unwrap());
     let active = database::active(&root).unwrap().unwrap();
     let db = GameDb::open(&active.path(&root)).unwrap();
     assert!(db.name_id("character_table", "阿米娅").unwrap().is_some());
-    assert!(!sync::sync(&fake, &root).await.unwrap());
+    assert!(!run_sync(&fake, &root).await.unwrap());
     assert_eq!(
         fake.requested
             .lock()
@@ -157,7 +211,7 @@ async fn sync_activates_only_valid_database_and_recovers_corrupt_active_file() {
     );
     drop(db);
     std::fs::write(active.path(&root), b"broken").unwrap();
-    assert!(sync::sync(&fake, &root).await.unwrap());
+    assert!(run_sync(&fake, &root).await.unwrap());
     let repaired = database::active(&root).unwrap().unwrap();
     assert_ne!(active.file_name, repaired.file_name);
     assert!(GameDb::open(&repaired.path(&root)).unwrap().derived_ready());
@@ -167,13 +221,13 @@ async fn sync_activates_only_valid_database_and_recovers_corrupt_active_file() {
 async fn corrupt_transfer_never_replaces_active_pointer() {
     let (temp, mut fake) = artifact();
     let root = temp.0.join("runtime");
-    assert!(sync::sync(&fake, &root).await.unwrap());
+    assert!(run_sync(&fake, &root).await.unwrap());
     let before = std::fs::read(root.join("active")).unwrap();
     // Force repair and then corrupt the transfer without updating its descriptor.
     let active = database::active(&root).unwrap().unwrap();
     std::fs::write(active.path(&root), b"broken").unwrap();
     fake.payload[0] ^= 1;
-    assert!(sync::sync(&fake, &root).await.is_err());
+    assert!(run_sync(&fake, &root).await.is_err());
     assert_eq!(std::fs::read(root.join("active")).unwrap(), before);
     assert!(!std::fs::read_dir(&root)
         .unwrap()
@@ -186,7 +240,7 @@ async fn verified_file_rewrite_with_same_size_and_preserved_mtime_is_rejected() 
     use std::io::{Seek, SeekFrom, Write};
     let (temp, fake) = artifact();
     let root = temp.0.join("runtime");
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     let active = database::active(&root).unwrap().unwrap();
     let path = active.path(&root);
     let metadata = std::fs::metadata(&path).unwrap();
@@ -211,7 +265,7 @@ async fn verified_file_rewrite_with_same_size_and_preserved_mtime_is_rejected() 
     filetime::set_file_mtime(&path, mtime).unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().len(), metadata.len());
     assert!(GameDb::open(&path).is_err());
-    assert!(sync::sync(&fake, &root).await.unwrap());
+    assert!(run_sync(&fake, &root).await.unwrap());
     let repaired = database::active(&root).unwrap().unwrap();
     assert_ne!(active.file_name, repaired.file_name);
     assert!(GameDb::open(&repaired.path(&root)).unwrap().derived_ready());
@@ -221,10 +275,10 @@ async fn verified_file_rewrite_with_same_size_and_preserved_mtime_is_rejected() 
 async fn receipt_cannot_bypass_changed_manifest_metadata() {
     let (temp, mut fake) = artifact();
     let root = temp.0.join("runtime");
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     let before = std::fs::read(root.join("active")).unwrap();
     fake.manifest["sqlite"]["compilerVersion"] = json!("different-compiler");
-    assert!(sync::sync(&fake, &root).await.is_err());
+    assert!(run_sync(&fake, &root).await.is_err());
     assert_eq!(std::fs::read(root.join("active")).unwrap(), before);
     let files = std::fs::read_dir(&root)
         .unwrap()
@@ -251,7 +305,7 @@ async fn incompatible_manifest_rejected_before_download() {
         let original = fake.manifest["sqlite"][field].clone();
         fake.manifest["sqlite"][field] = json!("invalid");
         assert!(
-            sync::sync(&fake, &temp.0.join("runtime")).await.is_err(),
+            run_sync(&fake, &temp.0.join("runtime")).await.is_err(),
             "{field}"
         );
         fake.manifest["sqlite"][field] = original;
@@ -270,10 +324,7 @@ async fn sync_lock_prevents_two_publishers() {
     std::fs::create_dir_all(&root).unwrap();
     let lock = std::fs::File::create(root.join("sync.lock")).unwrap();
     lock.lock().unwrap();
-    assert!(sync::sync(&fake, &root)
-        .await
-        .unwrap_err()
-        .contains("locked"));
+    assert!(run_sync(&fake, &root).await.unwrap_err().contains("locked"));
     assert!(fake.requested.lock().unwrap().is_empty());
 }
 
@@ -310,7 +361,7 @@ async fn invalid_database_rejected_after_valid_outer_hashes() {
     db.execute_batch("PRAGMA user_version=999").unwrap();
     drop(db);
     refresh(&temp, &mut fake, 2);
-    assert!(sync::sync(&fake, &root)
+    assert!(run_sync(&fake, &root)
         .await
         .unwrap_err()
         .contains("unsupported"));
@@ -321,15 +372,12 @@ async fn decoded_length_and_digest_must_match_the_download() {
     let (temp, mut fake) = artifact();
     let root = temp.0.join("runtime");
     fake.manifest["sqlite"]["size"] = json!(1);
-    assert!(sync::sync(&fake, &root)
-        .await
-        .unwrap_err()
-        .contains("length"));
+    assert!(run_sync(&fake, &root).await.unwrap_err().contains("length"));
     fake.manifest["sqlite"]["size"] = json!(std::fs::metadata(temp.0.join("zh_CN.sqlite"))
         .unwrap()
         .len());
     fake.manifest["sqlite"]["sha256"] = json!("a".repeat(64));
-    assert!(sync::sync(&fake, &root)
+    assert!(run_sync(&fake, &root)
         .await
         .unwrap_err()
         .contains("SHA-256"));
@@ -339,13 +387,13 @@ async fn decoded_length_and_digest_must_match_the_download() {
 async fn orphan_database_and_broken_pointer_recover_without_redownload() {
     let (temp, fake) = artifact();
     let root = temp.0.join("runtime");
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     let first = database::active(&root).unwrap().unwrap();
     std::fs::remove_file(root.join("active")).unwrap();
-    assert!(sync::sync(&fake, &root).await.unwrap());
+    assert!(run_sync(&fake, &root).await.unwrap());
     assert_eq!(database::active(&root).unwrap().unwrap(), first);
     std::fs::write(root.join("active"), b"truncated").unwrap();
-    assert!(sync::sync(&fake, &root).await.unwrap());
+    assert!(run_sync(&fake, &root).await.unwrap());
     assert_eq!(database::active(&root).unwrap().unwrap(), first);
     assert_eq!(
         fake.requested
@@ -361,16 +409,16 @@ async fn orphan_database_and_broken_pointer_recover_without_redownload() {
 async fn broken_active_pointer_is_repaired_when_previous_matches_latest() {
     let (temp, fake) = artifact();
     let root = temp.0.join("runtime");
-    assert!(sync::sync(&fake, &root).await.unwrap());
+    assert!(run_sync(&fake, &root).await.unwrap());
     let first = database::active(&root).unwrap().unwrap();
     let encoded = std::fs::read(root.join("active")).unwrap();
     std::fs::write(root.join("previous"), &encoded).unwrap();
     std::fs::write(root.join("active"), b"truncated").unwrap();
 
-    assert!(sync::sync(&fake, &root).await.unwrap());
+    assert!(run_sync(&fake, &root).await.unwrap());
     assert_eq!(database::active(&root).unwrap().unwrap(), first);
     assert_eq!(std::fs::read(root.join("previous")).unwrap(), encoded);
-    assert!(!sync::sync(&fake, &root).await.unwrap());
+    assert!(!run_sync(&fake, &root).await.unwrap());
     assert_eq!(
         fake.requested
             .lock()
@@ -385,7 +433,7 @@ async fn broken_active_pointer_is_repaired_when_previous_matches_latest() {
 async fn gc_keeps_previous_across_polls_and_every_pinned_generation() {
     let (temp, mut fake) = artifact();
     let root = temp.0.join("runtime");
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     let oldest = database::active(&root).unwrap().unwrap();
     #[cfg(target_os = "linux")]
     // Reserve the inode without a lease or metadata changes. Otherwise another
@@ -394,16 +442,16 @@ async fn gc_keeps_previous_across_polls_and_every_pinned_generation() {
     let pinned = GameDb::open(&oldest.path(&root)).unwrap();
     // The fake release tag follows the changing descriptor revision.
     revision(&temp, &mut fake, 3);
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     let previous = database::active(&root).unwrap().unwrap();
     revision(&temp, &mut fake, 4);
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     assert!(oldest.path(&root).exists());
     assert!(previous.path(&root).exists());
-    assert!(!sync::sync(&fake, &root).await.unwrap());
+    assert!(!run_sync(&fake, &root).await.unwrap());
     assert!(previous.path(&root).exists());
     drop(pinned);
-    assert!(!sync::sync(&fake, &root).await.unwrap());
+    assert!(!run_sync(&fake, &root).await.unwrap());
     assert!(!oldest.path(&root).exists());
     assert!(previous.path(&root).exists());
     #[cfg(target_os = "linux")]
@@ -435,10 +483,11 @@ async fn receipt_lease_child() {
         manifest: serde_json::from_slice(&std::fs::read(root.join("child-manifest.json")).unwrap())
             .unwrap(),
         payload: std::fs::read(root.join("zh_CN.sqlite.gz")).unwrap(),
+        signer: EphemeralSigner::generate(0xD800_0000_0000_0002),
         requested: Mutex::new(vec![]),
         pause: Mutex::new(None),
     };
-    sync::sync(&fake, &root.join("runtime")).await.unwrap();
+    run_sync(&fake, &root.join("runtime")).await.unwrap();
     // No runtime GameDb exists: only the verification receipt pins this file.
     std::fs::write(root.join("child-ready"), b"ready").unwrap();
     let mut release = [0];
@@ -489,16 +538,16 @@ async fn receipt_lease_blocks_prune() {
     .unwrap();
     let first = database::active(&root).unwrap().unwrap();
     revision(&temp, &mut fake, 3);
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     revision(&temp, &mut fake, 4);
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     assert!(
         first.path(&root).exists(),
         "another process's receipt must keep its inode linked"
     );
     child.0.stdin.take().unwrap().write_all(b"x").unwrap();
     assert!(child.0.wait().unwrap().success());
-    assert!(!sync::sync(&fake, &root).await.unwrap());
+    assert!(!run_sync(&fake, &root).await.unwrap());
     assert!(
         !first.path(&root).exists(),
         "a released receipt must permit the next prune"
@@ -509,19 +558,19 @@ async fn receipt_lease_blocks_prune() {
 async fn rollback_and_same_generation_mutation_fail_closed() {
     let (temp, mut fake) = artifact();
     let root = temp.0.join("runtime");
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     let before = std::fs::read(root.join("active")).unwrap();
     let db = rusqlite::Connection::open(temp.0.join("zh_CN.sqlite")).unwrap();
     db.execute("INSERT INTO meta VALUES('changed','1')", [])
         .unwrap();
     drop(db);
     refresh(&temp, &mut fake, 2);
-    assert!(sync::sync(&fake, &root)
+    assert!(run_sync(&fake, &root)
         .await
         .unwrap_err()
         .contains("different digest"));
     revision(&temp, &mut fake, 1);
-    assert!(sync::sync(&fake, &root)
+    assert!(run_sync(&fake, &root)
         .await
         .unwrap_err()
         .contains("downgrade"));
@@ -538,7 +587,7 @@ async fn cancelled_download_cleans_staging_and_releases_publisher_lock() {
     let fake = std::sync::Arc::new(fake);
     let task_root = root.clone();
     let task_fake = fake.clone();
-    let task = tokio::spawn(async move { sync::sync(task_fake.as_ref(), &task_root).await });
+    let task = tokio::spawn(async move { run_sync(task_fake.as_ref(), &task_root).await });
     tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
@@ -556,7 +605,7 @@ async fn cancelled_download_cleans_staging_and_releases_publisher_lock() {
     let unrelated = root.join(".stage-user");
     std::fs::create_dir(&unrelated).unwrap();
     *fake.pause.lock().unwrap() = None;
-    assert!(sync::sync(fake.as_ref(), &root).await.unwrap());
+    assert!(run_sync(fake.as_ref(), &root).await.unwrap());
     assert!(!orphan.exists());
     assert!(unrelated.exists());
 }
@@ -565,13 +614,13 @@ async fn cancelled_download_cleans_staging_and_releases_publisher_lock() {
 async fn repairing_current_database_preserves_the_healthy_previous_generation() {
     let (temp, mut fake) = artifact();
     let root = temp.0.join("runtime");
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     let previous = database::active(&root).unwrap().unwrap();
     revision(&temp, &mut fake, 3);
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     let broken = database::active(&root).unwrap().unwrap();
     std::fs::write(broken.path(&root), b"broken").unwrap();
-    assert!(sync::sync(&fake, &root).await.unwrap());
+    assert!(run_sync(&fake, &root).await.unwrap());
     let retained =
         database::ActiveDatabase::parse(&std::fs::read_to_string(root.join("previous")).unwrap())
             .unwrap();
@@ -581,7 +630,7 @@ async fn repairing_current_database_preserves_the_healthy_previous_generation() 
     let repaired = database::active(&root).unwrap().unwrap();
     std::fs::write(repaired.path(&root), b"broken again").unwrap();
     revision(&temp, &mut fake, 4);
-    sync::sync(&fake, &root).await.unwrap();
+    run_sync(&fake, &root).await.unwrap();
     let retained =
         database::ActiveDatabase::parse(&std::fs::read_to_string(root.join("previous")).unwrap())
             .unwrap();

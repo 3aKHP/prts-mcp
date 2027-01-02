@@ -13,12 +13,116 @@ use serde_json::{json, Value};
 use super::activation::{with_archive_activation_lock, LockTiming};
 use super::discovery::{check_latest_release, parse_release_suffix, tag_suffix};
 use super::primitives::{atomic_write_json, now_iso, now_ms, parse_iso_ms, random_suffix};
+use super::signature::{
+    signature_asset_name, verify_detached, Keyring, SignaturePolicy, VerifiedSignature,
+    VerifyContext, MAX_SIGNATURE_BYTES,
+};
 use super::transport::Transport;
 use super::types::{ReleaseSpec, SyncError, SyncResult, SyncStatus, CACHE_TTL_SECONDS};
 use crate::sync::transport::TransportError;
 
 const DEFAULT_ASSET_TIMEOUT_MS: u64 = 120_000;
 const DISCOVERY_TIMEOUT_MS: u64 = 10_000;
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+fn default_policy_for_spec(spec: &ReleaseSpec) -> Result<SignaturePolicy, SyncError> {
+    let source =
+        crate::config::DataSource::parse(Some(&spec.repo_slug())).map_err(SyncError::Message)?;
+    SignaturePolicy::resolve(source.is_default(), None).map_err(SyncError::Message)
+}
+
+fn redact_fetch_error(label: &str, err: &TransportError) -> String {
+    match err {
+        TransportError::AssetNotFound(_) => format!("{label} unavailable: HTTP 404"),
+        TransportError::Http(status) => format!("{label} unavailable: HTTP {status}"),
+        TransportError::InvalidJson(_) => format!("{label} is invalid JSON"),
+        TransportError::Network(_) | TransportError::LocalIo(_) => {
+            format!("{label} unavailable: transfer failed")
+        }
+    }
+}
+
+/// Single verification choke point for detached release signatures.
+///
+/// Tries direct first, then each configured mirror in order. On each source,
+/// fetches `(asset, asset.sig)` as a pair from that exact same source and runs
+/// `verify_detached` against `ctx`. Any fetch or signature failure falls back
+/// cleanly to the next candidate without ever mixing payload and signature
+/// across sources. Returns a redacted fail-closed error if all sources fail.
+pub(crate) async fn fetch_verified_signed_bytes(
+    transport: &dyn Transport,
+    asset_url: &str,
+    sig_url: &str,
+    ctx: &VerifyContext<'_>,
+    keyring: &Keyring,
+    timeout_ms: u64,
+    max_asset_bytes: u64,
+) -> Result<(Vec<u8>, VerifiedSignature), String> {
+    let mirrors = transport.mirrors();
+    let mut candidates: Vec<Option<&str>> = Vec::with_capacity(mirrors.len() + 1);
+    candidates.push(None);
+    candidates.extend(mirrors.iter().map(String::as_str).map(Some));
+
+    let mut last_error: Option<String> = None;
+    let mut sig_error: Option<String> = None;
+
+    for (idx, mirror) in candidates.iter().copied().enumerate() {
+        super::control::checkpoint()?;
+        let source_label = if idx == 0 {
+            "direct".to_string()
+        } else {
+            format!("mirror #{idx}")
+        };
+
+        let payload = match transport
+            .fetch_bytes_from_source(asset_url, mirror, timeout_ms, max_asset_bytes)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                super::control::checkpoint()?;
+                last_error = Some(redact_fetch_error(ctx.expected_file, &err));
+                continue;
+            }
+        };
+
+        let sig_bytes = match transport
+            .fetch_bytes_from_source(sig_url, mirror, timeout_ms, MAX_SIGNATURE_BYTES as u64)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                super::control::checkpoint()?;
+                let reason = redact_fetch_error("signature", &err);
+                crate::log_warn(&format!(
+                    "Release signature fetch failed on {source_label} for {}: {reason}",
+                    ctx.expected_file
+                ));
+                sig_error = Some(reason.clone());
+                last_error = Some(reason);
+                continue;
+            }
+        };
+
+        match verify_detached(keyring, &payload, &sig_bytes, ctx) {
+            Ok(verified) => return Ok((payload, verified)),
+            Err(err) => {
+                let summary = err.redacted_summary();
+                crate::log_warn(&format!(
+                    "Release signature verification failed on {source_label} for {}: {summary}",
+                    ctx.expected_file
+                ));
+                let reason = format!("signature verification failed: {summary}");
+                sig_error = Some(reason.clone());
+                last_error = Some(reason);
+            }
+        }
+    }
+
+    Err(sig_error
+        .or(last_error)
+        .unwrap_or_else(|| format!("failed to verify {} signature", ctx.expected_file)))
+}
 
 #[derive(Clone)]
 struct CacheMeta {
@@ -162,6 +266,29 @@ pub async fn download_release_asset(
     asset_url: &str,
     timeout_ms: u64,
 ) -> Result<(), SyncError> {
+    let policy = default_policy_for_spec(spec)?;
+    download_release_asset_with_policy(transport, spec, tag, asset_url, timeout_ms, &policy).await
+}
+
+/// Download and validate a release asset under an explicit [`SignaturePolicy`].
+///
+/// When `spec.verify_manifest` is enabled, fetches and verifies `manifest.json`
+/// (and `manifest.json.sig` when required) BEFORE downloading the large ZIP
+/// payload. Failures never replace the active ZIP or metadata.
+pub async fn download_release_asset_with_policy(
+    transport: &dyn Transport,
+    spec: &ReleaseSpec,
+    tag: &str,
+    asset_url: &str,
+    timeout_ms: u64,
+    policy: &SignaturePolicy,
+) -> Result<(), SyncError> {
+    let expected_asset = if spec.verify_manifest {
+        fetch_and_validate_release_manifest(transport, spec, tag, timeout_ms, policy).await?
+    } else {
+        None
+    };
+
     let dir = spec
         .local_zip
         .parent()
@@ -174,12 +301,38 @@ pub async fn download_release_asset(
     ));
     std::fs::create_dir_all(&dir)?;
     let result = async {
-        let stats = transport
-            .download(asset_url, &tmp, timeout_ms)
-            .await
-            .map_err(|e| SyncError::Message(format!("{e} downloading {}", spec.asset_name)))?;
-        if spec.verify_manifest {
-            verify_release_manifest(transport, spec, tag, stats, timeout_ms).await?;
+        let stats = if let Some((expected_size, _)) = &expected_asset {
+            match transport
+                .download_limited(asset_url, &tmp, timeout_ms, *expected_size)
+                .await
+            {
+                Ok(stats) => stats,
+                Err(TransportError::Network(msg)) if msg.contains("exceeds declared length") => {
+                    return Err(SyncError::message(format!(
+                        "manifest mismatch for {}: size or SHA-256 differs",
+                        spec.asset_name
+                    )));
+                }
+                Err(e) => {
+                    return Err(SyncError::Message(format!(
+                        "{e} downloading {}",
+                        spec.asset_name
+                    )));
+                }
+            }
+        } else {
+            transport
+                .download(asset_url, &tmp, timeout_ms)
+                .await
+                .map_err(|e| SyncError::Message(format!("{e} downloading {}", spec.asset_name)))?
+        };
+        if let Some((expected_size, expected_sha)) = expected_asset {
+            if expected_size != stats.bytes || expected_sha != stats.sha256 {
+                return Err(SyncError::message(format!(
+                    "manifest mismatch for {}: size or SHA-256 differs",
+                    spec.asset_name
+                )));
+            }
         }
         let missing = crate::sync::validation::zip_missing_entries(&tmp, &spec.validator)?;
         if !missing.is_empty() {
@@ -210,41 +363,81 @@ pub async fn download_release_asset(
     result
 }
 
-async fn verify_release_manifest(
+async fn fetch_and_validate_release_manifest(
     transport: &dyn Transport,
     spec: &ReleaseSpec,
     tag: &str,
-    stats: super::transport::DownloadStats,
     timeout_ms: u64,
-) -> Result<(), SyncError> {
-    let manifest_url = if tag == "unknown" {
-        format!(
-            "https://github.com/{}/{}/releases/latest/download/manifest.json",
-            spec.owner, spec.repo
-        )
-    } else {
-        format!(
-            "https://github.com/{}/{}/releases/download/{tag}/manifest.json",
-            spec.owner, spec.repo
-        )
+    policy: &SignaturePolicy,
+) -> Result<Option<(u64, String)>, SyncError> {
+    let response = match policy {
+        SignaturePolicy::Required(keyring) => {
+            if tag == "unknown" {
+                return Err(SyncError::message(
+                    "manifest signature verification requires a known release tag",
+                ));
+            }
+            let manifest_url = format!(
+                "https://github.com/{}/{}/releases/download/{tag}/manifest.json",
+                spec.owner, spec.repo
+            );
+            let sig_name = signature_asset_name("manifest.json");
+            let sig_url = format!(
+                "https://github.com/{}/{}/releases/download/{tag}/{sig_name}",
+                spec.owner, spec.repo
+            );
+            let ctx = VerifyContext {
+                expected_tag: tag,
+                expected_file: "manifest.json",
+            };
+            let (bytes, _verified) = fetch_verified_signed_bytes(
+                transport,
+                &manifest_url,
+                &sig_url,
+                &ctx,
+                keyring,
+                timeout_ms,
+                MAX_MANIFEST_BYTES,
+            )
+            .await
+            .map_err(SyncError::Message)?;
+            serde_json::from_slice(&bytes)
+                .map_err(|_| SyncError::message("manifest is invalid JSON"))?
+        }
+        SignaturePolicy::DisabledCustomSource => {
+            let manifest_url = if tag == "unknown" {
+                format!(
+                    "https://github.com/{}/{}/releases/latest/download/manifest.json",
+                    spec.owner, spec.repo
+                )
+            } else {
+                format!(
+                    "https://github.com/{}/{}/releases/download/{tag}/manifest.json",
+                    spec.owner, spec.repo
+                )
+            };
+            match transport.fetch_json(&manifest_url, timeout_ms).await {
+                Ok(value) => value,
+                // A direct 404 is allowed only for unsigned custom-source legacy releases.
+                Err(TransportError::AssetNotFound(_)) if !tag.starts_with("datarev-") => {
+                    return Ok(None)
+                }
+                Err(TransportError::AssetNotFound(_)) => {
+                    return Err(SyncError::message("manifest unavailable: HTTP 404"))
+                }
+                Err(TransportError::Http(status)) => {
+                    return Err(SyncError::message(format!(
+                        "manifest unavailable: HTTP {status}"
+                    )))
+                }
+                Err(TransportError::InvalidJson(_)) => {
+                    return Err(SyncError::message("manifest is invalid JSON"))
+                }
+                Err(_) => return Err(SyncError::message("manifest unavailable: transfer failed")),
+            }
+        }
     };
-    let response = match transport.fetch_json(&manifest_url, timeout_ms).await {
-        Ok(value) => value,
-        // A direct 404 is allowed only for legacy releases predating manifests.
-        Err(TransportError::AssetNotFound(_)) if !tag.starts_with("datarev-") => return Ok(()),
-        Err(TransportError::AssetNotFound(_)) => {
-            return Err(SyncError::message("manifest unavailable: HTTP 404"))
-        }
-        Err(TransportError::Http(status)) => {
-            return Err(SyncError::message(format!(
-                "manifest unavailable: HTTP {status}"
-            )))
-        }
-        Err(TransportError::InvalidJson(_)) => {
-            return Err(SyncError::message("manifest is invalid JSON"))
-        }
-        Err(_) => return Err(SyncError::message("manifest unavailable: transfer failed")),
-    };
+
     if !response.is_object() {
         return Err(SyncError::message("manifest root must be an object"));
     }
@@ -278,9 +471,7 @@ async fn verify_release_manifest(
         }
     }
     let expected = response.get("assets").and_then(|a| a.get(&spec.asset_name));
-    let size = expected
-        .and_then(|e| e.get("size"))
-        .and_then(|v| v.as_f64());
+    let size = expected.and_then(|e| e.get("size")).and_then(Value::as_u64);
     let sha = expected
         .and_then(|e| e.get("sha256"))
         .and_then(|v| v.as_str());
@@ -290,14 +481,7 @@ async fn verify_release_manifest(
             spec.asset_name
         )));
     };
-    if size != stats.bytes as f64 || sha != stats.sha256 {
-        return Err(SyncError::message(format!(
-            "manifest mismatch for {}: size or SHA-256 differs",
-            spec.asset_name
-        )));
-    }
-    // The zip was hashed while streaming; no re-read is needed here.
-    Ok(())
+    Ok(Some((size, sha.to_string())))
 }
 
 /// The decision tree, run under `.release.lock`:
@@ -310,6 +494,7 @@ async fn sync_release_locked(
     transport: &dyn Transport,
     spec: &ReleaseSpec,
     force_check: bool,
+    policy: &SignaturePolicy,
 ) -> Result<SyncResult, SyncError> {
     let cache = load_release_meta(spec);
     let zip_error = release_zip_error(spec);
@@ -351,17 +536,19 @@ async fn sync_release_locked(
                 ));
             }
         }
-        if !transport.mirrors().is_empty() {
+        let allow_blind_latest = !spec.verify_manifest || !policy.is_required();
+        if !transport.mirrors().is_empty() && allow_blind_latest {
             let blind_url = format!(
                 "https://github.com/{}/{}/releases/latest/download/{}",
                 spec.owner, spec.repo, spec.asset_name
             );
-            return match download_release_asset(
+            return match download_release_asset_with_policy(
                 transport,
                 spec,
                 "unknown",
                 &blind_url,
                 DEFAULT_ASSET_TIMEOUT_MS,
+                policy,
             )
             .await
             {
@@ -430,7 +617,16 @@ async fn sync_release_locked(
         }
     }
 
-    match download_release_asset(transport, spec, &tag, &url, DEFAULT_ASSET_TIMEOUT_MS).await {
+    match download_release_asset_with_policy(
+        transport,
+        spec,
+        &tag,
+        &url,
+        DEFAULT_ASSET_TIMEOUT_MS,
+        policy,
+    )
+    .await
+    {
         Ok(()) => Ok(SyncResult::new(SyncStatus::Updated, Some(commit_sha), None)),
         Err(err) => {
             let error = err.to_string();
@@ -454,7 +650,21 @@ pub async fn sync_release(
     spec: &ReleaseSpec,
     force_check: bool,
 ) -> SyncResult {
-    sync_release_guarded(transport, spec, force_check, None).await
+    let policy = match default_policy_for_spec(spec) {
+        Ok(policy) => policy,
+        Err(err) => return SyncResult::new(SyncStatus::NoData, None, Some(err.to_string())),
+    };
+    sync_release_guarded(transport, spec, force_check, None, &policy).await
+}
+
+/// Publish a release ZIP under an explicit [`SignaturePolicy`].
+pub async fn sync_release_with_policy(
+    transport: &dyn Transport,
+    spec: &ReleaseSpec,
+    force_check: bool,
+    policy: &SignaturePolicy,
+) -> SyncResult {
+    sync_release_guarded(transport, spec, force_check, None, policy).await
 }
 
 /// Runtime entry for the plain story ZIP, with source checks under its lock.
@@ -464,11 +674,26 @@ pub async fn sync_release_with_source(
     force_check: bool,
     source: &crate::config::DataSource,
 ) -> SyncResult {
+    let policy = match SignaturePolicy::resolve(source.is_default(), None) {
+        Ok(policy) => policy,
+        Err(err) => return SyncResult::new(SyncStatus::NoData, None, Some(err)),
+    };
+    sync_release_with_source_and_policy(transport, spec, force_check, source, &policy).await
+}
+
+/// Runtime entry for the plain story ZIP with explicit [`SignaturePolicy`].
+pub async fn sync_release_with_source_and_policy(
+    transport: &dyn Transport,
+    spec: &ReleaseSpec,
+    force_check: bool,
+    source: &crate::config::DataSource,
+    policy: &SignaturePolicy,
+) -> SyncResult {
     let root = spec.local_zip.parent().unwrap_or_else(|| Path::new("."));
     if let Err(error) = super::source_guard::ensure_async(root, source).await {
         return SyncResult::new(SyncStatus::NoData, None, Some(error));
     }
-    sync_release_guarded(transport, spec, force_check, Some(source)).await
+    sync_release_guarded(transport, spec, force_check, Some(source), policy).await
 }
 
 async fn sync_release_guarded(
@@ -476,6 +701,7 @@ async fn sync_release_guarded(
     spec: &ReleaseSpec,
     force_check: bool,
     source: Option<&crate::config::DataSource>,
+    policy: &SignaturePolicy,
 ) -> SyncResult {
     let result = async {
         if let Some(dir) = spec.local_zip.parent() {
@@ -492,7 +718,7 @@ async fn sync_release_guarded(
                         return Ok(SyncResult::new(SyncStatus::NoData, None, Some(error)));
                     }
                 }
-                sync_release_locked(transport, spec, force_check).await
+                sync_release_locked(transport, spec, force_check, policy).await
             },
         )
         .await
@@ -532,6 +758,7 @@ mod tests {
 
     enum Step {
         Json(String, Result<Value, TransportError>),
+        Bytes(String, Result<Vec<u8>, TransportError>),
         Download(String, Result<Vec<u8>, TransportError>),
     }
 
@@ -550,6 +777,13 @@ mod tests {
                 .push_back(Step::Json(url.to_string(), result));
         }
 
+        fn push_bytes(&self, url: &str, result: Result<Vec<u8>, TransportError>) {
+            self.steps
+                .lock()
+                .unwrap()
+                .push_back(Step::Bytes(url.to_string(), result));
+        }
+
         fn push_download(&self, url: &str, bytes: Result<Vec<u8>, TransportError>) {
             self.steps
                 .lock()
@@ -564,6 +798,42 @@ mod tests {
 
     #[async_trait]
     impl Transport for FakeTransport {
+        async fn fetch_bytes_from_source(
+            &self,
+            url: &str,
+            mirror: Option<&str>,
+            _timeout_ms: u64,
+            limit: u64,
+        ) -> Result<Vec<u8>, TransportError> {
+            let full = match mirror {
+                Some(prefix) => format!("{prefix}/{url}"),
+                None => url.to_string(),
+            };
+            let step = self
+                .steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted step for fetch_bytes_from_source");
+            match step {
+                Step::Bytes(want, result) => {
+                    assert!(
+                        full.contains(&want),
+                        "fetch_bytes_from_source url {full} does not contain {want}"
+                    );
+                    let bytes = result?;
+                    if bytes.len() as u64 > limit {
+                        return Err(TransportError::Network(
+                            "download exceeds declared length".into(),
+                        ));
+                    }
+                    Ok(bytes)
+                }
+                Step::Json(..) => panic!("json step scripted for fetch_bytes_from_source"),
+                Step::Download(..) => panic!("download step scripted for fetch_bytes_from_source"),
+            }
+        }
+
         async fn download_file_limited(
             &self,
             url: &str,
@@ -592,6 +862,7 @@ mod tests {
                     );
                     result
                 }
+                Step::Bytes(..) => panic!("bytes step scripted for fetch_json"),
                 Step::Download(..) => panic!("download step scripted for fetch_json"),
             }
         }
@@ -623,11 +894,62 @@ mod tests {
                     })
                 }
                 Step::Json(..) => panic!("json step scripted for download"),
+                Step::Bytes(..) => panic!("bytes step scripted for download"),
             }
         }
 
         fn mirrors(&self) -> Vec<String> {
             self.mirrors.clone()
+        }
+    }
+
+    struct TestSigner {
+        keypair: ring::signature::Ed25519KeyPair,
+        keynum: [u8; 8],
+        policy: SignaturePolicy,
+    }
+
+    impl TestSigner {
+        fn generate() -> Self {
+            use base64::Engine as _;
+            use ring::signature::KeyPair as _;
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let keypair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let keynum = 0x1122_3344_5566_7788u64.to_le_bytes();
+            let mut pub_blob = Vec::with_capacity(42);
+            pub_blob.extend_from_slice(b"Ed");
+            pub_blob.extend_from_slice(&keynum);
+            pub_blob.extend_from_slice(keypair.public_key().as_ref());
+            let pubkey = base64::engine::general_purpose::STANDARD.encode(&pub_blob);
+            let keyring = Keyring::from_custom_pubkey(&pubkey).unwrap();
+            Self {
+                keypair,
+                keynum,
+                policy: SignaturePolicy::Required(keyring),
+            }
+        }
+
+        fn sign(&self, payload: &[u8], tag: &str, file: &str) -> Vec<u8> {
+            use base64::Engine as _;
+            use blake2::Digest as _;
+            let digest = blake2::Blake2b512::digest(payload);
+            let main_sig = self.keypair.sign(digest.as_slice());
+            let mut sig_blob = Vec::with_capacity(74);
+            sig_blob.extend_from_slice(b"ED");
+            sig_blob.extend_from_slice(&self.keynum);
+            sig_blob.extend_from_slice(main_sig.as_ref());
+            let tc = format!("tag={tag}\tfile={file}");
+            let mut global_msg = Vec::with_capacity(64 + tc.len());
+            global_msg.extend_from_slice(main_sig.as_ref());
+            global_msg.extend_from_slice(tc.as_bytes());
+            let global_sig = self.keypair.sign(&global_msg);
+            format!(
+                "untrusted comment: test\n{}\ntrusted comment: {tc}\n{}\n",
+                base64::engine::general_purpose::STANDARD.encode(&sig_blob),
+                base64::engine::general_purpose::STANDARD.encode(global_sig.as_ref()),
+            )
+            .into_bytes()
         }
     }
 
@@ -1290,8 +1612,7 @@ mod tests {
 
     #[tokio::test]
     async fn manifest_verification_paths() {
-        // The download must survive story-zip entry validation before the
-        // manifest is even consulted, so serve a valid pack.
+        let signer = TestSigner::generate();
         let content = story_zip_bytes();
         use sha2::Digest;
         let sha = format!("{:x}", sha2::Sha256::digest(&content));
@@ -1336,6 +1657,7 @@ mod tests {
                 zip_kept: false,
             },
         ];
+        let tag = format!("datarev-{VID}-r2");
         for case in cases {
             let (_dir, spec) =
                 temp_spec_bare(&format!("manifest-{}", case.name.contains("updates")));
@@ -1346,14 +1668,20 @@ mod tests {
             transport.push_json(
                 "releases?per_page=100",
                 Ok(json!([
-                    {"tag_name": format!("datarev-{VID}-r2"),
+                    {"tag_name": tag,
                      "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
                 ])),
             );
-            transport.push_download("github.com/asset", Ok(content.clone()));
-            transport.push_json("manifest.json", Ok(case.manifest.clone()));
-            let result = sync_release(&transport, &spec, true).await;
+            let manifest_bytes = serde_json::to_vec(&case.manifest).unwrap();
+            let sig_bytes = signer.sign(&manifest_bytes, &tag, "manifest.json");
+            transport.push_bytes("manifest.json", Ok(manifest_bytes));
+            transport.push_bytes("manifest.json.sig", Ok(sig_bytes));
+            if !case.zip_kept {
+                transport.push_download("github.com/asset", Ok(content.clone()));
+            }
+            let result = sync_release_with_policy(&transport, &spec, true, &signer.policy).await;
             assert_eq!(result.status.as_str(), case.expect, "{}", case.name);
+            assert_eq!(transport.remaining(), 0, "{}", case.name);
             let zip = std::fs::read_to_string(&spec.local_zip).unwrap_or_default();
             if case.zip_kept {
                 assert_eq!(zip, "old", "{}", case.name);
@@ -1370,12 +1698,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manifest_404_on_data_release_is_legacy_skip_but_datarev_fails() {
-        for (tag, expect) in [
-            (format!("data-{VID}"), "updated"), // legacy release: skip
-            (format!("datarev-{VID}-r2"), "offline_fallback"), // datarev: fail
-        ] {
-            let (_dir, spec) = temp_spec("manifest404");
+    async fn manifest_404_fails_closed_when_signature_required_and_skips_only_on_unsigned_custom_source(
+    ) {
+        let signer = TestSigner::generate();
+        // When signature verification is required, BOTH data-* and datarev-* fail closed on 404
+        // BEFORE any ZIP download occurs.
+        for tag in [format!("data-{VID}"), format!("datarev-{VID}-r2")] {
+            let (_dir, spec) = temp_spec("manifest404-required");
             let spec = spec_verify(&spec, true);
             write_story_zip(&spec);
             let transport = FakeTransport::new(vec![]);
@@ -1386,15 +1715,55 @@ mod tests {
                      "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
                 ])),
             );
-            transport.push_download("github.com/asset", Ok(story_zip_bytes()));
+            transport.push_bytes(
+                "manifest.json",
+                Err(TransportError::AssetNotFound(
+                    "https://github.com/.../manifest.json".into(),
+                )),
+            );
+            let result = sync_release_with_policy(&transport, &spec, true, &signer.policy).await;
+            assert_eq!(result.status, SyncStatus::OfflineFallback, "{tag}");
+            assert_eq!(
+                transport.remaining(),
+                0,
+                "ZIP must not be downloaded: {tag}"
+            );
+        }
+
+        // Unsigned custom sources retain the legacy data-* direct-404 skip while datarev-* fails closed.
+        for (tag, expect, downloads_zip) in [
+            (format!("data-{VID}"), "updated", true),
+            (format!("datarev-{VID}-r2"), "offline_fallback", false),
+        ] {
+            let (_dir, spec) = temp_spec("manifest404-custom");
+            let spec = spec_verify(&spec, true);
+            write_story_zip(&spec);
+            let transport = FakeTransport::new(vec![]);
+            transport.push_json(
+                "releases?per_page=100",
+                Ok(json!([
+                    {"tag_name": tag,
+                     "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
+                ])),
+            );
             transport.push_json(
                 "manifest.json",
                 Err(TransportError::AssetNotFound(
                     "https://github.com/.../manifest.json".into(),
                 )),
             );
-            let result = sync_release(&transport, &spec, true).await;
+            if downloads_zip {
+                transport.push_download("github.com/asset", Ok(story_zip_bytes()));
+            }
+            let result = sync_release_with_policy(
+                &transport,
+                &spec,
+                true,
+                &SignaturePolicy::DisabledCustomSource,
+            )
+            .await;
             assert_eq!(result.status.as_str(), expect, "{tag}");
+            assert_eq!(transport.remaining(), 0, "{tag}");
         }
     }
 
@@ -1433,33 +1802,50 @@ mod tests {
                 ),
                 "no valid entry",
             ),
-            (
-                Ok(
-                    json!({"contractVersion": contract, "publicationRevision": 2, "source":{"versionId":injected}, "assets": {"zh_CN.zip": {"size": 1, "sha256": injected}}}),
-                ),
-                "manifest mismatch",
-            ),
         ] {
             let transport = FakeTransport::new(vec![]);
             transport.push_json("manifest.json", response);
-            let stats = DownloadStats {
-                bytes: 1,
-                sha256: "abc".into(),
-            };
-            let error = verify_release_manifest(&transport, &spec, &tag, stats, 100)
-                .await
-                .unwrap_err()
-                .to_string();
+            let error = fetch_and_validate_release_manifest(
+                &transport,
+                &spec,
+                &tag,
+                100,
+                &SignaturePolicy::DisabledCustomSource,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert!(error.contains(expected), "{error}");
             for needle in ["secret", "forged", "github.com", "datarev-"] {
                 assert!(!error.contains(needle), "{error}");
             }
             assert!(!error.contains(['\r', '\n']));
         }
+
+        // Signature failure errors must also redact remote URLs and raw signature contents.
+        let signer = TestSigner::generate();
+        let transport = FakeTransport::new(vec![]);
+        transport.push_bytes("manifest.json", Ok(b"{}".to_vec()));
+        transport.push_bytes(
+            "manifest.json.sig",
+            Ok(b"untrusted comment: secret-sig-body\r\nforged\n".to_vec()),
+        );
+        let error =
+            fetch_and_validate_release_manifest(&transport, &spec, &tag, 100, &signer.policy)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("signature verification failed"), "{error}");
+        for needle in ["secret", "forged", "github.com", "datarev-"] {
+            assert!(!error.contains(needle), "{error}");
+        }
+        assert!(!error.contains(['\r', '\n']));
     }
 
     #[tokio::test]
     async fn manifest_shape_errors_fail_closed() {
+        let signer = TestSigner::generate();
+        let tag = format!("data-{VID}");
         for (name, manifest, needle) in [
             (
                 "wrong r1 revision",
@@ -1500,15 +1886,18 @@ mod tests {
             transport.push_json(
                 "releases?per_page=100",
                 Ok(json!([
-                    {"tag_name": format!("data-{VID}"),
+                    {"tag_name": tag,
                      "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
                 ])),
             );
-            transport.push_download("github.com/asset", Ok(story_zip_bytes()));
-            transport.push_json("manifest.json", Ok(manifest));
-            let result = sync_release(&transport, &spec, true).await;
+            let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+            let sig_bytes = signer.sign(&manifest_bytes, &tag, "manifest.json");
+            transport.push_bytes("manifest.json", Ok(manifest_bytes));
+            transport.push_bytes("manifest.json.sig", Ok(sig_bytes));
+            let result = sync_release_with_policy(&transport, &spec, true, &signer.policy).await;
             assert_eq!(result.status, SyncStatus::OfflineFallback, "{name}");
             assert!(result.error.unwrap().contains(needle), "{name}");
+            assert_eq!(transport.remaining(), 0, "ZIP not downloaded: {name}");
             assert_eq!(
                 std::fs::read_to_string(&spec.local_zip).unwrap(),
                 "old",
@@ -1519,6 +1908,8 @@ mod tests {
 
     #[tokio::test]
     async fn manifest_size_or_sha_mismatch_keeps_old_zip() {
+        let signer = TestSigner::generate();
+        let tag = format!("data-{VID}");
         let (_dir, spec) = temp_spec_bare("manifest-mismatch");
         let spec = spec_verify(&spec, true);
         std::fs::create_dir_all(spec.local_zip.parent().unwrap()).unwrap();
@@ -1527,20 +1918,21 @@ mod tests {
         transport.push_json(
             "releases?per_page=100",
             Ok(json!([
-                {"tag_name": format!("data-{VID}"),
+                {"tag_name": tag,
                  "assets": [{"name": "zh_CN.zip", "browser_download_url": "https://github.com/asset"}]},
             ])),
         );
+        let manifest_bytes = serde_json::to_vec(&json!({
+            "contractVersion": "prts-mcp-data/v1",
+            "source": {"versionId": VID},
+            "assets": {"zh_CN.zip": {"size": 3, "sha256": "bad"}},
+        }))
+        .unwrap();
+        let sig_bytes = signer.sign(&manifest_bytes, &tag, "manifest.json");
+        transport.push_bytes("manifest.json", Ok(manifest_bytes));
+        transport.push_bytes("manifest.json.sig", Ok(sig_bytes));
         transport.push_download("github.com/asset", Ok(story_zip_bytes()));
-        transport.push_json(
-            "manifest.json",
-            Ok(json!({
-                "contractVersion": "prts-mcp-data/v1",
-                "source": {"versionId": VID},
-                "assets": {"zh_CN.zip": {"size": 3, "sha256": "bad"}},
-            })),
-        );
-        let result = sync_release(&transport, &spec, true).await;
+        let result = sync_release_with_policy(&transport, &spec, true, &signer.policy).await;
         assert_eq!(result.status, SyncStatus::OfflineFallback);
         assert!(result.error.unwrap().contains("manifest mismatch"));
         assert_eq!(std::fs::read_to_string(&spec.local_zip).unwrap(), "old");
@@ -1548,24 +1940,27 @@ mod tests {
 
     #[tokio::test]
     async fn manifest_mismatch_precedes_zip_inspection() {
+        let signer = TestSigner::generate();
         let (dir, mut spec) = temp_spec("manifest-before-zip");
         spec.verify_manifest = true;
         let transport = FakeTransport::new(vec![]);
         let payload = b"invalid zip";
+        let manifest_bytes = serde_json::to_vec(&json!({
+            "contractVersion": "prts-mcp-data/v1",
+            "assets": {"zh_CN.zip": {"size": payload.len(), "sha256": "0".repeat(64)}},
+        }))
+        .unwrap();
+        let sig_bytes = signer.sign(&manifest_bytes, "data-test", "manifest.json");
+        transport.push_bytes("manifest.json", Ok(manifest_bytes));
+        transport.push_bytes("manifest.json.sig", Ok(sig_bytes));
         transport.push_download("github.com/asset", Ok(payload.to_vec()));
-        transport.push_json(
-            "manifest.json",
-            Ok(json!({
-                "contractVersion": "prts-mcp-data/v1",
-                "assets": {"zh_CN.zip": {"size": payload.len(), "sha256": "0".repeat(64)}},
-            })),
-        );
-        let err = download_release_asset(
+        let err = download_release_asset_with_policy(
             &transport,
             &spec,
             "data-test",
             "https://github.com/asset",
             1000,
+            &signer.policy,
         )
         .await
         .unwrap_err();

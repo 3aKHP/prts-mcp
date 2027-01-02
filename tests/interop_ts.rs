@@ -3,6 +3,9 @@
 //! two-process lock contention, all against the REAL frozen TS code via
 //! `node tools/ts-interop-peer.mjs`.
 
+#[path = "support/signing.rs"]
+mod signing;
+
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,10 +17,11 @@ use serde_json::{json, Value};
 use prts_mcp_rust::storage::generation::{activated_pair, excel_path_of};
 use prts_mcp_rust::storage::{DirectoryStore, JsonStore};
 use prts_mcp_rust::sync::activation::{with_archive_activation_lock, LockTiming};
-use prts_mcp_rust::sync::pair::sync_release_archive_pair;
-use prts_mcp_rust::sync::release::{download_release_asset, sync_release};
+use prts_mcp_rust::sync::pair::sync_release_archive_pair_with_policy;
+use prts_mcp_rust::sync::release::{download_release_asset_with_policy, sync_release_with_policy};
 use prts_mcp_rust::sync::transport::{DownloadStats, Transport, TransportError};
 use prts_mcp_rust::sync::types::{ReleaseArchiveSpec, ReleaseSpec};
+use signing::EphemeralSigner;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -129,10 +133,60 @@ fn write_volume_zips(excel: &ReleaseArchiveSpec, levels: &ReleaseArchiveSpec, ta
 struct PeerTransport {
     tag: String,
     asset_bytes: Vec<(String, Vec<u8>)>,
+    signer: EphemeralSigner,
+}
+
+impl PeerTransport {
+    fn new(tag: String, asset_bytes: Vec<(String, Vec<u8>)>) -> Self {
+        Self {
+            tag,
+            asset_bytes,
+            signer: EphemeralSigner::generate(0xABCD_0000_0000_0001),
+        }
+    }
+
+    fn manifest_bytes(&self) -> Vec<u8> {
+        use sha2::Digest;
+        let assets: serde_json::Map<String, Value> = self
+            .asset_bytes
+            .iter()
+            .map(|(name, bytes)| {
+                (
+                    name.clone(),
+                    json!({
+                        "size": bytes.len(),
+                        "sha256": format!("{:x}", sha2::Sha256::digest(bytes)),
+                    }),
+                )
+            })
+            .collect();
+        serde_json::to_vec(&json!({
+            "contractVersion": "prts-mcp-data/v1",
+            "assets": assets,
+        }))
+        .unwrap()
+    }
 }
 
 #[async_trait]
 impl Transport for PeerTransport {
+    async fn fetch_bytes_from_source(
+        &self,
+        url: &str,
+        _mirror: Option<&str>,
+        _timeout_ms: u64,
+        _limit: u64,
+    ) -> Result<Vec<u8>, TransportError> {
+        let manifest = self.manifest_bytes();
+        if url.ends_with("manifest.json.sig") {
+            Ok(self.signer.sign(&manifest, &self.tag, "manifest.json"))
+        } else if url.ends_with("manifest.json") {
+            Ok(manifest)
+        } else {
+            Err(TransportError::AssetNotFound(url.to_string()))
+        }
+    }
+
     async fn download_file_limited(
         &self,
         url: &str,
@@ -167,7 +221,6 @@ impl Transport for PeerTransport {
                 "assets": assets,
             }]));
         }
-        // manifest.json → direct 404 (legacy data- release skips it).
         Err(TransportError::AssetNotFound(url.to_string()))
     }
 
@@ -260,17 +313,22 @@ async fn rust_written_volume_is_readable_by_ts() {
 
     let excel_zip = std::fs::read(&excel.local_zip).unwrap();
     let levels_zip = std::fs::read(&levels.local_zip).unwrap();
-    let transport = PeerTransport {
-        tag: format!("data-{INTEROP_VID}"),
-        asset_bytes: vec![
+    let transport = PeerTransport::new(
+        format!("data-{INTEROP_VID}"),
+        vec![
             ("zh_CN-excel.zip".into(), excel_zip),
             ("zh_CN-levels.zip".into(), levels_zip),
         ],
-    };
-    let (excel_result, levels_result) =
-        sync_release_archive_pair(&transport, &excel, &levels, false)
-            .await
-            .expect("pair sync");
+    );
+    let (excel_result, levels_result) = sync_release_archive_pair_with_policy(
+        &transport,
+        &excel,
+        &levels,
+        false,
+        &transport.signer.policy(),
+    )
+    .await
+    .expect("pair sync");
     assert_eq!(excel_result.status.as_str(), "updated");
     assert_eq!(levels_result.status.as_str(), "updated");
 
@@ -311,10 +369,10 @@ async fn rust_story_pack_swap_is_visible_to_ts() {
         zip.finish().unwrap();
         bytes
     };
-    let transport = PeerTransport {
-        tag: format!("data-{INTEROP_VID}"),
-        asset_bytes: vec![("zh_CN.zip".into(), story_pack)],
-    };
+    let transport = PeerTransport::new(
+        format!("data-{INTEROP_VID}"),
+        vec![("zh_CN.zip".into(), story_pack)],
+    );
     let spec = ReleaseSpec {
         owner: "3aKHP".into(),
         repo: "arknights-data-pipeline".into(),
@@ -323,7 +381,8 @@ async fn rust_story_pack_swap_is_visible_to_ts() {
         verify_manifest: true,
         validator: prts_mcp_rust::sync::types::ZipValidator::StoryJson,
     };
-    let result = sync_release(&transport, &spec, false).await;
+    let result =
+        sync_release_with_policy(&transport, &spec, false, &transport.signer.policy()).await;
     assert_eq!(result.status.as_str(), "updated");
     assert!(story_zip.is_file());
     // Old pack is replaced, not appended: the zip holds exactly two entries.
@@ -374,11 +433,11 @@ async fn release_meta_format_matches_ts_bytes() {
     assert_eq!(ts["calls"], 2, "asset + manifest fetched");
     let ts_meta = ts["releaseMeta"].as_str().unwrap();
 
-    // Rust side with the same fetch script.
-    let transport = PeerTransport {
-        tag: format!("data-{INTEROP_VID}"),
-        asset_bytes: vec![("zh_CN.zip".into(), pack.clone())],
-    };
+    // Rust side with the same release metadata shape (signed manifest).
+    let transport = PeerTransport::new(
+        format!("data-{INTEROP_VID}"),
+        vec![("zh_CN.zip".into(), pack.clone())],
+    );
     let spec = ReleaseSpec {
         owner: "3aKHP".into(),
         repo: "arknights-data-pipeline".into(),
@@ -387,12 +446,13 @@ async fn release_meta_format_matches_ts_bytes() {
         verify_manifest: true,
         validator: prts_mcp_rust::sync::types::ZipValidator::None,
     };
-    download_release_asset(
+    download_release_asset_with_policy(
         &transport,
         &spec,
         &format!("data-{INTEROP_VID}"),
         "https://example.test/asset",
         120_000,
+        &transport.signer.policy(),
     )
     .await
     .expect("rust download");
@@ -539,8 +599,9 @@ async fn cross_process_lock_contention() {
 
 mod images_interop {
     use super::*;
+    use prts_mcp_rust::config::DataSource;
     use prts_mcp_rust::sync::images_meta::{active_generation, load_meta, parse_index};
-    use prts_mcp_rust::sync::images_sync::{sync_images, ImagesSyncOpts};
+    use prts_mcp_rust::sync::images_sync::{sync_images_with_policy, ImagesSyncOpts};
     use prts_mcp_rust::sync::transport::{DownloadStats, Transport, TransportError};
     use sha2::Digest as _;
 
@@ -552,6 +613,25 @@ mod images_interop {
 
     #[async_trait]
     impl Transport for MirrorOnlyTransport {
+        async fn fetch_bytes_from_source(
+            &self,
+            url: &str,
+            _mirror: Option<&str>,
+            _timeout_ms: u64,
+            limit: u64,
+        ) -> Result<Vec<u8>, TransportError> {
+            let path = self
+                .assets
+                .get(url)
+                .ok_or_else(|| TransportError::Http(404))?;
+            let bytes = std::fs::read(path).map_err(|e| TransportError::Network(e.to_string()))?;
+            if bytes.len() as u64 > limit {
+                return Err(TransportError::Network(
+                    "download exceeds declared length".into(),
+                ));
+            }
+            Ok(bytes)
+        }
         async fn download_file_limited(
             &self,
             url: &str,
@@ -608,6 +688,7 @@ mod images_interop {
         dir: PathBuf,
         releases: Value,
         assets: std::collections::HashMap<String, PathBuf>,
+        signer: EphemeralSigner,
     }
 
     /// The shared world: baseline + d1 + d2, identical bytes for both sides.
@@ -744,10 +825,20 @@ mod images_interop {
             &mut assets,
             &mut asset_lines,
         );
+        let index_bytes = serde_json::to_vec(&index).unwrap();
+        let signer = EphemeralSigner::generate(0xABCD_0000_0000_0002);
+        let index_sig = signer.sign(&index_bytes, d2_tag, "index.json");
         put(
             &dir,
             gh(d2_tag, "index.json"),
-            serde_json::to_vec(&index).unwrap(),
+            index_bytes,
+            &mut assets,
+            &mut asset_lines,
+        );
+        put(
+            &dir,
+            gh(d2_tag, "index.json.sig"),
+            index_sig,
             &mut assets,
             &mut asset_lines,
         );
@@ -755,6 +846,7 @@ mod images_interop {
         let releases = json!([
             { "tag_name": d2_tag, "created_at": "2026-03-01T05:00:00Z", "assets": [
                 { "name": "index.json", "browser_download_url": gh(d2_tag, "index.json") },
+                { "name": "index.json.sig", "browser_download_url": gh(d2_tag, "index.json.sig") },
                 { "name": "images-delta-26-03-01-00-00-00_d2.zip", "browser_download_url": gh(d2_tag, "images-delta-26-03-01-00-00-00_d2.zip") } ] },
             { "tag_name": d1_tag, "created_at": "2026-02-01T05:00:00Z", "assets": [
                 { "name": "images-delta-26-02-01-00-00-00_d1.zip", "browser_download_url": gh(d1_tag, "images-delta-26-02-01-00-00-00_d1.zip") } ] },
@@ -775,6 +867,7 @@ mod images_interop {
             dir,
             releases,
             assets,
+            signer,
         }
     }
 
@@ -844,13 +937,15 @@ mod images_interop {
             assets: fixture.assets.clone(),
             releases: fixture.releases.clone(),
         };
-        let result = sync_images(
+        let result = sync_images_with_policy(
             &rust_volume,
             &transport,
             ImagesSyncOpts {
                 include_original: false,
                 force_check: false,
             },
+            &DataSource::default(),
+            &fixture.signer.policy(),
         )
         .await;
         assert_eq!(result.status.as_str(), "updated", "{result:?}");

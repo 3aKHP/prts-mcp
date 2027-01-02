@@ -1,9 +1,12 @@
 //! Shared release mirror, activation and shutdown contracts for both storage backends.
 #[path = "process.rs"]
 mod process;
+#[path = "signing.rs"]
+mod signing;
 use process::{
     drain_stderr, free_port, wait_health, wait_stderr_contains, wait_with_timeout, ChildGuard,
 };
+use signing::EphemeralSigner;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,6 +18,7 @@ use serde_json::{json, Value};
 
 const TAG: &str = "data-26-10-10-00-00-00_cafe01";
 pub const VID: &str = "26-10-10-00-00-00_cafe01";
+pub const SOURCE_REPO: &str = "fixture/process-sync";
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
@@ -139,7 +143,7 @@ fn handle(
                 json!({
                     "name": name,
                     "browser_download_url": format!(
-                        "https://github.com/3aKHP/arknights-data-pipeline/releases/download/{TAG}/{name}"
+                        "https://github.com/{SOURCE_REPO}/releases/download/{TAG}/{name}"
                     ),
                 })
             })
@@ -154,7 +158,16 @@ fn handle(
             }])
             .to_string(),
         )
-    } else if path.contains("manifest.json") {
+    } else if path.ends_with("manifest.json.sig") {
+        match assets.iter().find(|(name, _)| name == "manifest.json.sig") {
+            Some((_, bytes)) => (
+                "200 OK",
+                "text/plain",
+                String::from_utf8(bytes.clone()).unwrap(),
+            ),
+            None => ("404 Not Found", "text/plain", "missing".to_string()),
+        }
+    } else if path.ends_with("manifest.json") {
         (
             "200 OK",
             "application/json",
@@ -193,8 +206,14 @@ fn handle(
 }
 
 /// Isolated env: XDG data root under a temp dir, direct GitHub unreachable
-/// (dead proxy), mirror reachable, auto-sync startup-only.
-fn sync_env(port: u16, mirror_port: u16, xdg: &std::path::Path) -> Vec<(String, String)> {
+/// (dead proxy), mirror reachable, signed custom source with ephemeral pubkey,
+/// auto-sync startup-only.
+fn sync_env(
+    port: u16,
+    mirror_port: u16,
+    xdg: &std::path::Path,
+    pubkey: &str,
+) -> Vec<(String, String)> {
     vec![
         ("PORT".to_string(), port.to_string()),
         ("HOST".to_string(), "127.0.0.1".to_string()),
@@ -202,6 +221,8 @@ fn sync_env(port: u16, mirror_port: u16, xdg: &std::path::Path) -> Vec<(String, 
             "XDG_DATA_HOME".to_string(),
             xdg.to_string_lossy().into_owned(),
         ),
+        ("PRTS_DATA_SOURCE_REPO".to_string(), SOURCE_REPO.to_string()),
+        ("PRTS_DATA_SOURCE_PUBKEY".to_string(), pubkey.to_string()),
         (
             "GITHUB_MIRRORS".to_string(),
             format!("http://127.0.0.1:{mirror_port}"),
@@ -289,14 +310,21 @@ pub struct RunningSync {
 /// docs/07 P2: "缺数据→后台出现数据不重启可读" — the service starts with no
 /// data, answers the missing-data wording, and serves real listings once the
 /// background activation lands — same process, no restart.
-pub async fn activate(backend: &str, assets: Vec<(String, Vec<u8>)>) -> RunningSync {
+pub async fn activate(backend: &str, mut assets: Vec<(String, Vec<u8>)>) -> RunningSync {
+    let signer = EphemeralSigner::generate(0xFEED_0000_0000_0001);
+    if !assets.iter().any(|(name, _)| name == "manifest.json.sig") {
+        if let Some((_, manifest_bytes)) = assets.iter().find(|(name, _)| name == "manifest.json") {
+            let sig = signer.sign(manifest_bytes, TAG, "manifest.json");
+            assets.push(("manifest.json.sig".into(), sig));
+        }
+    }
     let mirror = start_mirror(assets);
     let port = free_port();
     let volume = xdg_root();
     let mut child = spawn_binary(
         backend,
         &["--transport", "http"],
-        &sync_env(port, mirror.port, &volume.0),
+        &sync_env(port, mirror.port, &volume.0, &signer.minisign_pubkey),
     );
     let stderr_log = drain_stderr(&mut child.0);
     let origin = format!("http://127.0.0.1:{port}");

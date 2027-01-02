@@ -94,7 +94,10 @@ impl Chain {
 }
 
 /// Caller holds the shared v1/v2 image activation lock.
-pub(super) async fn run_selected(
+///
+/// Retired from automatic discovery in `images_sync` per ADR-0032; retained as
+/// a dormant module while local read-only v2 compatibility remains supported.
+pub async fn run_selected(
     root: &Path,
     transport: &dyn Transport,
     source: &DataSource,
