@@ -10,7 +10,7 @@ homepage = "https://github.com/3aKHP/prts-mcp"
 keywords = ["mcp", "arknights", "prts", "game-data"]
 categories = ["command-line-utilities"]
 readme = "README.md"
-include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/rust-toolchain.toml", "/src/**", "!/src/bin/prts-mcp-rust.rs", "/native/**", "/vendor/**", "/contracts/data-declarations.json", "/contracts/sqlite-schema-v1.sql", "/examples/data_compiler.rs", "/examples/data_compiler/**", "/LICENSE", "/NOTICE", "/README.md", "/CHANGELOG.md"]
+include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/rust-toolchain.toml", "/src/**", "!/src/bin/prts-mcp-rust.rs", "/native/**", "/vendor/**", "/contracts/data-declarations.json", "/contracts/sqlite-schema-v1.sql", "/contracts/trusted-keys.json", "/examples/data_compiler.rs", "/examples/data_compiler/**", "/LICENSE", "/NOTICE", "/README.md", "/CHANGELOG.md"]
 license-file = "LICENSE"
 
 [lib]
@@ -41,6 +41,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # Archive + hashing (sync layer, P2+).
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 ring = "0.17"
+blake2 = "0.10"
 
 # Sync layer (P2): async trait objects for the injectable transport, and
 # mtime/utimes for the cross-process lock lease protocol (TS uses

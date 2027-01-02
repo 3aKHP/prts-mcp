@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "prts-mcp-trusted-keys/v1",
+  "keys": [
+    {
+      "label": "ci-auto-1",
+      "keyId": "7C905642A49B87FC",
+      "algorithm": "minisign-ed25519",
+      "publicKey": "RWT8h5ukQlaQfGGUW+A4/IZcDvfE6PkRhRpxhIzM7WwzFiWyDmlbYKF3",
+      "role": "ci-auto",
+      "status": "active"
+    },
+    {
+      "label": "maintainer-cold-1",
+      "keyId": "877ADD77570E638F",
+      "algorithm": "minisign-ed25519",
+      "publicKey": "RWSPYw5Xd916h2Bj8qBXq+sr89nYyhEpa7I41WWPqWT/azWESNhfR4eg",
+      "role": "maintainer-cold",
+      "status": "active"
+    }
+  ]
+}
