@@ -63,11 +63,11 @@ The `crates.io` channel installs the native Rust server from source (requiring `
 ## 3.2 — SQLite Default and v2 Artwork
 
 - **SQLite default**: Game data uses the SQLite backend by default. When none of `PRTS_DATA_BACKEND`, `PRTS_DATA_DB`, or custom JSON paths are set, JSON fallback serves requests until a validated database is ready, after which new requests switch automatically. Explicitly selecting SQLite or `PRTS_DATA_DB` disables JSON fallback, while `PRTS_DATA_BACKEND=json` continues using existing JSON volumes.
-- **v2 artwork**: Local artwork synchronization supports both v1 and v2 multipart releases (AKDP production artwork currently remains on v1). See [data and sync](docs/admin/data-and-sync.md).
+- **v2 artwork**: Local artwork synchronization added v2 multipart release parsing alongside v1. Under [ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md), AKDP production activation of `akdp-images/v2` (`images2-*`) was formally cancelled (remaining on signed v1), and `3.4.0` disables the automatic `images2-*` discovery probe while retaining read-only parsing compatibility. See [data and sync](docs/admin/data-and-sync.md).
 
 ## 3.1.3 — Custom GitHub Data Source
 
-Setting `PRTS_DATA_SOURCE_REPO=owner/repo` selects a compatible GitHub repository for data and local artwork synchronization using isolated directories, while default-source deployments keep their existing paths and volumes. See [data and sync](docs/admin/data-and-sync.md#自定义-github-数据源).
+Setting `PRTS_DATA_SOURCE_REPO=owner/repo` selects a compatible GitHub repository for data and local artwork synchronization using isolated directories, while default-source deployments keep their existing paths and volumes. See [data and sync](docs/admin/data-and-sync.md#发布签名与自定义-github-数据源).
 
 ## 3.1 — Optional SQLite Backend
 

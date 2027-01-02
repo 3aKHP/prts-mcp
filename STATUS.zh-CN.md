@@ -63,11 +63,11 @@ Wiki 立绘默认下载上限提高至 8 MiB（可通过环境变量或 TOML 的
 ## 3.2 — 默认 SQLite 与 v2 图片
 
 - **默认 SQLite 后端**：游戏数据默认采用 SQLite 后端。未设置 `PRTS_DATA_BACKEND`、`PRTS_DATA_DB` 且无自定义 JSON 路径时，服务会在数据库完成校验前自动使用 JSON 备用数据，就绪后自动切换新请求；显式指定 SQLite 后端或 `PRTS_DATA_DB` 时不回落 JSON，设置 `PRTS_DATA_BACKEND=json` 则继续使用既有 JSON 数据卷。
-- **v2 立绘同步**：本地立绘同步同时支持 v1 与 v2 多分片发布（AKDP 生产立绘目前仍为 v1）。详见 [数据同步说明](docs/admin/data-and-sync.md)。
+- **v2 立绘同步**：本地立绘同步引入了 v2 多分片发布解析能力。根据 [ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)，AKDP 已正式取消 `akdp-images/v2`（`images2-*`）生产激活（继续维持已签名的 v1），`3.4.0` 已停用 `images2-*` 自动发现探针并保留只读解析兼容。详见 [数据同步说明](docs/admin/data-and-sync.md)。
 
 ## 3.1.3 — 自定义 GitHub 数据源
 
-通过 `PRTS_DATA_SOURCE_REPO=owner/repo` 可指定兼容的 GitHub 仓库作为数据与本地立绘同步源，并在独立目录下隔离存储；默认源部署继续沿用既有路径与数据卷。详见 [数据同步说明](docs/admin/data-and-sync.md#自定义-github-数据源)。
+通过 `PRTS_DATA_SOURCE_REPO=owner/repo` 可指定兼容的 GitHub 仓库作为数据与本地立绘同步源，并在独立目录下隔离存储；默认源部署继续沿用既有路径与数据卷。详见 [数据同步说明](docs/admin/data-and-sync.md#发布签名与自定义-github-数据源)。
 
 ## 3.1 — 可选 SQLite 后端
 
