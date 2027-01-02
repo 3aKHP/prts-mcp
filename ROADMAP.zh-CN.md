@@ -2,15 +2,15 @@
 
 [English](ROADMAP.md)
 
-当前公开稳定版为 `3.3.3`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.4.0-dev.0`）。
+当前公开稳定版为 `3.4.0`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.4.1-dev.0`）。
 
-## 3.4.0（开发中）— 架构加固、跨仓发布签名与 v2 探针停用
+## 3.4.0 — 架构加固、跨仓发布签名与 v2 探针停用
 
-当前 `develop` 主题在保持 3.x 零配置无感升级且工具面维持 **26 个**（`IMAGES_ENABLED=false` 时为 **25 个**）不变的前提下，收口内部架构加固并落地跨仓发布签名与 `images2-*` 探针停用：
+在保持 3.x 零配置无感升级且工具面维持 **26 个**（`IMAGES_ENABLED=false` 时为 **25 个**）不变的前提下，已完成内部架构加固并交付跨仓发布签名与 `images2-*` 探针停用（#421–#435）：
 
-- **内部架构、并发隔离与可靠性地基（已完成）**：已通过 `src/contracts/` 破除跨层与循环模块依赖、统一生产 SHA-256 至 `ring`、补齐 JSON 后端查询取消/阻塞隔离与本地立绘异步读取、优化剧情缓存代际身份与 SQLite 查询谓词，并收尾 `3.3.3` 延后的同步与协议边界审查项。
-- **跨仓算法敏捷发布签名（[ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)）**：引入算法中性的 detached `<asset>.sig` 签名资产（`manifest.json.sig` 与 `index.json.sig`，首期采用 Minisign 预哈希 `ED`）以及双钥托管（`ci-auto-1` + `maintainer-cold-1`）的算法敏捷钥匙串（`contracts/trusted-keys.json`）；默认源强制 fail-closed 验签并关闭非 `datarev-*` 遇 `manifest.json` 404 的旧放行后门，自定义源（`PRTS_DATA_SOURCE_REPO`）默认不强制配密钥并支持可选 `PRTS_DATA_SOURCE_PUBKEY` 启用同等级验签。
-- **取消 `images2-*` 生产激活并停用自动探针（[ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)）**：正式取消 `akdp-images/v2`（`images2-*`）生产激活，继续以已签名的 `akdp-images/v1`（`images-*`）稳定服务至 `lts/2.8` EOL（`2027-07-02`），并在 `src/sync/images_sync.rs` 中停用 `images2-*` 自动发现探针，同时保留只读解析兼容。
+- **内部架构、并发隔离与可靠性地基**：已通过 `src/contracts/` 破除跨层与循环模块依赖、统一生产 SHA-256 至 `ring`、补齐 JSON 后端查询取消/阻塞隔离与本地立绘异步读取、优化剧情缓存代际身份与 SQLite 查询谓词，并收尾 `3.3.3` 延后的同步与协议边界审查项。
+- **跨仓算法敏捷发布签名（[ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)）**：已引入算法中性的 detached `<asset>.sig` 签名资产（`manifest.json.sig` 与 `index.json.sig`，首期采用 Minisign 预哈希 `ED`）以及双钥托管（`ci-auto-1` + `maintainer-cold-1`）的算法敏捷钥匙串（`contracts/trusted-keys.json`）；默认源强制 fail-closed 验签并关闭非 `datarev-*` 遇 `manifest.json` 404 的旧放行后门，自定义源（`PRTS_DATA_SOURCE_REPO`）默认不强制配密钥并支持可选 `PRTS_DATA_SOURCE_PUBKEY` 启用同等级验签。
+- **取消 `images2-*` 生产激活并停用自动探针（[ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)）**：已正式取消 `akdp-images/v2`（`images2-*`）生产激活，继续以已签名的 `akdp-images/v1`（`images-*`）稳定服务至 `lts/2.8` EOL（`2027-07-02`），并在 `src/sync/images_sync.rs` 中停用 `images2-*` 自动发现探针，同时保留只读解析兼容。
 
 ## 3.5.0（规划中）— 统一多分组美术资产体系（`artwork-*`）
 
@@ -81,7 +81,8 @@ Wiki 立绘默认下载上限提高至 8 MiB（可通过环境变量或 TOML 的
 - **已交付 — PyPI 原生发行（3.2.2）**：提供五平台原生 Rust Wheel（要求 `Python >= 3.11`，不含备用游戏数据），通过 OIDC 发布。
 - **已交付 — 管理 CLI（3.2.2）**：`prtsctl` 涵盖配置管理、环境诊断、一次性数据操作、`systemd` 生命周期控制、本机在线查询、异步同步任务与白名单配置重载，详见 [CLI 手册](docs/admin/cli.md)；独立守护进程暂缓。
 - **待规划 — 新工具与数据域扩展**：公开招募标签反查、干员模组数据、技能专精/升级材料消耗、攻击范围形状等。
-- **推进中 / 待规划 — 数据容灾与 AKDP 协同**：跨仓发布签名正随 `3.4.0` 推进（[ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)）；多源对象存储备份镜像（[ADR-0016](docs/dev/adr/ADR-0016-self-hosted-object-storage-data-source.md)）与统一多分组美术资产通道 `artwork-*`（`3.5.0`，[ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)）作为后续方向持续跟进。
+- **已交付 — 跨仓发布签名（3.4.0）**：分离签名校验（`manifest.json.sig` 与 `index.json.sig`）、内置双钥官方钥匙串与自定义源可选 `PRTS_DATA_SOURCE_PUBKEY` 验签均已上线（[ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)）。
+- **待规划 — 数据容灾与 AKDP 协同**：多源对象存储备份镜像（[ADR-0016](docs/dev/adr/ADR-0016-self-hosted-object-storage-data-source.md)）与统一多分组美术资产通道 `artwork-*`（`3.5.0`，[ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)）作为后续方向持续跟进。
 
 ## 维护与兼容政策
 

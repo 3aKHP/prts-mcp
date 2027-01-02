@@ -8,6 +8,10 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ## [Unreleased]
 
+## [3.4.0] - 2027-01-02
+
+**Architecture Hardening, Cross-Repo Release Signing & v2 Artwork Probe Retirement**: Enforces fail-closed detached release signature verification (`manifest.json.sig` and `index.json.sig`, Minisign prehashed `ED`, `ADR-0031`) on the default AKDP source against the embedded dual-key official keyring, adds optional `PRTS_DATA_SOURCE_PUBKEY` enforcement for custom repositories with CLI status reporting, retires the automatic `images2-*` discovery probe (`ADR-0032`), and delivers internal architecture decoupling (`src/contracts/`), bounded blocking query/diagnostic isolation with 30-second timeouts, a 16 MiB native regex heap limit, storage/artwork/`issue-seal` integrity hardening, modern MCP envelope/routing-header validation, sync diagnostic redaction and unified mirror validation, and CLI/Wiki fixes (#421–#435). Preserves zero-config 3.x upgrades (official AKDP releases are pre-signed; unsigned custom sources continue working unchanged), SQLite `user_version=1`, and the 26-tool contract.
+
 ### Added
 
 - **Optional custom data source signing key (`PRTS_DATA_SOURCE_PUBKEY`) & CLI signature reporting**: Added startup-only `PRTS_DATA_SOURCE_PUBKEY` (environment variable and `[runtime]` TOML field, accepting bare Minisign `RW...`, `minisign-ed25519:RW...`, or two-line `.pub` text) for enforcing fail-closed detached signature verification on custom `PRTS_DATA_SOURCE_REPO` repositories while keeping unsigned custom sources working unchanged; rejecting non-empty `PRTS_DATA_SOURCE_PUBKEY` on the default source so the embedded official keyring cannot be overridden; and reporting effective release signature status (`official_required`, `custom_required`, `custom_disabled`) in `prtsctl config show` and `prtsctl doctor`.
@@ -189,7 +193,7 @@ The original per-implementation changelogs at the 2.8.1 baseline remain availabl
 
 ### Added
 
-- **Custom GitHub data source**: `PRTS_DATA_SOURCE_REPO=owner/repo` selects a compatible repository for data and local artwork synchronization. Custom sources use separate directories; explicit sync directories must be empty on first use or already bound to that source. The default source and existing volumes keep their behavior. See [data and sync](docs/admin/data-and-sync.md#自定义-github-数据源).
+- **Custom GitHub data source**: `PRTS_DATA_SOURCE_REPO=owner/repo` selects a compatible repository for data and local artwork synchronization. Custom sources use separate directories; explicit sync directories must be empty on first use or already bound to that source. The default source and existing volumes keep their behavior. See [data and sync](docs/admin/data-and-sync.md#发布签名与自定义-github-数据源).
 
 - **Project glossary and ADR directory**: new [`docs/glossary.md`](docs/glossary.md) unifies project terms and abbreviations with links to the authoritative documents; new [`docs/dev/adr/`](docs/dev/adr/) records architecture decisions individually with status and writing discipline (ADR-0001 through ADR-0017, including backfilled records for pre-3.1 decisions still in force).
 - **Version consistency guard**: a new root [`versions.json`](versions.json) declares the single source for the stable, develop and LTS patch versions and the LTS EOL date; `tools/ci/versions.mjs` verifies every registered documentation occurrence against it and cross-checks `Cargo.toml` against the target branch (runs in CI and in the fast path of `scripts/check-runtime.sh`), reporting file and line on drift. All registered copies were audited and aligned, including a stale `lts/2.8` row in `STATUS`.

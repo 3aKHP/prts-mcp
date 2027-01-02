@@ -17,15 +17,16 @@ import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, copyFileSync, writeFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { createEphemeralSigner } from "./test-signer.mjs";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 const OUTER = join(ROOT, ".reference/ts-v2.8.1");
 const TS = join(ROOT, ".reference/ts-v2.8.1/ts");
 const DATA_RELEASE_DIR = join(ROOT, ".runtime/data");
 const VOL = join(ROOT, ".runtime/docker-vol");
-const GATEWAY = "172.17.0.1";
 const TS_IMAGE = "prts-mcp-rust:ts-local";
 const GHCR_IMAGE = "prts-mcp-rust:ghcr-local";
+const SOURCE_REPO = "fixture/p7-docker";
 
 let failures = 0;
 const check = (name, ok, detail = "") => {
@@ -45,26 +46,30 @@ function findDataRelease() {
   return candidates.sort().at(-1);
 }
 
-function buildMirrorFixture(tag) {
+function buildMirrorFixture(tag, signer) {
   const releaseDir = join(DATA_RELEASE_DIR, tag);
   const fixtureDir = join(ROOT, ".runtime/docker-mirror");
   rmSync(fixtureDir, { recursive: true, force: true });
   mkdirSync(fixtureDir, { recursive: true });
   const gh = (asset) =>
-    `https://github.com/3aKHP/arknights-data-pipeline/releases/download/${tag}/${asset}`;
+    `https://github.com/${SOURCE_REPO}/releases/download/${tag}/${asset}`;
   const assetLines = [];
-  for (const asset of ["manifest.json", "zh_CN-excel.zip", "zh_CN-levels.zip", "zh_CN.zip"]) {
+  const baseAssets = ["manifest.json", "zh_CN-excel.zip", "zh_CN-levels.zip", "zh_CN.zip"];
+  for (const asset of baseAssets) {
     const from = join(releaseDir, asset);
     if (!existsSync(from)) throw new Error(`release ${tag} lacks ${asset}`);
     copyFileSync(from, join(fixtureDir, asset));
     assetLines.push(`${gh(asset)} ${asset}`);
   }
+  writeFileSync(join(fixtureDir, "manifest.json.sig"), signer.signManifest(readFileSync(join(fixtureDir, "manifest.json")), tag));
+  assetLines.push(`${gh("manifest.json.sig")} manifest.json.sig`);
+  const allAssets = [...baseAssets, "manifest.json.sig"];
   writeFileSync(join(fixtureDir, "assets.txt"), assetLines.join("\n") + "\n");
   const releases = [
     {
       tag_name: tag,
       created_at: "2026-10-08T05:00:00Z",
-      assets: ["manifest.json", "zh_CN-excel.zip", "zh_CN-levels.zip", "zh_CN.zip"].map((name) => ({
+      assets: allAssets.map((name) => ({
         name,
         browser_download_url: gh(name),
       })),
@@ -76,13 +81,14 @@ function buildMirrorFixture(tag) {
 
 async function main() {
   const tag = findDataRelease();
-  const fixtureDir = buildMirrorFixture(tag);
+  const signer = createEphemeralSigner({ untrustedComment: "ephemeral p7 docker signature" });
+  const fixtureDir = buildMirrorFixture(tag, signer);
   const mirror = spawn("node", [join(ROOT, "tools/images-mirror.mjs"), fixtureDir], {
-    env: { PATH: process.env.PATH, MIRROR_HOST: "0.0.0.0" },
+    env: { PATH: process.env.PATH, MIRROR_HOST: "127.0.0.1" },
     stdio: ["ignore", "pipe", "inherit"],
   });
   const mirrorPort = JSON.parse((await readLine(mirror.stdout)).trim()).port;
-  const mirrorUrl = `http://${GATEWAY}:${mirrorPort}/`;
+  const mirrorUrl = `http://127.0.0.1:${mirrorPort}/`;
   console.log(`mirror: ${mirrorUrl} (release ${tag})`);
 
   // 1. Build both images.
@@ -108,11 +114,12 @@ async function main() {
       `&& mkdir -p /v/gamedata /v/gamedata-levels /v/storyjson /v/images ` +
       `&& chown -R ${process.getuid()}:${process.getgid()} /v`,
   ]);
+  const mountRoot = `/data/sources/${SOURCE_REPO}`;
   const volArgs = [
-    "-v", `${join(VOL, "gamedata")}:/data/gamedata`,
-    "-v", `${join(VOL, "gamedata-levels")}:/data/gamedata-levels`,
-    "-v", `${join(VOL, "storyjson")}:/data/storyjson`,
-    "-v", `${join(VOL, "images")}:/data/images`,
+    "-v", `${join(VOL, "gamedata")}:${mountRoot}/gamedata`,
+    "-v", `${join(VOL, "gamedata-levels")}:${mountRoot}/gamedata-levels`,
+    "-v", `${join(VOL, "storyjson")}:${mountRoot}/storyjson`,
+    "-v", `${join(VOL, "images")}:${mountRoot}/images`,
   ];
 
   // 2. GHCR profile FIRST (before volumes are written): stdio default +
@@ -194,8 +201,17 @@ async function main() {
     const container = "prts-p7-ts-sync";
     spawnSync("docker", ["rm", "-f", container], { encoding: "utf-8" });
     const run = spawnSync("docker", [
-      "run", "-d", "--name", container, "-p", "127.0.0.1:39996:3000",
+      "run", "-d", "--name", container, "--network", "host",
+      "-e", "HOST=127.0.0.1",
+      "-e", "PORT=39996",
+      "-e", "PRTS_DATA_BACKEND=json",
+      "-e", `PRTS_DATA_SOURCE_REPO=${SOURCE_REPO}`,
+      "-e", `PRTS_DATA_SOURCE_PUBKEY=${signer.pubkey}`,
       "-e", `GITHUB_MIRRORS=${mirrorUrl}`,
+      "-e", "HTTPS_PROXY=http://127.0.0.1:9",
+      "-e", "https_proxy=http://127.0.0.1:9",
+      "-e", "NO_PROXY=127.0.0.1,localhost",
+      "-e", "no_proxy=127.0.0.1,localhost",
       ...volArgs, TS_IMAGE,
     ], { encoding: "utf-8", timeout: 60000 });
     if (run.status !== 0) {

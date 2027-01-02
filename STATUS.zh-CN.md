@@ -6,8 +6,8 @@
 
 | 分支 / 版本线 | 当前状态 |
 | --- | --- |
-| 公开稳定版（`main`） | [`3.3.3`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.3)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
-| 主开发分支（`develop`） | `3.4.0-dev.0`（根目录原生 Rust Cargo 工程）。 |
+| 公开稳定版（`main`） | [`3.4.0`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.4.0)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
+| 主开发分支（`develop`） | `3.4.1-dev.0`（根目录原生 Rust Cargo 工程）。 |
 | `lts/2.8` | Python 与 TypeScript 2.8.x 长期维护线（最新补丁版本 `2.8.2`，功能基线 `2.8.1`，24 个工具）。 |
 | `lts/1.7` | Python 与 TypeScript 1.7.x 长期维护线（最新补丁版本 `1.7.3`，功能基线 `1.7.0`，32 个工具）。 |
 | LTS 维护截止日（EOL） | `lts/2.8` 与 `lts/1.7` 均维护至 **2027-07-02**。 |
@@ -22,6 +22,10 @@
   - `prts-mcp-ghcr`（Docker 镜像默认入口，3.2.2+ PyPI Wheel 启动桥同样调用该入口）：保留默认 `stdio`；设置 `PRTS_TRANSPORT=http` 切换为 HTTP。
   - `prtsctl`（3.2.2 新增）：提供管理子命令（`config`、`doctor`、`data`、`service`、`runtime`、`serve`、`completion`），无参数运行时仅输出帮助信息。
 - **仓库目录结构**：根目录包含 `Cargo.toml`、`src/`、`native/`、`vendor/`、`tests/`、`contracts/`、`tools/`、`packaging/` 与 `Dockerfile`。旧 Python 与 TypeScript 实现在 `lts/2.8` 与 `lts/1.7` 分支独立维护（见 [LTS 维护政策](docs/dev/LTS.md)）。源码许可证与第三方内容版权声明分别见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+
+## 3.4.0 — 架构加固、跨仓发布签名与 v2 探针停用
+
+在保持 3.x 零配置无感升级、SQLite `user_version=1` 兼容与 **26 工具**契约不变的前提下，整合内部架构与并发加固并落地跨仓算法敏捷发布签名及 `images2-*` 探针停用（#421–#435）：默认源强制启用 fail-closed 分离签名校验（游戏数据 `manifest.json.sig` 与 `images-*` 立绘 `index.json.sig`，首期采用 Minisign 预哈希 `ED`，[ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)），内置双钥官方钥匙串（`contracts/trusted-keys.json`），严格校验 `tag`/`file` 绑定与按源成对拉取，并在验签开启时关闭非 `datarev-*` 遇 `manifest.json` 404 的历史放行后门；新增面向自定义 `PRTS_DATA_SOURCE_REPO` 的可选 `PRTS_DATA_SOURCE_PUBKEY` 验签配置，并在 `prtsctl config show` 与 `prtsctl doctor` 中展示生效签名策略；依据 [ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md) 停用 `src/sync/images_sync.rs` 中的 `images2-*` 自动发现探针并保留只读解析兼容；同期通过 `src/contracts/` 解耦模块边界，为 SQLite/JSON/本地立绘查询与 `/debug/*` 快照提供有界阻塞池、协作式取消与 30 秒超时，将原生正则单次堆上限收紧至 16 MiB，并加固存储路径校验、SQLite 准入/巡检、本地 PNG 完整性、现代 MCP 信封/路由头校验、同步诊断脱敏、统一 `GITHUB_MIRRORS` 校验、Wiki 解析与 `issue-seal` 脚本完整性。
 
 ## 3.3.3 — 原生正则、传输、同步与输入边界安全加固
 
@@ -63,11 +67,11 @@ Wiki 立绘默认下载上限提高至 8 MiB（可通过环境变量或 TOML 的
 ## 3.2 — 默认 SQLite 与 v2 图片
 
 - **默认 SQLite 后端**：游戏数据默认采用 SQLite 后端。未设置 `PRTS_DATA_BACKEND`、`PRTS_DATA_DB` 且无自定义 JSON 路径时，服务会在数据库完成校验前自动使用 JSON 备用数据，就绪后自动切换新请求；显式指定 SQLite 后端或 `PRTS_DATA_DB` 时不回落 JSON，设置 `PRTS_DATA_BACKEND=json` 则继续使用既有 JSON 数据卷。
-- **v2 立绘同步**：本地立绘同步同时支持 v1 与 v2 多分片发布（AKDP 生产立绘目前仍为 v1）。详见 [数据同步说明](docs/admin/data-and-sync.md)。
+- **v2 立绘同步**：本地立绘同步引入了 v2 多分片发布解析能力。根据 [ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)，AKDP 已正式取消 `akdp-images/v2`（`images2-*`）生产激活（继续维持已签名的 v1），`3.4.0` 已停用 `images2-*` 自动发现探针并保留只读解析兼容。详见 [数据同步说明](docs/admin/data-and-sync.md)。
 
 ## 3.1.3 — 自定义 GitHub 数据源
 
-通过 `PRTS_DATA_SOURCE_REPO=owner/repo` 可指定兼容的 GitHub 仓库作为数据与本地立绘同步源，并在独立目录下隔离存储；默认源部署继续沿用既有路径与数据卷。详见 [数据同步说明](docs/admin/data-and-sync.md#自定义-github-数据源)。
+通过 `PRTS_DATA_SOURCE_REPO=owner/repo` 可指定兼容的 GitHub 仓库作为数据与本地立绘同步源，并在独立目录下隔离存储；默认源部署继续沿用既有路径与数据卷。详见 [数据同步说明](docs/admin/data-and-sync.md#发布签名与自定义-github-数据源)。
 
 ## 3.1 — 可选 SQLite 后端
 

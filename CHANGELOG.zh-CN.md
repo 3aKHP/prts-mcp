@@ -8,6 +8,10 @@
 
 ## [未发布]
 
+## [3.4.0] - 2027-01-02
+
+**架构加固、跨仓发布签名与 v2 立绘探针停用**：在默认 AKDP 数据源上启用 fail-closed 分离发布签名校验（`manifest.json.sig` 与 `index.json.sig`，Minisign 预哈希 `ED`，`ADR-0031`）并内置双钥官方钥匙串，为自定义源新增可选 `PRTS_DATA_SOURCE_PUBKEY` 验签及 CLI 策略状态展示，停用 `images2-*` 自动发现探针（`ADR-0032`），并同步交付 `src/contracts/` 模块解耦、带 30 秒超时的有界阻塞查询/诊断隔离、16 MiB 原生正则堆上限、存储/立绘/`issue-seal` 完整性加固、现代 MCP 信封与路由头校验、同步诊断脱敏与统一镜像校验及 CLI/Wiki 修复（#421–#435）。保持 3.x 零配置无感升级（官方 AKDP 最新发布均已附带合法签名，未配置公钥的自定义源维持原行为不变）、SQLite `user_version=1` 兼容性与 26 工具契约不变。
+
 ### 新增
 
 - **自定义数据源可选发布签名公钥（`PRTS_DATA_SOURCE_PUBKEY`）与 CLI 状态展示**：新增启动期配置项 `PRTS_DATA_SOURCE_PUBKEY`（同时支持环境变量与 TOML `[runtime]` 字段，接受裸 Minisign `RW...`、`minisign-ed25519:RW...` 前缀或标准两行 `.pub` 文本），供自定义 `PRTS_DATA_SOURCE_REPO` 按需启用 fail-closed 发布验签，未配置公钥的自定义源保持既有可用性不变；为默认源显式配置非空公钥将在启动与校验阶段直接拒绝以保护内置官方钥匙串；并在 `prtsctl config show` 与 `prtsctl doctor` 中展示当前生效的发布签名策略状态（`official_required`、`custom_required`、`custom_disabled`）。
@@ -189,7 +193,7 @@
 
 ### 新增
 
-- **自定义 GitHub 数据源**：通过 `PRTS_DATA_SOURCE_REPO=owner/repo` 为数据与本地立绘同步选择兼容仓库。自定义源使用独立目录；显式同步目录首次使用须为空，或已绑定同一源。默认源及既有数据卷行为不变。详见[数据同步说明](docs/admin/data-and-sync.md#自定义-github-数据源)。
+- **自定义 GitHub 数据源**：通过 `PRTS_DATA_SOURCE_REPO=owner/repo` 为数据与本地立绘同步选择兼容仓库。自定义源使用独立目录；显式同步目录首次使用须为空，或已绑定同一源。默认源及既有数据卷行为不变。详见[数据同步说明](docs/admin/data-and-sync.md#发布签名与自定义-github-数据源)。
 
 - **术语表与架构决策记录目录**：新增 [`docs/glossary.md`](docs/glossary.md)，统一解释项目术语与缩写并指向各权威文档；新增 [`docs/dev/adr/`](docs/dev/adr/) 架构决策记录目录（ADR-0001 至 ADR-0017，含对 3.1 前仍然生效决策的补录），附状态机与撰写规范。
 - **版本一致性门禁**：新增仓库根 [`versions.json`](versions.json)，统一声明稳定版、开发版、两条 LTS 最新补丁与 LTS EOL 日期；`tools/ci/versions.mjs` 校验所有登记的文档副本与之一致，并按目标分支交叉校验 `Cargo.toml`（纳入 CI 与 `scripts/check-runtime.sh` 快速段），漂移时逐处报出文件与行号。全部登记副本已核对对齐，包括 STATUS 中一处滞后的 `lts/2.8` 行。
