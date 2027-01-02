@@ -19,6 +19,7 @@ pub mod pair;
 pub mod primitives;
 pub mod release;
 pub mod scheduler;
+pub mod signature;
 pub mod source_guard;
 pub mod transport;
 pub mod types;
