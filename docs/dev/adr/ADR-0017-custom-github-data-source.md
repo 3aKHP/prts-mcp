@@ -2,7 +2,7 @@
 
 - 状态：Accepted
 - 决策日期：2026-10-29
-- 关联：[#288](https://github.com/3aKHP/prts-mcp/issues/288)、[ADR-0016](ADR-0016-self-hosted-object-storage-data-source.md)、[数据同步说明](../../admin/data-and-sync.md#自定义-github-数据源)
+- 关联：[#288](https://github.com/3aKHP/prts-mcp/issues/288)、[ADR-0016](ADR-0016-self-hosted-object-storage-data-source.md)、[ADR-0031](ADR-0031-release-signing-and-agile-keyring.md)、[数据同步说明](../../admin/data-and-sync.md#自定义-github-数据源)
 
 ## 背景
 

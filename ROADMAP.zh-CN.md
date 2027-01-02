@@ -4,12 +4,19 @@
 
 当前公开稳定版为 `3.3.3`，服务端已统一为单一的原生 Rust 实现，并完整保留 TS/v2.8.1 的产品与工具契约；主开发分支 `develop` 继续推进（`3.4.0-dev.0`）。
 
-## 3.4.0（开发中）— 非干员美术资产接入与内部架构减重加固
+## 3.4.0（开发中）— 架构加固、跨仓发布签名与 v2 探针停用
 
-当前 `develop` 主题在保持 3.x 零配置无感升级的前提下，统筹内部架构治理与美术资产体系扩展：
+当前 `develop` 主题在保持 3.x 零配置无感升级且工具面维持 **26 个**（`IMAGES_ENABLED=false` 时为 **25 个**）不变的前提下，收口内部架构加固并落地跨仓发布签名与 `images2-*` 探针停用：
 
-- **内部架构、并发隔离与可靠性地基**：通过 `src/contracts/` 破除跨层与循环模块依赖、统一生产 SHA-256 至 `ring`、补齐 JSON 后端查询取消/阻塞隔离与本地立绘异步读取、优化剧情缓存代际身份与 SQLite 查询谓词，并收尾 `3.3.3` 延后的同步与协议边界审查项。
-- **非干员美术资产（剧情 CG 与 NPC 立绘）接入**：在不破坏既有 `operator_artwork` 契约与旧版 `images-*` 消费者兼容性的前提下，将非干员美术资产接入 AKDP 管线与 PRTS-MCP 美术体系（跨仓契约与 ADR 先行设计）。
+- **内部架构、并发隔离与可靠性地基（已完成）**：已通过 `src/contracts/` 破除跨层与循环模块依赖、统一生产 SHA-256 至 `ring`、补齐 JSON 后端查询取消/阻塞隔离与本地立绘异步读取、优化剧情缓存代际身份与 SQLite 查询谓词，并收尾 `3.3.3` 延后的同步与协议边界审查项。
+- **跨仓算法敏捷发布签名（[ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)）**：引入算法中性的 detached `<asset>.sig` 签名资产（`manifest.json.sig` 与 `index.json.sig`，首期采用 Minisign 预哈希 `ED`）以及双钥托管（`ci-auto-1` + `maintainer-cold-1`）的算法敏捷钥匙串（`contracts/trusted-keys.json`）；默认源强制 fail-closed 验签并关闭非 `datarev-*` 遇 `manifest.json` 404 的旧放行后门，自定义源（`PRTS_DATA_SOURCE_REPO`）默认不强制配密钥并支持可选 `PRTS_DATA_SOURCE_PUBKEY` 启用同等级验签。
+- **取消 `images2-*` 生产激活并停用自动探针（[ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)）**：正式取消 `akdp-images/v2`（`images2-*`）生产激活，继续以已签名的 `akdp-images/v1`（`images-*`）稳定服务至 `lts/2.8` EOL（`2027-07-02`），并在 `src/sync/images_sync.rs` 中停用 `images2-*` 自动发现探针，同时保留只读解析兼容。
+
+## 3.5.0（规划中）— 统一多分组美术资产体系（`artwork-*`）
+
+下一小版本规划方向，直接建立在 `3.4.0` 发布签名基础设施之上：
+
+- **统一多分组美术资产体系（`artwork-*`）**：独立设计与交付新一代多分组美术资产通道，统一接入干员与非干员美术资产（剧情 CG、NPC/剧情立绘等），采用分层 WebP + 可选 PNG 原图、不可变 `STORE` ZIP、内容寻址存储（CAS）与可选按需 HTTP `206` 冷读，并在创世阶段直接复用 [ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md) 签名钥匙串，不破坏既有 `images-*` 消费者。
 
 ## 3.3.3 — 原生正则、传输、同步与输入边界安全加固
 
@@ -42,7 +49,7 @@ Wiki 立绘默认下载上限提高至 8 MiB（可通过环境变量或 TOML 的
 ## 3.2 — 默认 SQLite 与 v2 图片
 
 - **默认 SQLite 后端**：游戏数据默认采用 SQLite 后端，数据库就绪前自动使用 JSON 备用数据，校验通过后自动切换新请求。
-- **v2 立绘同步**：本地立绘同步支持 v1/v2 多分片发布、增量更新与跨基线校验复用。AKDP 生产目前仍为 v1，计划中的 2027 春节切换取决于发布签名与受支持客户端就绪情况。
+- **v2 立绘同步**：本地立绘同步引入了 v2 多分片发布解析、增量更新与跨基线校验复用。AKDP 生产始终维持在 v1（`images2-*` 发布数为 `0`）；根据 [ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)，已正式取消 `akdp-images/v2`（`images2-*`）生产激活，并在 `3.4.0` 停用 `images2-*` 自动发现探针，后续由 `3.5.0` 的统一 `artwork-*` 通道直接承接。
 
 ## 3.1.3 — 自定义 GitHub 数据源
 
@@ -74,7 +81,7 @@ Wiki 立绘默认下载上限提高至 8 MiB（可通过环境变量或 TOML 的
 - **已交付 — PyPI 原生发行（3.2.2）**：提供五平台原生 Rust Wheel（要求 `Python >= 3.11`，不含备用游戏数据），通过 OIDC 发布。
 - **已交付 — 管理 CLI（3.2.2）**：`prtsctl` 涵盖配置管理、环境诊断、一次性数据操作、`systemd` 生命周期控制、本机在线查询、异步同步任务与白名单配置重载，详见 [CLI 手册](docs/admin/cli.md)；独立守护进程暂缓。
 - **待规划 — 新工具与数据域扩展**：公开招募标签反查、干员模组数据、技能专精/升级材料消耗、攻击范围形状等。
-- **待规划 — 数据容灾与 AKDP 协同**：数据发布签名、多源对象存储备份镜像及图片分片进一步优化。
+- **推进中 / 待规划 — 数据容灾与 AKDP 协同**：跨仓发布签名正随 `3.4.0` 推进（[ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)）；多源对象存储备份镜像（[ADR-0016](docs/dev/adr/ADR-0016-self-hosted-object-storage-data-source.md)）与统一多分组美术资产通道 `artwork-*`（`3.5.0`，[ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)）作为后续方向持续跟进。
 
 ## 维护与兼容政策
 
