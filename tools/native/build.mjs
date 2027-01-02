@@ -44,8 +44,8 @@ if (config.os === 'linux') {
     'native_text_corpus', 'regex_corpus', 'cli', 'cli_inspection', 'cli_process',
     'runtime_control', 'runtime_jobs', 'service_systemd', 'cli_sync', 'story_index',
     'data_backends', 'database_sync', 'custom_data_source', 'release_selection_corpus',
-    'emudhra_trust_regression', 'images_lock', 'images_sync', 'images_transfer_bounds',
-    'images_v2', 'gamedata_cases', 'gamemode_vfs', 'skeleton',
+    'release_signing', 'emudhra_trust_regression', 'images_lock', 'images_sync',
+    'images_transfer_bounds', 'images_v2', 'gamedata_cases', 'gamemode_vfs', 'skeleton',
   ];
   run('cargo', ['test', ...(warmCache ? ['--no-run'] : []), '--locked', '--target', config.target, '--lib',
     ...suites.flatMap((suite) => ['--test', suite]),

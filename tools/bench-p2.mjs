@@ -29,12 +29,15 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
+import { createEphemeralSigner } from "./test-signer.mjs";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DATA = join(ROOT, ".runtime", "data", "datarev-26-10-08-04-51-28-56071834-r2");
 const TAG = "datarev-26-10-08-04-51-28-56071834-r2";
 const VID = "26-10-08-04-51-28-56071834-r2";
+const SOURCE_REPO = "fixture/bench-p2";
 const ASSETS = ["zh_CN-excel.zip", "zh_CN-levels.zip", "zh_CN.zip"];
+const signer = createEphemeralSigner({ untrustedComment: "ephemeral bench-p2 signature" });
 const RUST_BIN =
   process.env.RUST_BIN ??
   [join(ROOT, "target", "release", "prts-mcp-rust"), join(ROOT, "target", "debug", "prts-mcp-rust")]
@@ -63,6 +66,8 @@ function freePort() {
   });
 }
 
+const manifestBytes = readFileSync(join(DATA, "manifest.json"));
+const manifestSig = Buffer.from(signer.signManifest(manifestBytes, TAG), "utf-8");
 const mirrorPort = await freePort();
 const mirror = createServer((req, res) => {
   const url = req.url ?? "";
@@ -71,18 +76,25 @@ const mirror = createServer((req, res) => {
     res.end(body);
   };
   if (url.includes("api.github.com")) {
-    send("application/json".length ? 200 : 200, "application/json", JSON.stringify([{
+    const isCustom = url.includes(`/repos/${SOURCE_REPO}/`);
+    const repo = isCustom ? SOURCE_REPO : "3aKHP/arknights-data-pipeline";
+    const assetNames = isCustom ? ["manifest.json", "manifest.json.sig", ...ASSETS] : ["manifest.json", ...ASSETS];
+    send(200, "application/json", JSON.stringify([{
       tag_name: TAG,
       created_at: "2026-10-08T05:00:00Z",
-      assets: ASSETS.map((name) => ({
+      assets: assetNames.map((name) => ({
         name,
-        browser_download_url: `https://github.com/3aKHP/arknights-data-pipeline/releases/download/${TAG}/${name}`,
+        browser_download_url: `https://github.com/${repo}/releases/download/${TAG}/${name}`,
       })),
     }]));
     return;
   }
+  if (url.endsWith("manifest.json.sig")) {
+    send(200, "text/plain; charset=utf-8", manifestSig);
+    return;
+  }
   if (url.endsWith("manifest.json")) {
-    send(200, "application/json", readFileSync(join(DATA, "manifest.json")));
+    send(200, "application/json", manifestBytes);
     return;
   }
   for (const asset of ASSETS) {
@@ -117,6 +129,9 @@ function spawnRustHttp(xdgRoot) {
       HOST: "127.0.0.1",
       PORT: "39443", // never probed; sync is the subject
       XDG_DATA_HOME: xdgRoot,
+      PRTS_DATA_BACKEND: "json",
+      PRTS_DATA_SOURCE_REPO: SOURCE_REPO,
+      PRTS_DATA_SOURCE_PUBKEY: signer.pubkey,
       GITHUB_MIRRORS: `http://127.0.0.1:${mirrorPort}`,
       HTTPS_PROXY: "http://127.0.0.1:9",
       https_proxy: "http://127.0.0.1:9",
@@ -144,8 +159,9 @@ async function waitUntil(predicate, timeoutMs, label) {
 
 function pairReady(xdgRoot) {
   try {
-    const pair = JSON.parse(readFileSync(join(xdgRoot, "prts-mcp", ".gamedata_pair.json"), "utf-8"));
-    const story = statSync(join(xdgRoot, "prts-mcp", "storyjson", "zh_CN.zip"));
+    const base = join(xdgRoot, "prts-mcp", "sources", ...SOURCE_REPO.split("/"));
+    const pair = JSON.parse(readFileSync(join(base, ".gamedata_pair.json"), "utf-8"));
+    const story = statSync(join(base, "storyjson", "zh_CN.zip"));
     return pair.commit_sha === VID && story.isFile();
   } catch {
     return false;

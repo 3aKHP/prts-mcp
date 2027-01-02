@@ -17,10 +17,10 @@
  */
 import { spawn } from "node:child_process";
 import { execFileSync } from "node:child_process";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { createEphemeralSigner } from "./test-signer.mjs";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 const RUST = join(ROOT, "target/release/prts-mcp-rust");
@@ -34,34 +34,6 @@ const check = (name, ok, detail = "") => {
   if (!ok) failures++;
 };
 const gh = (tag, asset) => `https://github.com/${SOURCE_REPO}/releases/download/${tag}/${asset}`;
-
-function createEphemeralSigner() {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  // SPKI DER for Ed25519 ends with the 32-byte raw public key.
-  const spki = publicKey.export({ type: "spki", format: "der" });
-  const rawPub = spki.subarray(spki.length - 32);
-  const keynum = Buffer.from([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
-  const pubBlob = Buffer.concat([Buffer.from("Ed", "ascii"), keynum, rawPub]);
-  const pubkey = pubBlob.toString("base64");
-  return {
-    pubkey,
-    signManifest(payload, tag) {
-      const digest = createHash("blake2b512").update(payload).digest();
-      const mainSig = sign(null, digest, privateKey);
-      const sigBlob = Buffer.concat([Buffer.from("ED", "ascii"), keynum, mainSig]);
-      const trustedComment = `tag=${tag}\tfile=manifest.json`;
-      const globalMsg = Buffer.concat([mainSig, Buffer.from(trustedComment, "utf8")]);
-      const globalSig = sign(null, globalMsg, privateKey);
-      return [
-        "untrusted comment: ephemeral lifecycle test signature",
-        sigBlob.toString("base64"),
-        `trusted comment: ${trustedComment}`,
-        globalSig.toString("base64"),
-        "",
-      ].join("\n");
-    },
-  };
-}
 
 function buildMirror(tag, signer) {
   const artifactOption = process.argv.indexOf("--artifact-dir");
