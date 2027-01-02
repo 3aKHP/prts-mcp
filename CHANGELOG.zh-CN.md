@@ -6,7 +6,9 @@
 
 2.8.1 基线时的原始分语言更新日志可在 [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) 查看（[Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)），1.7.1 与 1.7.2 的维护记录来自已发布的 [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) 与 [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) 标签。
 
-## [未发布]
+## [3.4.0] - 2027-01-02
+
+**架构加固、跨仓发布签名与 v2 立绘探针停用**：在默认 AKDP 数据源上启用 fail-closed 分离发布签名校验（`manifest.json.sig` 与 `index.json.sig`，Minisign 预哈希 `ED`，`ADR-0031`）并内置双钥官方钥匙串，为自定义源新增可选 `PRTS_DATA_SOURCE_PUBKEY` 验签及 CLI 策略状态展示，停用 `images2-*` 自动发现探针（`ADR-0032`），并同步交付 `src/contracts/` 模块解耦、带 30 秒超时的有界阻塞查询/诊断隔离、16 MiB 原生正则堆上限、存储/立绘/`issue-seal` 完整性加固、现代 MCP 信封与路由头校验、同步诊断脱敏与统一镜像校验及 CLI/Wiki 修复（#421–#435）。保持 3.x 零配置无感升级（官方 AKDP 最新发布均已附带合法签名，未配置公钥的自定义源维持原行为不变）、SQLite `user_version=1` 兼容性与 26 工具契约不变。
 
 ### 新增
 

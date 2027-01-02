@@ -6,7 +6,7 @@
 
 | Line / Branch | Current State |
 | --- | --- |
-| Public stable (`main`) | [`3.3.3`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.3) (native Rust), published on npm (`latest`), PyPI, crates.io, GitHub Releases, and GHCR (`:latest`, `:3`). |
+| Public stable (`main`) | [`3.4.0`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.4.0) (native Rust), published on npm (`latest`), PyPI, crates.io, GitHub Releases, and GHCR (`:latest`, `:3`). |
 | Active development (`develop`) | `3.4.0-dev.0` (native Rust Cargo project at the repository root). |
 | `lts/2.8` | Python and TypeScript 2.8.x maintenance branch (latest patch `2.8.2`, `2.8.1` feature baseline, 24 tools). |
 | `lts/1.7` | Python and TypeScript 1.7.x maintenance branch (latest patch `1.7.3`, `1.7.0` feature baseline, 32 tools). |
@@ -22,6 +22,10 @@
   - `prts-mcp-ghcr` (Docker image entrypoint, also used by the 3.2.2+ PyPI wheel bridge) preserves default `stdio`; set `PRTS_TRANSPORT=http` for HTTP mode.
   - `prtsctl` (added on the 3.2.2 line) provides management subcommands (`config`, `doctor`, `data`, `service`, `runtime`, `serve`, `completion`) without starting the server when invoked with no arguments.
 - **Repository Structure**: The root directory holds `Cargo.toml`, `src/`, `native/`, `vendor/`, `tests/`, `contracts/`, `tools/`, `packaging/`, and `Dockerfile`. Legacy Python and TypeScript implementations are maintained on `lts/2.8` and `lts/1.7` (see [LTS Policy](docs/dev/LTS.md)). Code and third-party content licensing are documented in [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## 3.4.0 — Architecture Hardening, Release Signing & v2 Probe Retirement
+
+Combines internal architecture, concurrency, and storage hardening with cross-repo algorithm-agile release signing and `images2-*` auto-discovery probe retirement while keeping zero-config 3.x upgrades, SQLite `user_version=1`, and the **26-tool** surface unchanged (#421–#435): enforces fail-closed detached release signature verification (`manifest.json.sig` for game data and `index.json.sig` for `images-*` artwork, Minisign prehashed `ED`, [ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)) against the embedded dual-key official keyring (`contracts/trusted-keys.json`) on the default source with strict `tag`/`file` binding, per-source paired fetching, and closure of the legacy non-`datarev-*` HTTP 404 manifest bypass; adds optional `PRTS_DATA_SOURCE_PUBKEY` enforcement for custom `PRTS_DATA_SOURCE_REPO` sources and reports effective signature policy in `prtsctl config show` and `prtsctl doctor`; retires the automatic `images2-*` discovery probe in `src/sync/images_sync.rs` while retaining read-only v2 parsing compatibility ([ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)); decouples module boundaries via `src/contracts/`, isolates blocking SQLite/JSON/local-artwork queries and `/debug/*` snapshots onto bounded workers with 30s deadlines and cooperative cancellation, caps native regex execution at 16 MiB per call, and hardens storage path validation, SQLite admission/inspection, local PNG verification, modern MCP envelope/header validation, sync diagnostic redaction, unified `GITHUB_MIRRORS` validation, Wiki XML/entity parsing, and `issue-seal` CI script integrity.
 
 ## 3.3.3 — Native Regex, Transport, Sync & Input-Boundary Security Hardening
 

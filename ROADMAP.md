@@ -2,15 +2,15 @@
 
 [简体中文](ROADMAP.zh-CN.md)
 
-The current public stable release is `3.3.3`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.4.0-dev.0`).
+The current public stable release is `3.4.0`, a single native Rust implementation that preserves the frozen TS/v2.8.1 tool contract. Active development continues on `develop` (`3.4.0-dev.0`).
 
-## 3.4.0 (In Development) — Architecture Hardening, Release Signing & v2 Probe Retirement
+## 3.4.0 — Architecture Hardening, Release Signing & v2 Probe Retirement
 
-Active `develop` theme combining completed internal architecture cleanup with cross-repo release signing and `images2-*` probe retirement, while preserving 3.x zero-configuration upgrades and keeping the tool surface unchanged at **26 tools** (`25` when `IMAGES_ENABLED=false`):
+Shipped internal architecture, concurrency, and reliability hardening together with cross-repo release signing and `images2-*` probe retirement, while preserving 3.x zero-configuration upgrades and keeping the tool surface unchanged at **26 tools** (`25` when `IMAGES_ENABLED=false`) (#421–#435):
 
-- **Internal architecture, concurrency & reliability foundation (Complete)**: decoupled cross-layer/circular module dependencies via `src/contracts/`, unified production SHA-256 on `ring`, hardened JSON-backend cancellation/blocking isolation and async local artwork reads, optimized story cache identity and SQLite query predicates, and closed deferred `3.3.3` review follow-ups.
-- **Cross-repo algorithm-agile release signing ([ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md))**: introduce algorithm-neutral detached `<asset>.sig` signatures (`manifest.json.sig` and `index.json.sig`, Minisign prehashed `ED` in phase 1) backed by an algorithm-agile keyring (`contracts/trusted-keys.json`) with dual-key custody (`ci-auto-1` + `maintainer-cold-1`); enforce fail-closed verification on the default source (closing the legacy non-`datarev-*` manifest 404 bypass) while keeping custom sources (`PRTS_DATA_SOURCE_REPO`) keyless by default with optional `PRTS_DATA_SOURCE_PUBKEY` enforcement.
-- **Retire `images2-*` production activation & auto-discovery probe ([ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md))**: formally cancel `akdp-images/v2` (`images2-*`) production activation, keep signed `akdp-images/v1` (`images-*`) as the production baseline through `lts/2.8` EOL (`2027-07-02`), and disable the `images2-*` auto-discovery probe in `src/sync/images_sync.rs` while retaining read-only parsing compatibility.
+- **Internal architecture, concurrency & reliability foundation**: decoupled cross-layer/circular module dependencies via `src/contracts/`, unified production SHA-256 on `ring`, hardened JSON-backend cancellation/blocking isolation and async local artwork reads, optimized story cache identity and SQLite query predicates, and closed deferred `3.3.3` review follow-ups.
+- **Cross-repo algorithm-agile release signing ([ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md))**: introduced algorithm-neutral detached `<asset>.sig` signatures (`manifest.json.sig` and `index.json.sig`, Minisign prehashed `ED` in phase 1) backed by an algorithm-agile keyring (`contracts/trusted-keys.json`) with dual-key custody (`ci-auto-1` + `maintainer-cold-1`); enforced fail-closed verification on the default source (closing the legacy non-`datarev-*` manifest 404 bypass) while keeping custom sources (`PRTS_DATA_SOURCE_REPO`) keyless by default with optional `PRTS_DATA_SOURCE_PUBKEY` enforcement.
+- **Retire `images2-*` production activation & auto-discovery probe ([ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md))**: formally cancelled `akdp-images/v2` (`images2-*`) production activation, kept signed `akdp-images/v1` (`images-*`) as the production baseline through `lts/2.8` EOL (`2027-07-02`), and disabled the `images2-*` auto-discovery probe in `src/sync/images_sync.rs` while retaining read-only parsing compatibility.
 
 ## 3.5.0 (Planned) — Unified Multi-Group Artwork Channel (`artwork-*`)
 
@@ -81,7 +81,8 @@ After completing the 3.0 Rust runtime migration, post-3.0 themes have been prior
 - **Shipped — Native PyPI distribution (3.2.2)**: Five-platform native Rust wheels (`Python >= 3.11`, without bundled fallback data) are published via OIDC.
 - **Shipped — Management CLI (3.2.2)**: `prtsctl` covers configuration, diagnostics, one-shot data operations, `systemd` lifecycle control, local runtime queries, online sync jobs, and allowlisted configuration reload; see the [CLI guide](docs/admin/cli.md). A separate daemon remains deferred.
 - **Backlog — New tools and data domains**: Recruitment tag reverse-lookup, operator module (模组) data, skill upgrade material costs, and attack-range visualizations.
-- **In Progress / Backlog — Data resilience & AKDP integration**: Cross-repo release signing is in progress for `3.4.0` ([ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)); backup object-storage mirrors ([ADR-0016](docs/dev/adr/ADR-0016-self-hosted-object-storage-data-source.md)) and the unified `artwork-*` multi-group artwork pipeline (`3.5.0`, [ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)) remain tracked as follow-up work.
+- **Shipped — Cross-repo release signing (3.4.0)**: Detached release signature verification (`manifest.json.sig` and `index.json.sig`), embedded dual-key keyring, and optional custom-source `PRTS_DATA_SOURCE_PUBKEY` enforcement are live ([ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)).
+- **Backlog — Data resilience & AKDP integration**: Backup object-storage mirrors ([ADR-0016](docs/dev/adr/ADR-0016-self-hosted-object-storage-data-source.md)) and the unified `artwork-*` multi-group artwork pipeline (`3.5.0`, [ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md)) remain tracked as follow-up work.
 
 ## Maintenance Policy
 

@@ -6,7 +6,7 @@
 
 | 分支 / 版本线 | 当前状态 |
 | --- | --- |
-| 公开稳定版（`main`） | [`3.3.3`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.3.3)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
+| 公开稳定版（`main`） | [`3.4.0`](https://github.com/3aKHP/prts-mcp/releases/tag/v3.4.0)（原生 Rust），已发布至 npm（`latest`）、PyPI、crates.io、GitHub Releases 与 GHCR（`:latest`、`:3`）。 |
 | 主开发分支（`develop`） | `3.4.0-dev.0`（根目录原生 Rust Cargo 工程）。 |
 | `lts/2.8` | Python 与 TypeScript 2.8.x 长期维护线（最新补丁版本 `2.8.2`，功能基线 `2.8.1`，24 个工具）。 |
 | `lts/1.7` | Python 与 TypeScript 1.7.x 长期维护线（最新补丁版本 `1.7.3`，功能基线 `1.7.0`，32 个工具）。 |
@@ -22,6 +22,10 @@
   - `prts-mcp-ghcr`（Docker 镜像默认入口，3.2.2+ PyPI Wheel 启动桥同样调用该入口）：保留默认 `stdio`；设置 `PRTS_TRANSPORT=http` 切换为 HTTP。
   - `prtsctl`（3.2.2 新增）：提供管理子命令（`config`、`doctor`、`data`、`service`、`runtime`、`serve`、`completion`），无参数运行时仅输出帮助信息。
 - **仓库目录结构**：根目录包含 `Cargo.toml`、`src/`、`native/`、`vendor/`、`tests/`、`contracts/`、`tools/`、`packaging/` 与 `Dockerfile`。旧 Python 与 TypeScript 实现在 `lts/2.8` 与 `lts/1.7` 分支独立维护（见 [LTS 维护政策](docs/dev/LTS.md)）。源码许可证与第三方内容版权声明分别见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+
+## 3.4.0 — 架构加固、跨仓发布签名与 v2 探针停用
+
+在保持 3.x 零配置无感升级、SQLite `user_version=1` 兼容与 **26 工具**契约不变的前提下，整合内部架构与并发加固并落地跨仓算法敏捷发布签名及 `images2-*` 探针停用（#421–#435）：默认源强制启用 fail-closed 分离签名校验（游戏数据 `manifest.json.sig` 与 `images-*` 立绘 `index.json.sig`，首期采用 Minisign 预哈希 `ED`，[ADR-0031](docs/dev/adr/ADR-0031-release-signing-and-agile-keyring.md)），内置双钥官方钥匙串（`contracts/trusted-keys.json`），严格校验 `tag`/`file` 绑定与按源成对拉取，并在验签开启时关闭非 `datarev-*` 遇 `manifest.json` 404 的历史放行后门；新增面向自定义 `PRTS_DATA_SOURCE_REPO` 的可选 `PRTS_DATA_SOURCE_PUBKEY` 验签配置，并在 `prtsctl config show` 与 `prtsctl doctor` 中展示生效签名策略；依据 [ADR-0032](docs/dev/adr/ADR-0032-retire-images-v2-activation.md) 停用 `src/sync/images_sync.rs` 中的 `images2-*` 自动发现探针并保留只读解析兼容；同期通过 `src/contracts/` 解耦模块边界，为 SQLite/JSON/本地立绘查询与 `/debug/*` 快照提供有界阻塞池、协作式取消与 30 秒超时，将原生正则单次堆上限收紧至 16 MiB，并加固存储路径校验、SQLite 准入/巡检、本地 PNG 完整性、现代 MCP 信封/路由头校验、同步诊断脱敏、统一 `GITHUB_MIRRORS` 校验、Wiki 解析与 `issue-seal` 脚本完整性。
 
 ## 3.3.3 — 原生正则、传输、同步与输入边界安全加固
 
