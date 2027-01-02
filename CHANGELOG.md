@@ -6,6 +6,8 @@ This file records user-visible changes across PRTS-MCP implementations: Python a
 
 The original per-implementation changelogs at the 2.8.1 baseline remain available on the [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) ([Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)), and the 1.7.1/1.7.2 maintenance records come from the published [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) and [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) tags.
 
+## [Unreleased]
+
 ## [3.4.0] - 2027-01-02
 
 **Architecture Hardening, Cross-Repo Release Signing & v2 Artwork Probe Retirement**: Enforces fail-closed detached release signature verification (`manifest.json.sig` and `index.json.sig`, Minisign prehashed `ED`, `ADR-0031`) on the default AKDP source against the embedded dual-key official keyring, adds optional `PRTS_DATA_SOURCE_PUBKEY` enforcement for custom repositories with CLI status reporting, retires the automatic `images2-*` discovery probe (`ADR-0032`), and delivers internal architecture decoupling (`src/contracts/`), bounded blocking query/diagnostic isolation with 30-second timeouts, a 16 MiB native regex heap limit, storage/artwork/`issue-seal` integrity hardening, modern MCP envelope/routing-header validation, sync diagnostic redaction and unified mirror validation, and CLI/Wiki fixes (#421–#435). Preserves zero-config 3.x upgrades (official AKDP releases are pre-signed; unsigned custom sources continue working unchanged), SQLite `user_version=1`, and the 26-tool contract.
