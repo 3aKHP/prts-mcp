@@ -38,14 +38,14 @@ impl NetworkConfig {
             .collect();
         let value = |key: &str| values.get(key).cloned().unwrap_or_default();
         let resolver = if lookup("REQUEST_METHOD").is_some() {
-            Matcher::builder().build()
+            Matcher::builder().build_lossy()
         } else {
             Matcher::builder()
                 .http(value("HTTP_PROXY"))
                 .https(value("HTTPS_PROXY"))
                 .all(value("ALL_PROXY"))
                 .no(value("NO_PROXY"))
-                .build()
+                .build_lossy()
         };
         Self {
             values,
@@ -71,7 +71,7 @@ impl NetworkConfig {
     pub fn valid_proxy(value: &str) -> bool {
         Matcher::builder()
             .all(value)
-            .build()
+            .build_lossy()
             .intercept(&"http://validation.invalid".parse().expect("static URI"))
             .and_then(proxy_url)
             .is_some()

@@ -318,7 +318,7 @@
     },
     {
       "name": "core-foundation",
-      "version": "0.9.4",
+      "version": "0.10.1",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/servo/core-foundation-rs"
     },
@@ -642,7 +642,7 @@
     },
     {
       "name": "hyper-util",
-      "version": "0.1.21",
+      "version": "0.1.23",
       "license": "MIT",
       "repository": "https://github.com/hyperium/hyper-util"
     },
@@ -1296,7 +1296,7 @@
     },
     {
       "name": "system-configuration",
-      "version": "0.7.0",
+      "version": "0.8.0",
       "license": "MIT OR Apache-2.0",
       "repository": "https://github.com/mullvad/system-configuration-rs"
     },
