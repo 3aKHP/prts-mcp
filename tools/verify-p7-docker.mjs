@@ -24,7 +24,6 @@ const OUTER = join(ROOT, ".reference/ts-v2.8.1");
 const TS = join(ROOT, ".reference/ts-v2.8.1/ts");
 const DATA_RELEASE_DIR = join(ROOT, ".runtime/data");
 const VOL = join(ROOT, ".runtime/docker-vol");
-const GATEWAY = "172.17.0.1";
 const TS_IMAGE = "prts-mcp-rust:ts-local";
 const GHCR_IMAGE = "prts-mcp-rust:ghcr-local";
 const SOURCE_REPO = "fixture/p7-docker";
@@ -85,11 +84,11 @@ async function main() {
   const signer = createEphemeralSigner({ untrustedComment: "ephemeral p7 docker signature" });
   const fixtureDir = buildMirrorFixture(tag, signer);
   const mirror = spawn("node", [join(ROOT, "tools/images-mirror.mjs"), fixtureDir], {
-    env: { PATH: process.env.PATH, MIRROR_HOST: "0.0.0.0" },
+    env: { PATH: process.env.PATH, MIRROR_HOST: "127.0.0.1" },
     stdio: ["ignore", "pipe", "inherit"],
   });
   const mirrorPort = JSON.parse((await readLine(mirror.stdout)).trim()).port;
-  const mirrorUrl = `http://${GATEWAY}:${mirrorPort}/`;
+  const mirrorUrl = `http://127.0.0.1:${mirrorPort}/`;
   console.log(`mirror: ${mirrorUrl} (release ${tag})`);
 
   // 1. Build both images.
@@ -202,11 +201,17 @@ async function main() {
     const container = "prts-p7-ts-sync";
     spawnSync("docker", ["rm", "-f", container], { encoding: "utf-8" });
     const run = spawnSync("docker", [
-      "run", "-d", "--name", container, "-p", "127.0.0.1:39996:3000",
+      "run", "-d", "--name", container, "--network", "host",
+      "-e", "HOST=127.0.0.1",
+      "-e", "PORT=39996",
       "-e", "PRTS_DATA_BACKEND=json",
       "-e", `PRTS_DATA_SOURCE_REPO=${SOURCE_REPO}`,
       "-e", `PRTS_DATA_SOURCE_PUBKEY=${signer.pubkey}`,
       "-e", `GITHUB_MIRRORS=${mirrorUrl}`,
+      "-e", "HTTPS_PROXY=http://127.0.0.1:9",
+      "-e", "https_proxy=http://127.0.0.1:9",
+      "-e", "NO_PROXY=127.0.0.1,localhost",
+      "-e", "no_proxy=127.0.0.1,localhost",
       ...volArgs, TS_IMAGE,
     ], { encoding: "utf-8", timeout: 60000 });
     if (run.status !== 0) {

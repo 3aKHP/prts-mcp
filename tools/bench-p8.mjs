@@ -106,7 +106,16 @@ async function measure(impl, mirrorUrl, vol, opts = {}) {
     HOST: "127.0.0.1",
     PORT: "0",
     XDG_DATA_HOME: vol,
-    ...(impl === "rust" ? { PRTS_DATA_BACKEND: "json", PRTS_DATA_SOURCE_REPO: RUST_SOURCE_REPO } : {}),
+    ...(impl === "rust"
+      ? {
+          PRTS_DATA_BACKEND: "json",
+          PRTS_DATA_SOURCE_REPO: RUST_SOURCE_REPO,
+          HTTPS_PROXY: "http://127.0.0.1:9",
+          https_proxy: "http://127.0.0.1:9",
+          NO_PROXY: "127.0.0.1,localhost",
+          no_proxy: "127.0.0.1,localhost",
+        }
+      : {}),
     ...opts.env,
   };
   const command = impl === "ts"
@@ -234,6 +243,7 @@ async function main() {
 
   tsMirror.proc.kill();
   rustMirror.proc.kill();
+  mkdirSync(join(ROOT, "artifacts"), { recursive: true });
   writeFileSync(join(ROOT, "artifacts/p8-bench.json"), JSON.stringify(out, null, 2) + "\n");
   console.log("artifacts/p8-bench.json written");
 }
