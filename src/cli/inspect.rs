@@ -1,7 +1,7 @@
 //! Offline observations never initialize a server or adopt a data directory.
 use crate::{
     config::{DataBackend, RuntimeConfig},
-    storage::{database, identity::path_token},
+    storage::{database, generation::extract_meta_path, identity::path_token},
     sync::source_guard,
 };
 use serde_json::{json, Value};
@@ -15,25 +15,25 @@ pub fn successful(checks: &[Value]) -> bool {
 }
 fn pointers(cfg: &RuntimeConfig) -> Vec<PathBuf> {
     let mut paths = vec![
-        cfg.database_dir.join("active"),
-        cfg.database_dir.join("previous"),
+        cfg.database_dir.join(database::ACTIVE),
+        cfg.database_dir.join(database::PREVIOUS),
         crate::storage::gamedata_pair_path_for_read(&cfg.gamedata_path, &cfg.levels_path),
-        cfg.gamedata_path.join("archives/extract_meta.json"),
-        cfg.levels_path.join("archives/extract_meta.json"),
-        cfg.images_path.join(".images_meta.json"),
+        extract_meta_path(&cfg.gamedata_path),
+        extract_meta_path(&cfg.levels_path),
+        crate::storage::images::meta_path(&cfg.images_path),
         cfg.storyjson_zip.clone(),
     ];
     paths.extend(
         source_guard::sync_roots(cfg)
             .iter()
-            .map(|p| p.join(".prts-data-source.json")),
+            .map(|p| p.join(crate::storage::source_guard::MARKER)),
     );
     if let Some(bundle) = &cfg.bundle_root {
         let b = crate::config::BundleRoots::of(bundle);
         paths.extend([
             crate::storage::gamedata_pair_path_for_read(&b.gamedata, &b.levels),
-            b.gamedata.join("archives/extract_meta.json"),
-            b.levels.join("archives/extract_meta.json"),
+            extract_meta_path(&b.gamedata),
+            extract_meta_path(&b.levels),
             b.excel_zip,
             b.levels_zip,
             b.storyjson_zip,
@@ -42,7 +42,7 @@ fn pointers(cfg: &RuntimeConfig) -> Vec<PathBuf> {
     paths
 }
 fn generations(cfg: &RuntimeConfig) -> Vec<Value> {
-    ["active","previous"].iter().map(|name|{
+    [database::ACTIVE, database::PREVIOUS].iter().map(|name| {
         let path=cfg.database_dir.join(name);
         match std::fs::read_to_string(&path){
             Ok(text)=>match database::ActiveDatabase::parse(&text){
@@ -58,6 +58,52 @@ pub fn data(cfg: &RuntimeConfig, full: bool) -> (Value, i32) {
     let watched = pointers(cfg);
     let before: Vec<_> = watched.iter().map(|p| path_token(p)).collect();
     let mut checks = Vec::new();
+    check_sources(cfg, full, &mut checks);
+    let generations = generations(cfg);
+    let (database_reports, database_available) =
+        inspect_databases(cfg, full, &generations, &mut checks);
+    // Reuse only the JSON path resolver, never SQLite admission (which may write a stamp).
+    let json_allowed = cfg.data_backend == DataBackend::Json || cfg.allow_json_fallback;
+    let view = crate::app::json::resolve_view(cfg);
+    let json_paths = json!({"excel":super::report::path_value(view.excel_root.as_deref()),"levels":super::report::path_value(view.levels_root.as_deref()),"story":super::report::path_value(view.story_zip.as_deref())});
+    let json_available = json_allowed
+        && (view.excel_root.is_some() || view.levels_root.is_some() || view.story_zip.is_some());
+    if full && json_allowed && !database_available {
+        verify_json(&view, &mut checks);
+    }
+    let backend = if database_available {
+        "sqlite"
+    } else if json_available {
+        "json"
+    } else {
+        "unavailable"
+    };
+    if backend == "unavailable" {
+        checks.push(check(
+            "data_availability",
+            if full { "error" } else { "warning" },
+            "无可用本地游戏数据；首次使用可能需要同步",
+            None,
+        ));
+    }
+    let image_root = inspect_images(cfg, full, &mut checks);
+    let after: Vec<_> = watched.iter().map(|p| path_token(p)).collect();
+    if before != after {
+        checks.push(check(
+            "snapshot",
+            "error",
+            "检查期间激活代次发生变化，请重试",
+            None,
+        ));
+    }
+    let ok = successful(&checks);
+    (
+        json!({"schema_version":1,"scope":"local","ok":ok,"verification":if full{"full"}else{"metadata_only"},"source":cfg.data_source.slug(),"preferred_backend":super::report::backend(cfg),"available_backend":backend,"allow_json_fallback":cfg.allow_json_fallback,"database_generations":generations,"database_candidates":database_reports,"json_paths":json_paths,"images_generation":super::report::path_value(image_root.as_deref()),"checks":checks}),
+        if ok { 0 } else { 1 },
+    )
+}
+
+fn check_sources(cfg: &RuntimeConfig, full: bool, checks: &mut Vec<Value>) {
     for root in source_guard::sync_roots(cfg) {
         if root.exists() {
             let result = source_guard::verify(&root, &cfg.data_source);
@@ -84,9 +130,16 @@ pub fn data(cfg: &RuntimeConfig, full: bool) -> (Value, i32) {
             ));
         }
     }
-    let generations = generations(cfg);
+}
+
+fn inspect_databases(
+    cfg: &RuntimeConfig,
+    full: bool,
+    generations: &[Value],
+    checks: &mut Vec<Value>,
+) -> (Vec<Value>, bool) {
     if cfg.data_backend == DataBackend::Sqlite && cfg.custom_database.is_none() {
-        for p in &generations {
+        for p in generations {
             if p["status"] == "invalid" || p["status"] == "unreadable" {
                 checks.push(check(
                     "database_pointer",
@@ -146,84 +199,68 @@ pub fn data(cfg: &RuntimeConfig, full: bool) -> (Value, i32) {
             database_reports.push(json!({"path":super::report::path_value(Some(&candidate.path)),"status":if ok{if full{"verified"}else{"present_unverified"}}else{"invalid"},"verified":ok&&full,"usable":usable}));
         }
     }
-    // Reuse only the JSON path resolver, never SQLite admission (which may write a stamp).
-    let json_allowed = cfg.data_backend == DataBackend::Json || cfg.allow_json_fallback;
-    let view = crate::app::json::resolve_view(cfg);
-    let json_paths = json!({"excel":super::report::path_value(view.excel_root.as_deref()),"levels":super::report::path_value(view.levels_root.as_deref()),"story":super::report::path_value(view.story_zip.as_deref())});
-    let json_available = json_allowed
-        && (view.excel_root.is_some() || view.levels_root.is_some() || view.story_zip.is_some());
-    if full && json_allowed && !database_available {
-        let excel = crate::sync::datasets::gamedata_excel();
-        let levels = crate::sync::datasets::gamedata_levels();
-        for (name, root, is_zip, tree_required, archive_required) in [
-            (
-                "excel",
-                view.excel_root.as_deref(),
-                view.excel_zip.is_some(),
-                excel
-                    .required_files
-                    .iter()
-                    .map(|p| {
-                        p.strip_prefix("zh_CN/gamedata/excel/")
-                            .unwrap_or(p)
-                            .to_owned()
-                    })
-                    .collect::<Vec<_>>(),
-                excel.required_files,
-            ),
-            (
-                "levels",
-                view.levels_root.as_deref(),
-                view.levels_zip.is_some(),
-                levels.required_files.clone(),
-                levels.required_files,
-            ),
-        ] {
-            let result = root.ok_or_else(|| "数据不可用".to_string()).and_then(|p| {
-                if is_zip || p.is_file() {
-                    crate::storage::inspection::json_archive(p, &archive_required)
-                } else {
-                    crate::storage::inspection::json_tree(p, &tree_required)
-                }
-            });
-            checks.push(check(
-                name,
-                if result.is_ok() { "ok" } else { "error" },
-                &result
-                    .map(|n| format!("已检查 {n} 个 JSON 文件"))
-                    .unwrap_or_else(|e| e),
-                root,
-            ));
-        }
-        let result = view
-            .story_zip
-            .as_deref()
-            .ok_or_else(|| "剧情数据不可用".to_string())
-            .and_then(crate::storage::inspection::story);
+    (database_reports, database_available)
+}
+
+fn verify_json(view: &crate::app::DataView, checks: &mut Vec<Value>) {
+    let excel = crate::sync::datasets::gamedata_excel();
+    let levels = crate::sync::datasets::gamedata_levels();
+    for (name, root, is_zip, tree_required, archive_required) in [
+        (
+            "excel",
+            view.excel_root.as_deref(),
+            view.excel_zip.is_some(),
+            excel
+                .required_files
+                .iter()
+                .map(|p| {
+                    p.strip_prefix("zh_CN/gamedata/excel/")
+                        .unwrap_or(p)
+                        .to_owned()
+                })
+                .collect::<Vec<_>>(),
+            excel.required_files,
+        ),
+        (
+            "levels",
+            view.levels_root.as_deref(),
+            view.levels_zip.is_some(),
+            levels.required_files.clone(),
+            levels.required_files,
+        ),
+    ] {
+        let result = root.ok_or_else(|| "数据不可用".to_string()).and_then(|p| {
+            if is_zip || p.is_file() {
+                crate::storage::inspection::json_archive(p, &archive_required)
+            } else {
+                crate::storage::inspection::json_tree(p, &tree_required)
+            }
+        });
         checks.push(check(
-            "story",
+            name,
             if result.is_ok() { "ok" } else { "error" },
             &result
-                .map(|n| format!("已检查 {n} 个剧情 JSON 条目"))
+                .map(|n| format!("已检查 {n} 个 JSON 文件"))
                 .unwrap_or_else(|e| e),
-            view.story_zip.as_deref(),
+            root,
         ));
     }
-    let backend = if database_available {
-        "sqlite"
-    } else if json_available {
-        "json"
-    } else {
-        "unavailable"
-    };
-    if backend == "unavailable" {
-        checks.push(check(
-            "data_availability",
-            if full { "error" } else { "warning" },
-            "无可用本地游戏数据；首次使用可能需要同步",
-            None,
-        ));
-    }
+    let result = view
+        .story_zip
+        .as_deref()
+        .ok_or_else(|| "剧情数据不可用".to_string())
+        .and_then(crate::storage::inspection::story);
+    checks.push(check(
+        "story",
+        if result.is_ok() { "ok" } else { "error" },
+        &result
+            .map(|n| format!("已检查 {n} 个剧情 JSON 条目"))
+            .unwrap_or_else(|e| e),
+        view.story_zip.as_deref(),
+    ));
+}
+
+fn inspect_images(cfg: &RuntimeConfig, full: bool, checks: &mut Vec<Value>) -> Option<PathBuf> {
     let image_root = if cfg.images_enabled && cfg.local_image {
         crate::sync::images_meta::active_generation(&cfg.images_path)
     } else {
@@ -240,20 +277,7 @@ pub fn data(cfg: &RuntimeConfig, full: bool) -> (Value, i32) {
             Some(&cfg.images_path),
         ));
     }
-    let after: Vec<_> = watched.iter().map(|p| path_token(p)).collect();
-    if before != after {
-        checks.push(check(
-            "snapshot",
-            "error",
-            "检查期间激活代次发生变化，请重试",
-            None,
-        ));
-    }
-    let ok = successful(&checks);
-    (
-        json!({"schema_version":1,"scope":"local","ok":ok,"verification":if full{"full"}else{"metadata_only"},"source":cfg.data_source.slug(),"preferred_backend":super::report::backend(cfg),"available_backend":backend,"allow_json_fallback":cfg.allow_json_fallback,"database_generations":generations,"database_candidates":database_reports,"json_paths":json_paths,"images_generation":super::report::path_value(image_root.as_deref()),"checks":checks}),
-        if ok { 0 } else { 1 },
-    )
+    image_root
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -334,52 +358,82 @@ pub fn local_doctor(cfg: &RuntimeConfig) -> Value {
         "配置已解析；当前检查不代表运行中实例",
         None,
     ));
+    let release_signature = super::report::signature_summary(cfg);
+    checks.push(release_signature_check(cfg));
     for root in source_guard::sync_roots(cfg) {
-        let ancestor = root.ancestors().find(|p| p.exists());
-        match ancestor.and_then(|p| std::fs::metadata(p).ok()) {
-            Some(meta) if !meta.is_dir() => checks.push(check(
-                "sync_directory",
-                "error",
-                "同步路径或祖先不是目录",
-                Some(&root),
-            )),
-            #[cfg(unix)]
-            Some(meta) if meta.permissions().readonly() => {
-                checks.push(check(
-                    "sync_permissions",
-                    "error",
-                    "目录权限位不允许写入",
-                    Some(&root),
-                ));
-                let recommended = recommended_disk_bytes(cfg, &root);
-                let available = ancestor.and_then(crate::diagnostics::available_disk_bytes);
-                let (entry, disk_check) =
-                    evaluate_disk_space(&root, ancestor, available, recommended);
-                disk_space.push(entry);
-                checks.push(disk_check);
-            }
-            Some(_) => {
-                checks.push(check(
-                    "sync_permissions",
-                    "unknown",
-                    "未执行写入探测；实际可写性由运行身份与 ACL 决定",
-                    Some(&root),
-                ));
-                let recommended = recommended_disk_bytes(cfg, &root);
-                let available = ancestor.and_then(crate::diagnostics::available_disk_bytes);
-                let (entry, disk_check) =
-                    evaluate_disk_space(&root, ancestor, available, recommended);
-                disk_space.push(entry);
-                checks.push(disk_check);
-            }
-            None => checks.push(check(
-                "sync_directory",
-                "error",
-                "无法读取同步目录或其祖先",
-                Some(&root),
-            )),
+        if let Some(entry) = inspect_sync_directory(cfg, &root, &mut checks) {
+            disk_space.push(entry);
         }
     }
+    check_custom_paths(cfg, &data, &mut checks);
+    json!({"schema_version":1,"scope":"local","ok":successful(&checks),"release_signature":release_signature,"checks":checks,"disk_space":disk_space,"data":data})
+}
+
+fn release_signature_check(cfg: &RuntimeConfig) -> Value {
+    use crate::sync::signature::{KeyStatus, SignaturePolicy};
+    let message = match &cfg.signature_policy {
+        SignaturePolicy::Required(keyring) if cfg.data_source.is_default() => {
+            let active = keyring
+                .keys()
+                .iter()
+                .filter(|k| k.status == KeyStatus::Active)
+                .count();
+            format!("默认源已强制启用发布签名校验（内置官方钥匙串，{active} 把活跃公钥）")
+        }
+        SignaturePolicy::Required(keyring) => {
+            let key_id = keyring
+                .keys()
+                .first()
+                .map(|k| k.key_id.as_str())
+                .unwrap_or("unknown");
+            format!("自定义源已启用强制发布签名校验（PRTS_DATA_SOURCE_PUBKEY keyId={key_id}）")
+        }
+        SignaturePolicy::DisabledCustomSource => {
+            "自定义源未配置 PRTS_DATA_SOURCE_PUBKEY；发布签名未启用，仅执行 TLS 与 SHA-256 校验"
+                .into()
+        }
+    };
+    check("release_signature", "ok", &message, None)
+}
+
+fn inspect_sync_directory(
+    cfg: &RuntimeConfig,
+    root: &Path,
+    checks: &mut Vec<Value>,
+) -> Option<Value> {
+    let ancestor = root.ancestors().find(|p| p.exists());
+    let Some(meta) = ancestor.and_then(|p| std::fs::metadata(p).ok()) else {
+        checks.push(check(
+            "sync_directory",
+            "error",
+            "无法读取同步目录或其祖先",
+            Some(root),
+        ));
+        return None;
+    };
+    if !meta.is_dir() {
+        checks.push(check(
+            "sync_directory",
+            "error",
+            "同步路径或祖先不是目录",
+            Some(root),
+        ));
+        return None;
+    }
+    let (status, message) = if cfg!(unix) && meta.permissions().readonly() {
+        ("error", "目录权限位不允许写入")
+    } else {
+        ("unknown", "未执行写入探测；实际可写性由运行身份与 ACL 决定")
+    };
+    checks.push(check("sync_permissions", status, message, Some(root)));
+    let available = ancestor.and_then(crate::diagnostics::available_disk_bytes);
+    let (entry, disk_check) =
+        evaluate_disk_space(root, ancestor, available, recommended_disk_bytes(cfg, root));
+    checks.push(disk_check);
+    Some(entry)
+}
+
+fn check_custom_paths(cfg: &RuntimeConfig, data: &Value, checks: &mut Vec<Value>) {
     if let Some(path) = &cfg.custom_database {
         if !path.is_file() {
             checks.push(check(
@@ -424,7 +478,6 @@ pub fn local_doctor(cfg: &RuntimeConfig) -> Value {
             Some(path),
         ));
     }
-    json!({"schema_version":1,"scope":"local","ok":successful(&checks),"checks":checks,"disk_space":disk_space,"data":data})
 }
 
 #[cfg(test)]

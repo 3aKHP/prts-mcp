@@ -1,8 +1,37 @@
 //! Stable management output; no Debug serialization of runtime secrets.
 use super::settings::{environment_value, runtime_environment_value};
 use crate::config::{DataBackend, RuntimeConfig};
+use crate::sync::signature::{KeyStatus, SignaturePolicy};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
+
+/// Structured release signature verification status shared by `config show` and `doctor`.
+pub fn signature_summary(cfg: &RuntimeConfig) -> Value {
+    match &cfg.signature_policy {
+        SignaturePolicy::Required(keyring) => {
+            let key_ids: Vec<&str> = keyring
+                .keys()
+                .iter()
+                .filter(|k| k.status == KeyStatus::Active)
+                .map(|k| k.key_id.as_str())
+                .collect();
+            json!({
+                "mode": if cfg.data_source.is_default() {
+                    "official_required"
+                } else {
+                    "custom_required"
+                },
+                "enforced": true,
+                "key_ids": key_ids,
+            })
+        }
+        SignaturePolicy::DisabledCustomSource => json!({
+            "mode": "custom_disabled",
+            "enforced": false,
+            "key_ids": [],
+        }),
+    }
+}
 
 /// JSON paths are display strings; native paths used for I/O stay lossless.
 pub fn path_value(path: Option<&Path>) -> Value {
@@ -35,6 +64,7 @@ pub fn configuration(
         "game_sync_enabled":match cfg.data_backend{DataBackend::Sqlite=>cfg.custom_database.is_none(),DataBackend::Json=>!cfg.is_custom_gamedata},
         "story_sync_enabled":cfg.data_backend==DataBackend::Json&&cfg.story_sync_enabled,
         "image_sync_enabled":cfg.images_enabled&&cfg.local_image,
+        "release_signature":signature_summary(cfg),
         "bundle_root":path_value(cfg.bundle_root.as_deref()),
     }})
 }
@@ -79,11 +109,13 @@ fn effective(c: &RuntimeConfig, transport: &str, key: &str) -> Value {
         "STORYJSON_PATH" => path_value(Some(&c.storyjson_zip)),
         "PRTS_IMAGE_DIR" => path_value(Some(&c.images_path)),
         "PRTS_DATA_SOURCE_REPO" => json!(c.data_source.slug()),
+        "PRTS_DATA_SOURCE_PUBKEY" => json!(c.data_source_pubkey),
         "GITHUB_TOKEN" => json!(c.github_token.as_ref().map(|_| "[redacted]")),
         "PRTS_DEBUG_TOKEN" => json!(c.debug_token.as_ref().map(|_| "[redacted]")),
         "GITHUB_MIRRORS" => json!(c
             .github_mirrors
             .iter()
+            .filter(|mirror| super::sync::supported_mirror(mirror))
             .map(|_| "[redacted]")
             .collect::<Vec<_>>()),
         "PRTS_AUTO_SYNC_INTERVAL_SECONDS" => json!(c.auto_sync_interval_ms / 1000),
@@ -99,6 +131,15 @@ fn effective(c: &RuntimeConfig, transport: &str, key: &str) -> Value {
 }
 fn explanation(c: &RuntimeConfig, key: &str) -> &'static str {
     match key {
+        "PRTS_DATA_SOURCE_PUBKEY" => match &c.signature_policy {
+            SignaturePolicy::Required(_) if c.data_source.is_default() => {
+                "默认源强制使用内置官方钥匙串验签"
+            }
+            SignaturePolicy::Required(_) => "自定义源已启用强制发布签名校验",
+            SignaturePolicy::DisabledCustomSource => {
+                "自定义源未配置签名公钥；发布签名未启用，仅执行 TLS 与 SHA-256 校验"
+            }
+        },
         "GAMEDATA_PATH" if c.is_custom_gamedata => "显式 JSON 路径；JSON 游戏表与关卡自动同步关闭",
         "STORYJSON_PATH" if !c.story_sync_enabled => "显式剧情路径；JSON 剧情自动同步关闭",
         "PRTS_DATA_DB" if c.custom_database.is_some() => "只读数据库；游戏数据自动同步关闭",

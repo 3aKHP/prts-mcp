@@ -5,10 +5,16 @@
 //! not exist here — dynamic generation-pointer resolution lives in
 //! `app::DataState`, and `config` stays free of downstream imports.
 
+use self::sync::{parse_mirrors, resolve_auto_sync_interval_ms, GitHubToken};
+use crate::contracts::output::{parse_channel, OutputChannel};
 use std::path::{Path, PathBuf};
 
 pub mod data_source;
 pub mod network;
+pub(crate) mod report;
+pub(crate) mod schema;
+pub mod settings;
+pub mod sync;
 pub use data_source::DataSource;
 
 pub const DEFAULT_MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -20,10 +26,6 @@ pub fn parse_max_image_bytes(raw: &str) -> Result<usize, String> {
         .filter(|n| *n > 0 && raw.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(|| "PRTS_MAX_IMAGE_BYTES must be a positive integer byte count".into())
 }
-
-use crate::sync::scheduler::resolve_auto_sync_interval_ms;
-use crate::sync::transport::{parse_mirrors, GitHubToken};
-use crate::tools::output::OutputChannel;
 
 /// Files whose presence marks an excel dataset "complete" (config.ts
 /// REQUIRED_OPERATOR_FILES). Existence only — content checks belong to readers.
@@ -86,6 +88,10 @@ pub struct RuntimeConfig {
     pub control_endpoint: Option<PathBuf>,
     pub instance_name: String,
     pub data_source: DataSource,
+    /// Optional custom data source public key (`PRTS_DATA_SOURCE_PUBKEY`).
+    pub data_source_pubkey: Option<String>,
+    /// Effective detached release signature verification policy.
+    pub signature_policy: crate::sync::signature::SignaturePolicy,
     pub data_backend: DataBackend,
     /// Default preference may serve JSON until a validated database is ready.
     pub allow_json_fallback: bool,
@@ -195,16 +201,18 @@ pub fn resolve_bundle_root() -> Option<PathBuf> {
 /// — ASCII digits only; `0x10`, `1_000`, and fullwidth digits are rejected
 /// like the TS regex (which deliberately avoids `\d` for parity reasons).
 fn parse_session_idle_timeout(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim();
+    parse_decimal(raw.trim()).filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn parse_decimal(trimmed: &str) -> Option<f64> {
     let bytes = trimmed.as_bytes();
-    let decimal = |b: u8| b.is_ascii_digit();
     let mut i = 0;
     if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
         i += 1;
     }
     let int_digits = {
         let start = i;
-        while i < bytes.len() && decimal(bytes[i]) {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
         i - start
@@ -213,7 +221,7 @@ fn parse_session_idle_timeout(raw: &str) -> Option<f64> {
     if i < bytes.len() && bytes[i] == b'.' {
         i += 1;
         let start = i;
-        while i < bytes.len() && decimal(bytes[i]) {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
         frac_digits = i - start;
@@ -227,7 +235,7 @@ fn parse_session_idle_timeout(raw: &str) -> Option<f64> {
             i += 1;
         }
         let start = i;
-        while i < bytes.len() && decimal(bytes[i]) {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
         if i - start == 0 {
@@ -237,10 +245,7 @@ fn parse_session_idle_timeout(raw: &str) -> Option<f64> {
     if i != bytes.len() {
         return None;
     }
-    match trimmed.parse::<f64>() {
-        Ok(v) if v.is_finite() && v > 0.0 => Some(v),
-        _ => None,
-    }
+    trimmed.parse().ok()
 }
 
 pub fn files_complete(excel: &Path) -> bool {
@@ -325,6 +330,22 @@ pub(crate) fn environment_string(key: &str, value: std::ffi::OsString) -> Option
 }
 
 impl RuntimeConfig {
+    /// Management validation rejects the whole candidate. Legacy startup
+    /// keeps its warn-and-skip policy for individual unsupported mirrors.
+    pub(crate) fn validate_management(&self) -> Result<(), String> {
+        if !schema::valid_name(&self.instance_name) {
+            return Err("配置值无效: PRTS_INSTANCE_NAME".into());
+        }
+        if self
+            .control_endpoint
+            .as_deref()
+            .is_some_and(|path| !schema::valid_endpoint(path))
+        {
+            return Err("配置值无效: PRTS_CONTROL_ENDPOINT".into());
+        }
+        sync::validate_mirrors(&self.github_mirrors)
+    }
+
     pub fn from_env() -> Self {
         let mut config = Self::try_from_lookup_with_home(
             |name| environment_string(name, std::env::var_os(name)?),
@@ -359,6 +380,13 @@ impl RuntimeConfig {
         home: Option<&Path>,
     ) -> Result<Self, String> {
         let data_source = DataSource::parse(lookup("PRTS_DATA_SOURCE_REPO").as_deref())?;
+        let data_source_pubkey = lookup("PRTS_DATA_SOURCE_PUBKEY")
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty());
+        let signature_policy = crate::sync::signature::SignaturePolicy::resolve(
+            data_source.is_default(),
+            data_source_pubkey.as_deref(),
+        )?;
         let is_custom_gamedata = lookup("GAMEDATA_PATH").is_some();
         let gamedata_path = lookup("GAMEDATA_PATH")
             .map(PathBuf::from)
@@ -434,6 +462,8 @@ impl RuntimeConfig {
                 .map(PathBuf::from),
             instance_name: lookup("PRTS_INSTANCE_NAME").unwrap_or_else(|| "main".into()),
             data_source,
+            data_source_pubkey,
+            signature_policy,
             validation_mode: ValidationMode::parse(lookup("PRTS_VALIDATION_MODE").as_deref())?,
             data_backend,
             allow_json_fallback,
@@ -466,9 +496,7 @@ impl RuntimeConfig {
                 None => Some(86_400_000.0),
                 Some(raw) => parse_session_idle_timeout(&raw),
             },
-            output_channel: crate::tools::output::parse_channel(
-                lookup("PRTS_OUTPUT_CHANNEL").as_deref(),
-            ),
+            output_channel: parse_channel(lookup("PRTS_OUTPUT_CHANNEL").as_deref()),
             host: lookup("HOST").unwrap_or_else(|| "0.0.0.0".to_string()),
             port_raw: lookup("PORT"),
             debug_token: lookup("PRTS_DEBUG_TOKEN").filter(|t| !t.is_empty()),
@@ -533,49 +561,7 @@ pub fn js_parse_number(raw: &str) -> f64 {
         "-infinity" => return f64::NEG_INFINITY,
         _ => {}
     }
-    // Decimal + exponent; reject strings JS rejects (trailing garbage,
-    // hex-float spellings, underscores).
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    let int_digits = {
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        i - start
-    };
-    let mut frac_digits = 0;
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        frac_digits = i - start;
-    }
-    if int_digits == 0 && frac_digits == 0 {
-        return f64::NAN;
-    }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-            i += 1;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i - start == 0 {
-            return f64::NAN;
-        }
-    }
-    if i != bytes.len() {
-        return f64::NAN;
-    }
-    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+    parse_decimal(trimmed).unwrap_or(f64::NAN)
 }
 
 /// Bun's listen() interpretation of `Number(PORT)` output, pinned by the

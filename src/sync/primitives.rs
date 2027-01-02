@@ -2,12 +2,25 @@
 //! plus the ISO-8601 helpers the cache freshness check needs.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use super::types::SyncError;
+
+/// Serialize pre-resolved activation paths with forward slashes, using "." for the root.
+pub(super) fn relative_path(from: &Path, to: &Path) -> String {
+    if let Ok(rel) = to.strip_prefix(from) {
+        let text = rel.to_string_lossy().replace('\\', "/");
+        if text.is_empty() {
+            return ".".to_string();
+        }
+        return text;
+    }
+    to.to_string_lossy().replace('\\', "/")
+}
 
 fn uuid_nodash() -> String {
     uuid::Uuid::new_v4().simple().to_string()
@@ -27,12 +40,18 @@ pub fn atomic_write_json(path: &Path, data: &Value) -> Result<(), SyncError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(
-        &tmp,
-        serde_json::to_string_pretty(data).map_err(|e| SyncError::Message(e.to_string()))?,
-    )?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(data).map_err(|e| SyncError::message(e.to_string()))?;
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(SyncError::Io)
 }
 
 /// Delete non-kept entries older than the retention window (best-effort).
@@ -196,6 +215,33 @@ pub fn random_suffix() -> String {
     uuid_nodash()
 }
 
+/// RAII cleanup guard for an unrenamed temporary file so future cancellation
+/// at any `.await` point (including async metadata staging) never leaks large
+/// downloaded archives on disk.
+pub(super) struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp file guard still armed")
+    }
+
+    pub(super) fn disarm(&mut self) -> PathBuf {
+        self.0.take().expect("temp file guard already disarmed")
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +262,20 @@ mod tests {
         assert_eq!(parse_iso_ms("not a date"), None);
         assert_eq!(parse_iso_ms("2026-13-01T00:00:00Z"), None);
         assert_eq!(parse_iso_ms(""), None);
+    }
+
+    #[test]
+    fn atomic_write_json_removes_temp_after_rename_failure() {
+        let dir = std::env::temp_dir().join(format!("prts-atomic-{}", uuid_nodash()));
+        let path = dir.join("meta.json");
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(matches!(
+            atomic_write_json(&path, &Value::Null),
+            Err(SyncError::Io(_))
+        ));
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

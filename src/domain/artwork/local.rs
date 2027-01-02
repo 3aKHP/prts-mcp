@@ -7,12 +7,15 @@ use serde_json::{json, Map, Value};
 use super::format::{
     artwork_list_item, build_artwork_label, normalized_artwork_form_name, render_list, CharSkins,
 };
-use crate::app::DataView;
 use crate::config::RuntimeConfig;
+use crate::contracts::images::{
+    parse_index, ArtworkEntry, ImagesIndex, VariantMeta, VARIANT_ORDER,
+};
 use crate::domain::operator;
+use crate::domain::view::DataView;
+use crate::storage::images::{active_generation, contained_path, generation_index, verify_variant};
 use crate::storage::projection::Projection;
 use crate::storage::JsonStore;
-use crate::sync::images_meta::{active_generation, parse_index, ImagesIndex, VARIANT_ORDER};
 
 /// Forms that deliberately share the base character's display name.
 pub const ARTWORK_FORM_CHAR_IDS: [(&str, &str); 2] = [
@@ -116,7 +119,7 @@ pub fn get_char_skins(view: &DataView) -> std::sync::Arc<CharSkins> {
 fn verified_generation(config: &RuntimeConfig) -> Result<Option<PathBuf>, String> {
     let root = &config.images_path;
     let verify = || {
-        crate::sync::source_guard::verify(root, &config.data_source).map_err(|error| {
+        crate::storage::source_guard::verify(root, &config.data_source).map_err(|error| {
             crate::log_warn(&error);
             "本地立绘数据源与配置不一致，请使用独立数据目录。".to_string()
         })
@@ -131,20 +134,18 @@ fn verified_generation(config: &RuntimeConfig) -> Result<Option<PathBuf>, String
     Ok(contained_path(root, &generation))
 }
 
-fn contained_path(root: &Path, path: &Path) -> Option<PathBuf> {
-    let root = root.canonicalize().ok()?;
-    let path = path.canonicalize().ok()?;
-    path.starts_with(root).then_some(path)
+fn load_index(gen_dir: &Path) -> Result<ImagesIndex, String> {
+    match generation_index(gen_dir) {
+        Ok(value) => parse_index(&value).ok_or_else(data_not_ready_message),
+        Err(error) if error.contains("exceeds 64 MiB") => Err(
+            "本地立绘索引超过本地固定上限（64 MiB），无法读取。请检查自定义数据源或切换合规立绘源后重新同步（prtsctl data sync --target images）。"
+                .to_owned(),
+        ),
+        Err(_) => Err(data_not_ready_message()),
+    }
 }
 
-fn load_index(gen_dir: &Path) -> Option<ImagesIndex> {
-    let index = contained_path(gen_dir, &gen_dir.join("index.json"))?;
-    let raw = std::fs::read_to_string(index).ok()?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
-    parse_index(&value)
-}
-
-fn available_variants(entry: &crate::sync::images_meta::ArtworkEntry) -> Vec<&str> {
+fn available_variants(entry: &ArtworkEntry) -> Vec<&str> {
     let mut out = Vec::new();
     for v in VARIANT_ORDER {
         if entry.variants.contains_key(v) {
@@ -169,6 +170,8 @@ pub enum ArtworkOutcome {
         image_b64: String,
         mime: String,
     },
+    /// Cancelled cooperatively before completion.
+    Cancelled(String),
     /// String message (text-only result).
     Message(String),
 }
@@ -194,11 +197,18 @@ pub fn list_artworks_local(
     let Some(gen_dir) = gen_dir.as_deref() else {
         return ArtworkOutcome::Message(data_not_ready_message());
     };
-    let Some(index) = load_index(gen_dir) else {
-        return ArtworkOutcome::Message(data_not_ready_message());
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
+    let index = match load_index(gen_dir) {
+        Ok(index) => index,
+        Err(message) => return ArtworkOutcome::Message(message),
     };
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
 
-    let mut matched: Vec<(&String, &crate::sync::images_meta::ArtworkEntry)> = index
+    let mut matched: Vec<(&String, &ArtworkEntry)> = index
         .artworks
         .iter()
         .filter(|(sid, _)| char_id_of(sid) == char_id)
@@ -237,6 +247,7 @@ pub fn list_artworks_local(
         })
         .collect();
 
+    let markdown = render_list(operator_name, &artworks);
     let total = artworks.len();
     let data = json!({
         "operator_name": operator_name,
@@ -244,10 +255,6 @@ pub fn list_artworks_local(
         "total": total,
         "artworks": artworks,
     });
-    let markdown = render_list(
-        operator_name,
-        &data["artworks"].as_array().cloned().unwrap_or_default(),
-    );
     ArtworkOutcome::Structured {
         data,
         markdown,
@@ -257,14 +264,12 @@ pub fn list_artworks_local(
     }
 }
 
-/// Read the PNG under the generation dir with the realpath containment
-/// guard: both paths canonicalized, the relative check on the resolved
-/// paths, and the read operating on the verified path.
-fn read_contained_png(gen_dir: &Path, rel_file: &str) -> Result<Vec<u8>, String> {
-    let contained = contained_path(gen_dir, &gen_dir.join(rel_file))
-        .filter(|path| path.is_file())
-        .ok_or_else(|| format!("图片文件缺失：{rel_file}。同步可能不完整，请稍后重试。"))?;
-    std::fs::read(&contained).map_err(|err| format!("读取图片文件失败：{err}"))
+/// Bound the read even if the file grows, then authenticate the same
+/// bytes that will be encoded into the response.
+fn read_contained_png(gen_dir: &Path, variant: &VariantMeta) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    verify_variant(gen_dir, variant, &mut bytes)?;
+    Ok(bytes)
 }
 
 pub fn get_artwork_local(
@@ -282,9 +287,16 @@ pub fn get_artwork_local(
     let Some(gen_dir) = gen_dir.as_deref() else {
         return ArtworkOutcome::Message(data_not_ready_message());
     };
-    let Some(index) = load_index(gen_dir) else {
-        return ArtworkOutcome::Message(data_not_ready_message());
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
+    let index = match load_index(gen_dir) {
+        Ok(index) => index,
+        Err(message) => return ArtworkOutcome::Message(message),
     };
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
 
     let Some(entry) = index.artworks.get(artwork_id) else {
         return ArtworkOutcome::Message(format!(
@@ -316,12 +328,42 @@ pub fn get_artwork_local(
             "artwork_id「{artwork_id}」不提供「{chosen}」变体（可用：{available}）。"
         ));
     };
-    let image_bytes = match read_contained_png(gen_dir, &variant_meta.file) {
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
+    let image_bytes = match read_contained_png(gen_dir, variant_meta) {
         Ok(bytes) => bytes,
-        Err(message) => return ArtworkOutcome::Message(message),
+        Err(_) => {
+            if chosen == "original"
+                && variant_meta.bytes > crate::storage::images::MAX_ARTWORK_PNG_BYTES as f64
+            {
+                return ArtworkOutcome::Message(
+                    "该原图变体声明大小超过本地固定上限（32 MiB），无法通过本地同步或读取提供。请改用 large / preview 变体。"
+                        .to_owned(),
+                );
+            }
+            if chosen == "original"
+                && !config.original_image
+                && contained_path(gen_dir, &gen_dir.join(&variant_meta.file)).is_none()
+            {
+                return ArtworkOutcome::Message(
+                    "本地原图未启用（ORIGINAL_IMAGE=false），该变体未同步。请启用 ORIGINAL_IMAGE=true 并运行 prtsctl data sync --target images，或改用 large / preview 变体。"
+                        .to_owned(),
+                );
+            }
+            return ArtworkOutcome::Message(
+                "本地立绘文件缺失或校验失败。请重新同步立绘数据后重试。".to_owned(),
+            );
+        }
     };
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
 
     let image_base64 = super::base64_encode(&image_bytes);
+    if let Err(error) = crate::text::cancellation::check() {
+        return ArtworkOutcome::Cancelled(error);
+    }
     let char_skins = get_char_skins(view);
     let label = build_artwork_label(artwork_id, &char_skins);
     let markdown = format!(
@@ -357,6 +399,8 @@ fn format_number(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contracts::images::INDEX_FILE;
+    use crate::storage::images::{MAX_ARTWORK_PNG_BYTES, PNG_SIGNATURE};
 
     #[test]
     fn char_id_shapes() {
@@ -377,29 +421,94 @@ mod tests {
         assert!(!config.images_path.exists());
     }
 
+    fn variant(name: &str, bytes: &[u8]) -> VariantMeta {
+        VariantMeta {
+            file: name.into(),
+            width: 1.0,
+            height: 1.0,
+            bytes: bytes.len() as f64,
+            sha256: crate::storage::digest::hash_bytes(bytes),
+        }
+    }
+
+    #[test]
+    fn png_checks_magic_size_limit_and_same_size_corruption() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a.png");
+        let png = [PNG_SIGNATURE.as_slice(), b"test"].concat();
+        std::fs::write(&path, &png).unwrap();
+        let mut meta = variant("a.png", &png);
+        assert_eq!(read_contained_png(&dir, &meta).unwrap(), png);
+        meta.bytes += 1.0;
+        assert!(read_contained_png(&dir, &meta).is_err());
+        meta.bytes -= 1.0;
+        std::fs::write(&path, [PNG_SIGNATURE.as_slice(), b"edit"].concat()).unwrap();
+        assert!(read_contained_png(&dir, &meta).is_err());
+        std::fs::write(&path, b"wrong magic").unwrap();
+        assert!(read_contained_png(&dir, &variant("a.png", b"wrong magic")).is_err());
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_ARTWORK_PNG_BYTES + 1)
+            .unwrap();
+        meta.bytes = (MAX_ARTWORK_PNG_BYTES + 1) as f64;
+        assert!(read_contained_png(&dir, &meta).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_local_png_returns_chinese_recovery_message() {
+        let mut config = RuntimeConfig::from_lookup(|_| None);
+        config.images_path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let generation = config.images_path.join("active");
+        std::fs::create_dir_all(&generation).unwrap();
+        std::fs::write(
+            config.images_path.join(".images_meta.json"),
+            r#"{"generation_root":"active"}"#,
+        )
+        .unwrap();
+        let id = "char_1001_amiya2#1";
+        let valid = [PNG_SIGNATURE.as_slice(), b"good"].concat();
+        let index = json!({
+            "schemaVersion":"akdp-images/v1",
+            "artworks":{(id):{"large":{"file":"a.png","w":1,"h":1,"bytes":valid.len(),
+                "sha256":crate::storage::digest::hash_bytes(&valid)}}}
+        });
+        std::fs::write(generation.join(INDEX_FILE), index.to_string()).unwrap();
+        for bytes in [
+            b"wrong header".to_vec(),
+            [PNG_SIGNATURE.as_slice(), b"edit"].concat(),
+            valid[..4].to_vec(),
+        ] {
+            std::fs::write(generation.join("a.png"), bytes).unwrap();
+            let ArtworkOutcome::Message(message) =
+                get_artwork_local(&DataView::unavailable(), "阿米娅(近卫)", id, None, &config)
+            else {
+                panic!("corrupt local image must return a message");
+            };
+            assert_eq!(
+                message,
+                "本地立绘文件缺失或校验失败。请重新同步立绘数据后重试。"
+            );
+        }
+        std::fs::remove_dir_all(config.images_path).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn path_containment_rejects_escape() {
-        let dir = std::env::temp_dir().join("prts-artwork-contain-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("chararts")).unwrap();
-        std::fs::write(dir.join("chararts/ok.png"), b"png").unwrap();
-        // A symlink escaping the generation dir must not be followed into a
-        // read.
-        let outside = std::env::temp_dir().join("prts-artwork-outside-secret.png");
-        std::fs::write(&outside, b"secret").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, dir.join("chararts/evil.png")).unwrap();
-
-        assert_eq!(read_contained_png(&dir, "chararts/ok.png").unwrap(), b"png");
-        assert!(read_contained_png(&dir, "chararts/missing.png").is_err());
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside, dir.join("index.json")).unwrap();
-            assert!(contained_path(&dir, &dir.join("index.json")).is_none());
-            let err = read_contained_png(&dir, "chararts/evil.png").unwrap_err();
-            assert!(err.starts_with("图片文件缺失"), "{err}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_file(&outside);
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let generation = dir.join("generation");
+        std::fs::create_dir_all(&generation).unwrap();
+        std::fs::write(dir.join("a.png"), PNG_SIGNATURE).unwrap();
+        std::os::unix::fs::symlink(&dir, generation.join("outside")).unwrap();
+        let err =
+            read_contained_png(&generation, &variant("outside/a.png", PNG_SIGNATURE)).unwrap_err();
+        assert!(err.starts_with("图片文件缺失"), "{err}");
+        std::fs::write(dir.join(INDEX_FILE), r#"{"schemaVersion":"akdp-images/v1","baselineVersion":"a","currentVersion":"a","shards":{},"artworks":{}}"#).unwrap();
+        assert!(load_index(&dir).is_ok());
+        std::os::unix::fs::symlink(dir.join(INDEX_FILE), generation.join(INDEX_FILE)).unwrap();
+        assert!(load_index(&generation).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

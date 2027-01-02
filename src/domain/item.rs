@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
-use crate::app::DataView;
 use crate::domain::messages;
+use crate::domain::view::DataView;
 use crate::storage::JsonStore;
 use crate::text::js_compat::compare_ids;
 
@@ -297,7 +297,7 @@ pub fn render_items_listing(data: &Value) -> String {
         None => format!("# 物品列表（共 {total} 个）"),
     };
     let mut lines = vec![title];
-    for item in data["items"].as_array().cloned().unwrap_or_default() {
+    for item in data["items"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         let mut line = format!(
             "- **{}** [{}/{}] {}（id: {}）",
             item["name"].as_str().unwrap_or(""),
@@ -359,7 +359,7 @@ pub fn build_item_info(view: &DataView, excel_path: &Path, name: &str) -> Result
         "obtain_approach": non_empty_str(&info, "obtainApproach"),
         "description": non_empty_str(&info, "description"),
         "usage": non_empty_str(&info, "usage"),
-        "stage_drop_list": info.get("stageDropList").and_then(Value::as_array).cloned().unwrap_or_default(),
+        "stage_drop_list": info.get("stageDropList").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]),
         "building_product_list": info.get("buildingProductList").filter(|v| !v.is_null()).cloned().unwrap_or(Value::Null),
         "shop_relate_list": info.get("shopRelateInfoList").filter(|v| !v.is_null()).cloned().unwrap_or(Value::Null),
         "voucher_relate_list": info.get("voucherRelateList").filter(|v| !v.is_null()).cloned().unwrap_or(Value::Null),
@@ -611,7 +611,7 @@ fn item_search_entry(info: &Value, item_id: &str) -> Value {
 
 pub fn render_item_search(data: &Value) -> String {
     let pattern = data["pattern"].as_str().unwrap_or("");
-    let results = data["results"].as_array().cloned().unwrap_or_default();
+    let results = data["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if results.is_empty() {
         return format!("未找到匹配 '{pattern}' 的物品。");
     }
@@ -619,7 +619,7 @@ pub fn render_item_search(data: &Value) -> String {
         "# 搜索结果：{pattern}（共 {} 个）",
         data["total"].as_i64().unwrap_or(0)
     )];
-    for item in &results {
+    for item in results {
         lines.push(format!(
             "\n## {} [{}/{}] {}（id: {}）",
             item["name"].as_str().unwrap_or(""),

@@ -6,6 +6,30 @@
 
 2.8.1 基线时的原始分语言更新日志可在 [`ts/v2.8.1` tag](https://github.com/3aKHP/prts-mcp/tree/ts/v2.8.1) 查看（[Python](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/python/CHANGELOG.md) · [TypeScript](https://github.com/3aKHP/prts-mcp/blob/ts/v2.8.1/ts/CHANGELOG.md)），1.7.1 与 1.7.2 的维护记录来自已发布的 [`python/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/python/v1.7.2/python/CHANGELOG.md) 与 [`ts/v1.7.2`](https://github.com/3aKHP/prts-mcp/blob/ts/v1.7.2/ts/CHANGELOG.md) 标签。
 
+## [3.4.0] - 2027-01-02
+
+**架构加固、跨仓发布签名与 v2 立绘探针停用**：在默认 AKDP 数据源上启用 fail-closed 分离发布签名校验（`manifest.json.sig` 与 `index.json.sig`，Minisign 预哈希 `ED`，`ADR-0031`）并内置双钥官方钥匙串，为自定义源新增可选 `PRTS_DATA_SOURCE_PUBKEY` 验签及 CLI 策略状态展示，停用 `images2-*` 自动发现探针（`ADR-0032`），并同步交付 `src/contracts/` 模块解耦、带 30 秒超时的有界阻塞查询/诊断隔离、16 MiB 原生正则堆上限、存储/立绘/`issue-seal` 完整性加固、现代 MCP 信封与路由头校验、同步诊断脱敏与统一镜像校验及 CLI/Wiki 修复（#421–#435）。保持 3.x 零配置无感升级（官方 AKDP 最新发布均已附带合法签名，未配置公钥的自定义源维持原行为不变）、SQLite `user_version=1` 兼容性与 26 工具契约不变。
+
+### 新增
+
+- **自定义数据源可选发布签名公钥（`PRTS_DATA_SOURCE_PUBKEY`）与 CLI 状态展示**：新增启动期配置项 `PRTS_DATA_SOURCE_PUBKEY`（同时支持环境变量与 TOML `[runtime]` 字段，接受裸 Minisign `RW...`、`minisign-ed25519:RW...` 前缀或标准两行 `.pub` 文本），供自定义 `PRTS_DATA_SOURCE_REPO` 按需启用 fail-closed 发布验签，未配置公钥的自定义源保持既有可用性不变；为默认源显式配置非空公钥将在启动与校验阶段直接拒绝以保护内置官方钥匙串；并在 `prtsctl config show` 与 `prtsctl doctor` 中展示当前生效的发布签名策略状态（`official_required`、`custom_required`、`custom_disabled`）。
+
+### 变更
+
+- **停用 `images2-*` 自动发现探针（`ADR-0032`）**：移除 `src/sync/images_sync.rs` 中对 `images2-*` Release 的自动探测与切换分支，使联网本地立绘同步确定性走单一 `images-*`（`akdp-images/v1`）通道，同时保留对磁盘上已有 v2 代际元数据的只读解析兼容。
+
+### 安全
+
+- **游戏数据与本地立绘同步强制发布签名校验（`ADR-0031`）**：在下载任何大体积 ZIP、SQLite 或立绘分片载荷之前，默认源强制使用内嵌官方双钥钥匙串（`contracts/trusted-keys.json`）对 `data-*` / `datarev-*` 的 `manifest.json.sig` 与 `images-*` 的 `index.json.sig` 执行分离签名校验与严格的 `tag`/`file` 上下文防平移绑定；支持按源成对拉取 `(清单, .sig)` 并在恶意镜像篡改或剥离签名时自动回退至健康镜像（绝不跨源拼凑），对验签失败日志与错误信息执行脱敏，并在启用验签时关闭非 `datarev-*` 遇 `manifest.json` HTTP 404 跳过校验的历史后门；进程重启读取本地已激活代际不触发网络重验。
+- **查询阻塞隔离、30 秒超时与 16 MiB 原生正则堆上限**：将同步 SQLite 与 JSON 后端工具执行以及本地 `operator_artwork` 读取统一迁入有界 `spawn_blocking` 工作池，配合协作式取消与覆盖排队加执行的 30 秒超时（超时返回 JSON-RPC `-32000`），并将 `/debug/cache` 与 `/debug/metrics` 快照隔离至带协作式取消的有界诊断工作池（同样 30 秒超时，超时返回 HTTP `504` 与纯 JSON 错误对象）；在 `native/regexp.c` 实施单次编译/执行 16 MiB 堆上限，并在内置 `libregexp.c` 补齐分配失败局部字节码防护与编译循环取消轮询（同步更新 `vendor/quickjs-regexp/SOURCE.json`）；为 HTTP 指标 `RequestToken` 增加 `Drop` 守卫，确保中断请求正确归还 `in_flight` 计数（#424）。
+- **存储路径、本地立绘与 `issue-seal` 完整性加固**：在归档与目录路径解析中拒绝 Windows 盘符前缀、NTFS 备用数据流（`:`）与 NUL 字节；SQLite 准入流程改为先持有 `.sqlite.lease` 再计算摘要，只读巡检改为先校验 SHA-256 再打开不可信 SQLite 文件；为本地 `operator_artwork` 读取补充 PNG 魔数、文件大小上限、SHA-256 摘要及符号链接隔离校验；并在 `tools/ci/issue-seal.mjs` 执行 `node:vm` 前校验 `.github/pages/seal/vendor-crypto.js` 与 `seal.js` 的 SHA-256 指纹。
+
+### 修复
+
+- **现代 MCP 信封与路由请求头校验**：对 `2026-07-28` 现代协议请求补齐 `_meta` 字段类型校验（`protocolVersion`、`clientCapabilities`、可选 `clientInfo.{name,version}`）、单值路由头校验（`MCP-Protocol-Version`、`Mcp-Method`、`Mcp-Name` 含 `=?base64?...?=` 解码）以及无 `id` 通知消息防护，保持 Legacy 协议行为不变（#429）。
+- **同步诊断脱敏、镜像校验统一与本地 I/O 错误隔离**：从同步发现与清单校验错误中移除不可信远端标签与 URL，统一 `prtsctl config validate`、`config set`、`config show` 与 `runtime config diff`/`reload` 的 `GITHUB_MIRRORS` 严格校验（同时保留服务端启动时的告警跳过兼容策略），将 `TransportError::LocalIo` 从镜像级联重试路径中隔离，并加固 `atomic_write_json` 落盘刷盘与 `source_guard` 残留临时标记清理（#429）。
+- **CLI TOML 编辑、Wiki 解析复杂度与同步发现治理**：修复 `prtsctl config set` 在精简 `schema_version = 1` TOML 缺少 `[runtime]` 等可选表时报错的问题并自动补建目标表；消除 Wiki 模板 XML/批量渲染与实体解码中的平方级扫描开销，修复 CDATA 二次实体解码及孤立代理项数字实体异常；在发布发现与增量枚举中统一过滤 `draft`/`prerelease` 发布并收紧清单身份校验；同时为 v2 立绘前驱链增加 128 跳上限、`.index.tmp` 全路径清理与阻塞池卸载。
+
 ## [3.3.3] - 2026-12-29
 
 **原生正则、传输、同步与输入边界安全加固**：加固原生 C FFI 正则寄存器分配与内置 Unicode 分配失败清理；全量强制工具整型参数 JavaScript 安全整数边界与安全分页切片；修复 MediaWiki 立绘 LRU 缓存淘汰索引错位并收紧 Wiki 重定向、响应体上限、XML 嵌套深度与返回文件名核验；加固同步激活锁租约、镜像格式校验与读体回退、先验清单再解 ZIP、游戏数据解压上限、不可信/缺失修订资产默认拒绝与规范化立绘目录隔离；为 HTTP `/mcp` 增设 JSON-RPC 批量与会话上限、RFC 6454 `Origin` 校验及控制面瞬态 accept 退避恢复；并强化发布流水线供应链 SHA 锁定与原生 Cargo 缓存失效键。保留 `HOST=0.0.0.0` 默认值、SQLite Schema 兼容性与冻结的 v2.8.1 工具契约。**升级注意**：`GITHUB_MIRRORS` 现仅接受不含凭据、反斜杠、查询参数或片段的 `https://<域名>[:端口][/<前缀>]` 及本机回环 `http://` 镜像（不支持条目将被忽略并在 `stderr` 输出仅含序号的脱敏告警）；在 `/mcp` 前置 HTTPS 终止反向代理服务浏览器客户端时，须在代理层转发对外 `Host`/`X-Forwarded-Host` 与 `X-Forwarded-Proto: https`（并覆盖客户端伪造的 `X-Forwarded-*` 请求头）；Legacy 有状态会话的 1,024 并发 LRU 容量上限即使在 `SESSION_IDLE_TIMEOUT_MS <= 0` 时依然生效。
@@ -167,7 +191,7 @@
 
 ### 新增
 
-- **自定义 GitHub 数据源**：通过 `PRTS_DATA_SOURCE_REPO=owner/repo` 为数据与本地立绘同步选择兼容仓库。自定义源使用独立目录；显式同步目录首次使用须为空，或已绑定同一源。默认源及既有数据卷行为不变。详见[数据同步说明](docs/admin/data-and-sync.md#自定义-github-数据源)。
+- **自定义 GitHub 数据源**：通过 `PRTS_DATA_SOURCE_REPO=owner/repo` 为数据与本地立绘同步选择兼容仓库。自定义源使用独立目录；显式同步目录首次使用须为空，或已绑定同一源。默认源及既有数据卷行为不变。详见[数据同步说明](docs/admin/data-and-sync.md#发布签名与自定义-github-数据源)。
 
 - **术语表与架构决策记录目录**：新增 [`docs/glossary.md`](docs/glossary.md)，统一解释项目术语与缩写并指向各权威文档；新增 [`docs/dev/adr/`](docs/dev/adr/) 架构决策记录目录（ADR-0001 至 ADR-0017，含对 3.1 前仍然生效决策的补录），附状态机与撰写规范。
 - **版本一致性门禁**：新增仓库根 [`versions.json`](versions.json)，统一声明稳定版、开发版、两条 LTS 最新补丁与 LTS EOL 日期；`tools/ci/versions.mjs` 校验所有登记的文档副本与之一致，并按目标分支交叉校验 `Cargo.toml`（纳入 CI 与 `scripts/check-runtime.sh` 快速段），漂移时逐处报出文件与行号。全部登记副本已核对对齐，包括 STATUS 中一处滞后的 `lts/2.8` 行。
@@ -196,6 +220,8 @@
 - **SQLite 密录字典**：自定义数据库路径被原子替换时，角色字典与读取中的数据库代际保持一致。
 
 ## [3.1.0] - 2026-10-18
+
+### 新增
 
 - **实验性 SQLite 数据后端（3.1）**：设置 `PRTS_DATA_BACKEND=sqlite` 启用，或通过 `PRTS_DATA_DB` 选择预编译离线 DB。默认仍为 JSON，保留旧路径、数据卷和同步开关；只运行所选后端的游戏数据同步与缓存，安装包备用数据继续为 JSON。计划在 3.2 翻转普通默认值，3.x 持续支持 JSON。
 

@@ -4,7 +4,7 @@ use crate::{
     config::ValidationMode,
     storage::{
         admission::{self, Expected},
-        database::{lease_path, ActiveDatabase},
+        database::{lease_path, ActiveDatabase, ACTIVE, LEASE_SUFFIX, PREVIOUS},
         validation,
     },
 };
@@ -13,6 +13,9 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+
+pub(super) const STAGE_PREFIX: &str = ".stage-";
+const POINTER_TEMP_PREFIX: &str = ".active-";
 
 pub fn hash(path: &Path) -> Result<String, String> {
     crate::storage::digest::hash_file(path)
@@ -116,14 +119,17 @@ pub fn activate(root: &Path, pointer: &ActiveDatabase) -> Result<(), String> {
             && old.sha256 != pointer.sha256
             && hash(&old.path(root)).ok().as_deref() == Some(old.sha256.as_str())
         {
-            write_pointer(root, "previous", &old)?;
+            write_pointer(root, PREVIOUS, &old)?;
         }
     }
-    write_pointer(root, "active", pointer)
+    write_pointer(root, ACTIVE, pointer)
 }
 
 fn write_pointer(root: &Path, name: &str, pointer: &ActiveDatabase) -> Result<(), String> {
-    let temporary = root.join(format!(".active-{}", uuid::Uuid::new_v4().simple()));
+    let temporary = root.join(format!(
+        "{POINTER_TEMP_PREFIX}{}",
+        uuid::Uuid::new_v4().simple()
+    ));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -153,11 +159,11 @@ pub fn clean_staging(root: &Path) {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if [".stage-", ".active-"]
+        if [STAGE_PREFIX, POINTER_TEMP_PREFIX]
             .iter()
             .any(|prefix| name.strip_prefix(prefix).is_some_and(uuid_suffix))
             || name
-                .strip_prefix(".verified-")
+                .strip_prefix(admission::STAMP_TEMP_PREFIX)
                 .and_then(|name| name.strip_suffix(".tmp"))
                 .is_some_and(uuid_suffix)
         {
@@ -172,7 +178,7 @@ pub fn clean_staging(root: &Path) {
 
 /// Keep current/previous files and every database pinned by another process.
 pub fn prune(root: &Path, current: &ActiveDatabase) {
-    let retained = fs::read_to_string(root.join("previous"))
+    let retained = fs::read_to_string(root.join(PREVIOUS))
         .ok()
         .and_then(|text| ActiveDatabase::parse(&text).ok());
     let previous = retained.as_ref();
@@ -187,7 +193,7 @@ pub fn prune(root: &Path, current: &ActiveDatabase) {
             continue;
         }
         if let Some(database) = name
-            .strip_suffix(".verified.json")
+            .strip_suffix(admission::STAMP_SUFFIX)
             .filter(|name| owned_database(name))
         {
             if !root.join(database).exists() {
@@ -196,7 +202,7 @@ pub fn prune(root: &Path, current: &ActiveDatabase) {
             continue;
         }
         if let Some(database) = name
-            .strip_suffix(".lease")
+            .strip_suffix(LEASE_SUFFIX)
             .filter(|name| owned_database(name))
         {
             if !root.join(database).exists() {

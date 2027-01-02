@@ -1,4 +1,5 @@
 //! Explicit instance mappings contain destinations, never business credentials.
+pub use crate::config::schema::{valid_endpoint, valid_name};
 use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 
@@ -10,14 +11,6 @@ pub struct Instance {
     pub user: bool,
 }
 
-pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
 pub fn valid_unit(unit: &str) -> bool {
     unit.len() <= 255
         && unit.len() > ".service".len()
@@ -26,21 +19,6 @@ pub fn valid_unit(unit: &str) -> bool {
         && unit
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-.@:\\".contains(&b))
-}
-
-pub fn valid_endpoint(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        path.to_str().is_some_and(|s| {
-            s.starts_with(r"\\.\pipe\prts-mcp-")
-                && !s[r"\\.\pipe\prts-mcp-".len()..].is_empty()
-                && !s[r"\\.\pipe\prts-mcp-".len()..].contains(['\\', '/', '\0'])
-        })
-    }
-    #[cfg(unix)]
-    {
-        path.is_absolute()
-    }
 }
 
 pub fn load(path: &Path, name: &str) -> Result<Instance, String> {

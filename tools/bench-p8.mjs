@@ -13,12 +13,15 @@ import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { createEphemeralSigner } from "./test-signer.mjs";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 const TS = join(ROOT, ".reference/ts-v2.8.1/ts");
 const RUST_BIN = join(ROOT, "target/release/prts-mcp-rust");
 const DATA_RELEASE_DIR = join(ROOT, ".runtime/data");
 const BENCH = join(ROOT, ".runtime/p8-bench");
+const DEFAULT_REPO = "3aKHP/arknights-data-pipeline";
+const RUST_SOURCE_REPO = "fixture/bench-p8";
 
 function sh(cmd, args, opts = {}) {
   return execFileSync(cmd, args, { encoding: "utf-8", ...opts });
@@ -34,24 +37,30 @@ function readProc(pid, field) {
   }
 }
 
-function gh(tag, asset) {
-  return `https://github.com/3aKHP/arknights-data-pipeline/releases/download/${tag}/${asset}`;
+function gh(repo, tag, asset) {
+  return `https://github.com/${repo}/releases/download/${tag}/${asset}`;
 }
 
-function mirrorFixture(tag) {
+function mirrorFixture(tag, { name, repo, signer }) {
   const releaseDir = join(DATA_RELEASE_DIR, tag);
-  const fixtureDir = join(BENCH, "mirror");
+  const fixtureDir = join(BENCH, name);
   rmSync(fixtureDir, { recursive: true, force: true });
   mkdirSync(fixtureDir, { recursive: true });
   const lines = [];
-  for (const asset of ["manifest.json", "zh_CN-excel.zip", "zh_CN-levels.zip", "zh_CN.zip"]) {
+  const assets = ["manifest.json", "zh_CN-excel.zip", "zh_CN-levels.zip", "zh_CN.zip"];
+  for (const asset of assets) {
     sh("cp", [join(releaseDir, asset), join(fixtureDir, asset)]);
-    lines.push(`${gh(tag, asset)} ${asset}`);
+    lines.push(`${gh(repo, tag, asset)} ${asset}`);
+  }
+  if (signer) {
+    writeFileSync(join(fixtureDir, "manifest.json.sig"), signer.signManifest(readFileSync(join(fixtureDir, "manifest.json")), tag));
+    assets.push("manifest.json.sig");
+    lines.push(`${gh(repo, tag, "manifest.json.sig")} manifest.json.sig`);
   }
   writeFileSync(join(fixtureDir, "assets.txt"), lines.join("\n") + "\n");
   writeFileSync(join(fixtureDir, "releases.json"), JSON.stringify([
     { tag_name: tag, created_at: "2026-10-08T05:00:00Z",
-      assets: ["manifest.json", "zh_CN-excel.zip", "zh_CN-levels.zip", "zh_CN.zip"].map((name) => ({ name, browser_download_url: gh(tag, name) })) },
+      assets: assets.map((asset) => ({ name: asset, browser_download_url: gh(repo, tag, asset) })) },
   ]));
   return fixtureDir;
 }
@@ -96,8 +105,17 @@ async function measure(impl, mirrorUrl, vol, opts = {}) {
     IMAGES_ENABLED: "false",
     HOST: "127.0.0.1",
     PORT: "0",
-    ...(impl === "ts" ? {} : { GAMEDATA_PATH: join(vol, "gamedata") }),
-    ...(impl === "ts" ? { XDG_DATA_HOME: vol } : {}),
+    XDG_DATA_HOME: vol,
+    ...(impl === "rust"
+      ? {
+          PRTS_DATA_BACKEND: "json",
+          PRTS_DATA_SOURCE_REPO: RUST_SOURCE_REPO,
+          HTTPS_PROXY: "http://127.0.0.1:9",
+          https_proxy: "http://127.0.0.1:9",
+          NO_PROXY: "127.0.0.1,localhost",
+          no_proxy: "127.0.0.1,localhost",
+        }
+      : {}),
     ...opts.env,
   };
   const command = impl === "ts"
@@ -180,19 +198,24 @@ async function measure(impl, mirrorUrl, vol, opts = {}) {
   return result;
 }
 
-async function main() {
-  const tags = readdirSync(DATA_RELEASE_DIR).filter((d) => d.startsWith("datarev-"));
-  const tag = tags.sort().at(-1);
-  const fixtureDir = mirrorFixture(tag);
-  const mirror = spawn("node", [join(ROOT, "tools/images-mirror.mjs"), fixtureDir], {
+async function startMirror(fixtureDir) {
+  const proc = spawn("node", [join(ROOT, "tools/images-mirror.mjs"), fixtureDir], {
     env: { PATH: process.env.PATH }, stdio: ["ignore", "pipe", "inherit"],
   });
   const portLine = await new Promise((resolve) => {
     let buf = "";
-    mirror.stdout.on("data", (d) => { buf += d; const i = buf.indexOf("\n"); if (i >= 0) resolve(buf.slice(0, i)); });
+    proc.stdout.on("data", (d) => { buf += d; const i = buf.indexOf("\n"); if (i >= 0) resolve(buf.slice(0, i)); });
   });
-  const mirrorUrl = `http://127.0.0.1:${JSON.parse(portLine).port}/`;
-  console.log("mirror:", mirrorUrl);
+  return { proc, url: `http://127.0.0.1:${JSON.parse(portLine).port}/` };
+}
+
+async function main() {
+  const tags = readdirSync(DATA_RELEASE_DIR).filter((d) => d.startsWith("datarev-"));
+  const tag = tags.sort().at(-1);
+  const signer = createEphemeralSigner({ untrustedComment: "ephemeral bench-p8 signature" });
+  const tsMirror = await startMirror(mirrorFixture(tag, { name: "mirror-ts", repo: DEFAULT_REPO, signer: null }));
+  const rustMirror = await startMirror(mirrorFixture(tag, { name: "mirror-rust", repo: RUST_SOURCE_REPO, signer }));
+  console.log("ts mirror:", tsMirror.url, "rust mirror:", rustMirror.url);
 
   const out = { recorded_at: new Date().toISOString(), release: tag, methodology: "client-side timing; /proc VmHWM/VmRSS; identical mirror + host" };
 
@@ -201,20 +224,26 @@ async function main() {
     const vol = join(BENCH, `cold-${impl}`);
     rmSync(vol, { recursive: true, force: true });
     mkdirSync(vol, { recursive: true });
-    out[`cold_${impl}`] = await measure(impl, mirrorUrl, vol, { fresh: true });
+    const mirrorUrl = impl === "ts" ? tsMirror.url : rustMirror.url;
+    const extraEnv = impl === "rust" ? { PRTS_DATA_SOURCE_PUBKEY: signer.pubkey } : {};
+    out[`cold_${impl}`] = await measure(impl, mirrorUrl, vol, { fresh: true, env: extraEnv });
     console.log(`cold ${impl}:`, JSON.stringify(out[`cold_${impl}`], null, 1));
   }
 
   // Warm no-change cycle (60s interval) on the synced volumes.
   for (const impl of ["ts", "rust"]) {
     const vol = join(BENCH, `cold-${impl}`);
+    const mirrorUrl = impl === "ts" ? tsMirror.url : rustMirror.url;
+    const extraEnv = impl === "rust" ? { PRTS_DATA_SOURCE_PUBKEY: signer.pubkey } : {};
     out[`warm_${impl}`] = await measure(impl, mirrorUrl, vol, {
-      env: { PRTS_AUTO_SYNC_INTERVAL_SECONDS: "60" }, warmCycles: 1,
+      env: { ...extraEnv, PRTS_AUTO_SYNC_INTERVAL_SECONDS: "60" }, warmCycles: 1,
     });
     console.log(`warm ${impl}:`, JSON.stringify({ ...out[`warm_${impl}`], story_search_hot_ms: "…" }, null, 1));
   }
 
-  mirror.kill();
+  tsMirror.proc.kill();
+  rustMirror.proc.kill();
+  mkdirSync(join(ROOT, "artifacts"), { recursive: true });
   writeFileSync(join(ROOT, "artifacts/p8-bench.json"), JSON.stringify(out, null, 2) + "\n");
   console.log("artifacts/p8-bench.json written");
 }

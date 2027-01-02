@@ -69,6 +69,17 @@ function fixture(t, manifest = DOC, overrides = {}) {
   return root;
 }
 
+// Synthetic configs deliberately produce a different seal.js bundle.
+const syntheticBundleProblems = ['seal.js SHA-256 mismatch'];
+
+test('both script pins are enforced before vendor evaluation', (t) => {
+  const seal = readFileSync(join(REPO_ROOT, SCRIPT), 'utf8');
+  const vendor = `${SEAL_DIR}/vendor-crypto.js`;
+  const modified = fixture(t, source, { [SCRIPT]: seal, [vendor]: 'throw Error("unexpected VM execution")' });
+  assert.deepEqual(verifyIssueSeal(modified), ['vendor-crypto.js SHA-256 mismatch']);
+  assert.deepEqual(verifyIssueSeal(fixture(t, source, { [SCRIPT]: seal + '\n' })), syntheticBundleProblems);
+});
+
 function expectProblem(root, pattern) {
   assert.match(verifyIssueSeal(root).join('\n'), pattern);
 }
@@ -83,7 +94,7 @@ test('manifest identity must match the expected repository and ID', (t) => {
   expectProblem(fixture(t, { ...DOC, repo }), /repo must be 3aKHP\/prts-mcp/);
   expectProblem(fixture(t, { ...DOC, repo_id }), /repo_id must be .*1204990174/);
   const root = fixture(t, { ...DOC, repo, repo_id });
-  assert.deepEqual(verifyIssueSeal(root, { repo, repo_id }), []);
+  assert.deepEqual(verifyIssueSeal(root, { repo, repo_id }), syntheticBundleProblems);
 });
 
 test('manifest keys need matching fingerprints and valid dates', (t) => {
@@ -96,7 +107,7 @@ test('manifest keys need matching fingerprints and valid dates', (t) => {
     expectProblem(fixture(t, { ...DOC, keys: [{ ...ACTIVE, ...fields }] }), expected);
   }
   const valid = { ...ACTIVE, expires_at: '2026-12-06T21:03:02.0001+01:00' };
-  assert.deepEqual(verifyIssueSeal(fixture(t, { ...DOC, keys: [valid] })), []);
+  assert.deepEqual(verifyIssueSeal(fixture(t, { ...DOC, keys: [valid] })), syntheticBundleProblems);
 });
 
 test('a second active key is rejected', (t) => {
@@ -142,11 +153,13 @@ test('the browser bundle must omit non-active recipients', (t) => {
 
 test('the bundled age parser rejects a malformed hybrid recipient with a matching fingerprint', (t) => {
   const malformed = key('invalid-key', 'age1pq1notavalidkey');
-  expectProblem(fixture(t, { ...DOC, keys: [malformed] }), /vendor-crypto\.js could not parse the active recipient/);
+  expectProblem(fixture(t, { ...DOC, keys: [malformed] }, {
+    [SCRIPT]: readFileSync(join(REPO_ROOT, SCRIPT)),
+  }), /vendor-crypto\.js could not parse the active recipient/);
 });
 
 test('emergency revocation requires a comment-only public key file and a null embedded key', (t) => {
-  assert.deepEqual(verifyIssueSeal(fixture(t, REVOKED)), []);
+  assert.deepEqual(verifyIssueSeal(fixture(t, REVOKED)), syntheticBundleProblems);
   for (const contents of ['', `${ACTIVE.recipient}\n`, `# ${ACTIVE.recipient}\n`]) {
     expectProblem(fixture(t, REVOKED, { [PUBLIC_KEY]: contents }), /private-context\.pub.*comment-only/);
   }

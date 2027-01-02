@@ -3,6 +3,11 @@
 //! fail-closed duplicates, missing-asset pre-scan, per-file sha verification,
 //! sentinel deltas, offline fallback, and the original shard set.
 
+#[path = "support/artwork.rs"]
+mod artwork;
+#[path = "support/signing.rs"]
+mod signing;
+
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,9 +17,14 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use prts_mcp_rust::config::DataSource;
 use prts_mcp_rust::sync::images_meta::{active_generation, load_meta};
-use prts_mcp_rust::sync::images_sync::{needed_shard_keys, sync_images, ImagesSyncOpts};
+use prts_mcp_rust::sync::images_sync::{
+    needed_shard_keys, sync_images_with_policy, ImagesSyncOpts,
+};
+use prts_mcp_rust::sync::signature::SignaturePolicy;
 use prts_mcp_rust::sync::transport::{DownloadStats, Transport, TransportError};
+use signing::EphemeralSigner;
 
 // ---------------------------------------------------------------------------
 // Fixture world: in-memory releases + assets
@@ -25,10 +35,32 @@ struct World {
     assets: HashMap<String, Vec<u8>>,
     downloads: Mutex<Vec<String>>,
     fail_all: bool,
+    signer: EphemeralSigner,
+}
+
+impl World {
+    fn policy(&self) -> SignaturePolicy {
+        self.signer.policy()
+    }
 }
 
 struct FakeTransport {
     world: std::sync::Arc<World>,
+}
+
+async fn sync_signed(
+    dir: &Path,
+    transport: &FakeTransport,
+    opts: ImagesSyncOpts,
+) -> prts_mcp_rust::sync::types::SyncResult {
+    sync_images_with_policy(
+        dir,
+        transport,
+        opts,
+        &DataSource::default(),
+        &transport.world.policy(),
+    )
+    .await
 }
 
 fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -189,7 +221,11 @@ fn build_world() -> (std::sync::Arc<World>, Value /*index*/) {
         release(
             "images-26-03-01-00-00-00_d2",
             "2026-03-01T05:00:00Z",
-            &["index.json", "images-delta-26-03-01-00-00-00_d2.zip"],
+            &[
+                "index.json",
+                "index.json.sig",
+                "images-delta-26-03-01-00-00-00_d2.zip",
+            ],
         ),
         release(
             "images-26-02-01-00-00-00_d1",
@@ -216,6 +252,7 @@ fn build_world() -> (std::sync::Arc<World>, Value /*index*/) {
             assets: assets_map,
             downloads: Mutex::new(Vec::new()),
             fail_all: false,
+            signer: EphemeralSigner::generate(0x1111_2222_3333_4444),
         }),
         index,
     )
@@ -230,10 +267,9 @@ impl Transport for FakeTransport {
         timeout_ms: u64,
         limit: u64,
     ) -> Result<u64, TransportError> {
-        let _ = (url, dest, timeout_ms, limit);
-        Err(TransportError::Network(
-            "bounded transfer unsupported by fixture".into(),
-        ))
+        self.download_limited(url, dest, timeout_ms, limit)
+            .await
+            .map(|stats| stats.bytes)
     }
 
     async fn fetch_json(&self, url: &str, _timeout_ms: u64) -> Result<Value, TransportError> {
@@ -259,7 +295,17 @@ impl Transport for FakeTransport {
         if self.world.fail_all {
             return Err(TransportError::Network("offline".into()));
         }
-        let Some(bytes) = self.world.assets.get(url) else {
+        let dynamic_sig;
+        let bytes: &[u8] = if let Some(bytes) = self.world.assets.get(url) {
+            bytes.as_slice()
+        } else if let Some(index_url) = url.strip_suffix(".sig") {
+            let Some(index_bytes) = self.world.assets.get(index_url) else {
+                return Err(TransportError::AssetNotFound(url.to_string()));
+            };
+            let tag = index_url.rsplit('/').nth(1).unwrap_or_default();
+            dynamic_sig = self.world.signer.sign(index_bytes, tag, "index.json");
+            &dynamic_sig
+        } else {
             return Err(TransportError::AssetNotFound(url.to_string()));
         };
         self.world.downloads.lock().unwrap().push(url.to_string());
@@ -298,7 +344,7 @@ async fn first_sync_builds_baseline_plus_deltas() {
     let (world, index) = build_world();
     let dir = temp_images_dir("first");
 
-    let result = sync_images(
+    let result = sync_signed(
         &dir,
         &FakeTransport {
             world: world.clone(),
@@ -332,9 +378,9 @@ async fn first_sync_builds_baseline_plus_deltas() {
         top.get("shardsSynced").unwrap(),
         &json!(needed_shard_keys(false))
     );
-    // Baseline downloads: 4 shards (no originals) + index + 2 deltas.
+    // Baseline downloads: 4 shards (no originals) + index + index.sig + 2 deltas.
     let downloads = world.downloads.lock().unwrap();
-    assert_eq!(downloads.len(), 4 + 1 + 2, "{downloads:?}");
+    assert_eq!(downloads.len(), 4 + 2 + 2, "{downloads:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -345,9 +391,9 @@ async fn second_sync_shortcuts_on_tag_and_shards() {
     let t = FakeTransport {
         world: world.clone(),
     };
-    sync_images(&dir, &t, opts(false)).await;
+    sync_signed(&dir, &t, opts(false)).await;
     let before = world.downloads.lock().unwrap().len();
-    let result = sync_images(&dir, &t, opts(false)).await;
+    let result = sync_signed(&dir, &t, opts(false)).await;
     assert_eq!(result.status.as_str(), "up_to_date");
     assert_eq!(world.downloads.lock().unwrap().len(), before);
     let _ = std::fs::remove_dir_all(&dir);
@@ -360,7 +406,7 @@ async fn original_shard_set_downloads_six_and_verifies_original() {
     let t = FakeTransport {
         world: world.clone(),
     };
-    let result = sync_images(&dir, &t, opts(true)).await;
+    let result = sync_signed(&dir, &t, opts(true)).await;
     assert_eq!(result.status.as_str(), "updated");
     let gen = active_generation(&dir).expect("gen");
     assert!(gen.join("chararts/char_002_amiya#1.original.png").is_file());
@@ -393,12 +439,14 @@ async fn fast_path_overlays_only_newer_deltas() {
         assets: world.assets.clone(),
         downloads: Mutex::new(Vec::new()),
         fail_all: false,
+        signer: EphemeralSigner::generate(0x1111_2222_3333_4445),
     };
-    // The d1 release must carry its own index.json asset.
+    // The d1 release must carry its own index.json + index.json.sig assets.
     for release in &mut d1_world.releases {
         if release["tag_name"].as_str() == Some("images-26-02-01-00-00-00_d1") {
             release["assets"] = json!([
                 { "name": "index.json", "browser_download_url": "https://github.com/3aKHP/arknights-data-pipeline/releases/download/images-26-02-01-00-00-00_d1/index.json" },
+                { "name": "index.json.sig", "browser_download_url": "https://github.com/3aKHP/arknights-data-pipeline/releases/download/images-26-02-01-00-00-00_d1/index.json.sig" },
                 { "name": "images-delta-26-02-01-00-00-00_d1.zip", "browser_download_url": "https://github.com/3aKHP/arknights-data-pipeline/releases/download/images-26-02-01-00-00-00_d1/images-delta-26-02-01-00-00-00_d1.zip" },
             ]);
         }
@@ -424,7 +472,7 @@ async fn fast_path_overlays_only_newer_deltas() {
 
     let dir = temp_images_dir("fastpath");
     let d1_world = std::sync::Arc::new(d1_world);
-    let d1_sync = sync_images(
+    let d1_sync = sync_signed(
         &dir,
         &FakeTransport {
             world: d1_world.clone(),
@@ -434,9 +482,9 @@ async fn fast_path_overlays_only_newer_deltas() {
     .await;
     assert_eq!(d1_sync.status.as_str(), "updated");
 
-    // Now the full world (d2 latest) — fast path downloads ONLY d2 + index.
+    // Now the full world (d2 latest) — fast path downloads ONLY index + index.sig + d2.
     world.downloads.lock().unwrap().clear();
-    let result = sync_images(
+    let result = sync_signed(
         &dir,
         &FakeTransport {
             world: world.clone(),
@@ -446,7 +494,11 @@ async fn fast_path_overlays_only_newer_deltas() {
     .await;
     assert_eq!(result.status.as_str(), "updated");
     let downloads = world.downloads.lock().unwrap();
-    assert_eq!(downloads.len(), 2, "index + one delta only: {downloads:?}");
+    assert_eq!(
+        downloads.len(),
+        3,
+        "index + index.sig + one delta only: {downloads:?}"
+    );
     assert!(downloads
         .iter()
         .any(|u| u.ends_with("images-delta-26-03-01-00-00-00_d2.zip")));
@@ -464,7 +516,7 @@ async fn sha_mismatch_blocks_activation_and_keeps_prior() {
     let t = FakeTransport {
         world: world.clone(),
     };
-    sync_images(&dir, &t, opts(false)).await;
+    sync_signed(&dir, &t, opts(false)).await;
     let gen_before = active_generation(&dir).unwrap();
     let meta_before = load_meta(&dir).unwrap();
 
@@ -481,6 +533,7 @@ async fn sha_mismatch_blocks_activation_and_keeps_prior() {
         },
         downloads: Mutex::new(Vec::new()),
         fail_all: false,
+        signer: EphemeralSigner::generate(0x1111_2222_3333_4446),
     };
     // Newer delta d3 whose index claims tampered bytes... simpler: publish a
     // d3 release + index whose artwork sha does not match the actual file.
@@ -491,6 +544,7 @@ async fn sha_mismatch_blocks_activation_and_keeps_prior() {
             "tag_name": "images-26-04-01-00-00-00_d3",
             "created_at": "2026-04-01T05:00:00Z",
             "assets": [{ "name": "index.json", "browser_download_url": "https://github.com/3aKHP/arknights-data-pipeline/releases/download/images-26-04-01-00-00-00_d3/index.json" },
+                       { "name": "index.json.sig", "browser_download_url": "https://github.com/3aKHP/arknights-data-pipeline/releases/download/images-26-04-01-00-00-00_d3/index.json.sig" },
                        { "name": "images-delta-26-04-01-00-00-00_d3.zip", "browser_download_url": "https://github.com/3aKHP/arknights-data-pipeline/releases/download/images-26-04-01-00-00-00_d3/images-delta-26-04-01-00-00-00_d3.zip" }],
         }),
     );
@@ -514,9 +568,10 @@ async fn sha_mismatch_blocks_activation_and_keeps_prior() {
         assets,
         downloads: Mutex::new(Vec::new()),
         fail_all: false,
+        signer: EphemeralSigner::generate(0x1111_2222_3333_4447),
     };
 
-    let result = sync_images(
+    let result = sync_signed(
         &dir,
         &FakeTransport {
             world: std::sync::Arc::new(bad),
@@ -562,10 +617,11 @@ async fn missing_delta_asset_fails_before_baseline() {
         assets: world.assets.clone(),
         downloads: Mutex::new(Vec::new()),
         fail_all: false,
+        signer: EphemeralSigner::generate(0x1111_2222_3333_4448),
     };
     let dir = temp_images_dir("missing-asset");
     let world = std::sync::Arc::new(world);
-    let result = sync_images(
+    let result = sync_signed(
         &dir,
         &FakeTransport {
             world: world.clone(),
@@ -578,10 +634,12 @@ async fn missing_delta_asset_fails_before_baseline() {
         result.error.as_deref(),
         Some("images delta asset missing: images-delta-26-02-01-00-00-00_d1.zip")
     );
-    // Only the index was downloaded — the baseline never started.
+    // Only the index and its signature were downloaded — the baseline never started.
     let downloads = world.downloads.lock().unwrap();
     assert!(
-        downloads.len() == 1 && downloads[0].ends_with("/index.json"),
+        downloads.len() == 2
+            && downloads[0].ends_with("/index.json")
+            && downloads[1].ends_with("/index.json.sig"),
         "{downloads:?}"
     );
     assert!(active_generation(&dir).is_none());
@@ -600,9 +658,10 @@ async fn duplicate_versions_fail_closed() {
         assets: world.assets.clone(),
         downloads: Mutex::new(Vec::new()),
         fail_all: false,
+        signer: EphemeralSigner::generate(0x1111_2222_3333_4449),
     };
     let dir = temp_images_dir("dup");
-    let result = sync_images(
+    let result = sync_signed(
         &dir,
         &FakeTransport {
             world: std::sync::Arc::new(world),
@@ -627,10 +686,10 @@ async fn offline_fallback_and_no_data() {
     let t = FakeTransport {
         world: world.clone(),
     };
-    sync_images(&dir, &t, opts(false)).await;
+    sync_signed(&dir, &t, opts(false)).await;
     let gen = active_generation(&dir).unwrap();
 
-    let result = sync_images(
+    let result = sync_signed(
         &dir,
         &FakeTransport {
             world: std::sync::Arc::new(World {
@@ -638,6 +697,7 @@ async fn offline_fallback_and_no_data() {
                 assets: HashMap::new(),
                 downloads: Mutex::new(Vec::new()),
                 fail_all: true,
+                signer: EphemeralSigner::generate(0x1111_2222_3333_444A),
             }),
         },
         opts(false),
@@ -648,7 +708,7 @@ async fn offline_fallback_and_no_data() {
     assert_eq!(active_generation(&dir).unwrap(), gen, "generation kept");
 
     let fresh = temp_images_dir("nodata");
-    let result = sync_images(
+    let result = sync_signed(
         &fresh,
         &FakeTransport {
             world: std::sync::Arc::new(World {
@@ -656,6 +716,7 @@ async fn offline_fallback_and_no_data() {
                 assets: HashMap::new(),
                 downloads: Mutex::new(Vec::new()),
                 fail_all: true,
+                signer: EphemeralSigner::generate(0x1111_2222_3333_444B),
             }),
         },
         opts(false),
@@ -680,10 +741,9 @@ impl Transport for CustomSourceTransport {
         timeout_ms: u64,
         limit: u64,
     ) -> Result<u64, TransportError> {
-        let _ = (url, dest, timeout_ms, limit);
-        Err(TransportError::Network(
-            "bounded transfer unsupported by fixture".into(),
-        ))
+        self.download_limited(url, dest, timeout_ms, limit)
+            .await
+            .map(|stats| stats.bytes)
     }
 
     async fn fetch_json(&self, url: &str, timeout: u64) -> Result<Value, TransportError> {
@@ -765,4 +825,71 @@ async fn custom_source_covers_pagination_baseline_download_and_restart() {
     );
     assert_eq!(active_generation(&dir).unwrap(), generation);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn invalid_artwork_cannot_replace_v1_generation() {
+    let dir = temp_images_dir("invalid-artwork");
+    let (world, mut index) = build_world();
+    let mut transport = FakeTransport { world };
+    let result = sync_signed(&dir, &transport, opts(false)).await;
+    assert_eq!(result.status.as_str(), "updated");
+    let active = active_generation(&dir).unwrap();
+    let meta = load_meta(&dir).unwrap();
+
+    // Requesting originals forces a rebuild even at the same release.
+    let base = "https://github.com/3aKHP/arknights-data-pipeline/releases/download";
+    let url = format!("{base}/images-26-03-01-00-00-00_d2/index.json");
+    let shard = format!("{base}/images-baseline-26-01-01-00-00-00_base/chararts-original.zip");
+    for case in ["oversized index", "non-PNG", "oversized PNG"] {
+        let assets = &mut std::sync::Arc::get_mut(&mut transport.world)
+            .unwrap()
+            .assets;
+        if case == "oversized index" {
+            assets.insert(url.clone(), artwork::oversized_index(&index));
+        } else {
+            let payload = if case == "non-PNG" {
+                b"not a PNG".to_vec()
+            } else {
+                artwork::oversized_png()
+            };
+            let variant = &mut index["artworks"]["char_002_amiya#1"]["original"];
+            variant["bytes"] = json!(payload.len());
+            variant["sha256"] = json!(sha256_hex(&payload));
+            assets.insert(
+                shard.clone(),
+                zip_of(&[(variant["file"].as_str().unwrap(), &payload)]),
+            );
+            assets.insert(url.clone(), serde_json::to_vec(&index).unwrap());
+        }
+        let result = sync_signed(&dir, &transport, opts(true)).await;
+        assert_eq!(
+            result.status.as_str(),
+            "offline_fallback",
+            "{case}: {result:?}"
+        );
+        assert_eq!(active_generation(&dir).unwrap(), active);
+        assert_eq!(load_meta(&dir).unwrap(), meta);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn oversized_active_v1_index_forces_rebuild_at_unchanged_tag() {
+    let (world, index) = build_world();
+    let dir = temp_images_dir("oversized-active");
+    let transport = FakeTransport { world };
+    sync_signed(&dir, &transport, opts(false)).await;
+    let before = active_generation(&dir).unwrap();
+    std::fs::write(before.join("index.json"), artwork::oversized_index(&index)).unwrap();
+
+    let result = sync_signed(&dir, &transport, opts(false)).await;
+    assert_eq!(result.status.as_str(), "updated", "{result:?}");
+    let repaired = active_generation(&dir).unwrap();
+    assert_ne!(repaired, before);
+    assert_eq!(
+        std::fs::read(repaired.join("index.json")).unwrap(),
+        serde_json::to_vec(&index).unwrap()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -4,10 +4,9 @@ mod edit;
 mod error;
 mod inspect;
 pub mod legacy;
-pub(crate) mod report;
-mod schema;
 mod service;
-pub mod settings;
+pub use crate::config::settings;
+use crate::config::{report, schema};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io::Write, path::PathBuf};
@@ -217,40 +216,7 @@ fn execute(cli: &Cli) -> Result<(Option<Value>, i32), error::Failure> {
             settings::default_path().map(|p| p.with_file_name("instances.toml"))
         })?;
         let target = crate::control::instances::load(&path, instance)?;
-        let request = match command {
-            RuntimeCommand::Status => crate::control::wire::Command::Status,
-            RuntimeCommand::Config { command } => match command {
-                RuntimeConfigCommand::Show => crate::control::wire::Command::ConfigShow,
-                RuntimeConfigCommand::Diff => crate::control::wire::Command::ConfigDiff,
-                RuntimeConfigCommand::Reload { expected_revision } => {
-                    crate::control::wire::Command::ConfigReload {
-                        expected_revision: *expected_revision,
-                    }
-                }
-            },
-            RuntimeCommand::Data {
-                command: RuntimeDataCommand::Status,
-            } => crate::control::wire::Command::DataStatus,
-            RuntimeCommand::Data {
-                command:
-                    RuntimeDataCommand::Sync {
-                        target,
-                        wait_timeout,
-                    },
-            } => crate::control::wire::Command::DataSync {
-                target: target.clone(),
-                wait_timeout: *wait_timeout,
-            },
-            RuntimeCommand::Jobs { command } => match command {
-                JobsCommand::List => crate::control::wire::Command::JobsList,
-                JobsCommand::Show { id } => {
-                    crate::control::wire::Command::JobShow { id: id.clone() }
-                }
-                JobsCommand::Cancel { id } => {
-                    crate::control::wire::Command::JobCancel { id: id.clone() }
-                }
-            },
-        };
+        let request = runtime_request(command);
         let runtime = tokio::runtime::Runtime::new().map_err(error::Failure::operation)?;
         let value = runtime
             .block_on(crate::control::client::request(&target, request))
@@ -258,58 +224,11 @@ fn execute(cli: &Cli) -> Result<(Option<Value>, i32), error::Failure> {
         return Ok((Some(value), 0));
     }
     if let Command::Config { command } = command {
-        match command {
-            ConfigCommand::Init { force, dry_run } => {
-                return edit::apply(
-                    cli.config.as_deref(),
-                    edit::Change::Init { force: *force },
-                    *dry_run,
-                )
-                .map(|v| (Some(v), 0))
-            }
-            ConfigCommand::Set {
-                key,
-                value,
-                dry_run,
-            } => {
-                return edit::apply(
-                    cli.config.as_deref(),
-                    edit::Change::Set(key, value),
-                    *dry_run,
-                )
-                .map(|v| (Some(v), 0))
-            }
-            ConfigCommand::Unset { key, dry_run } => {
-                return edit::apply(cli.config.as_deref(), edit::Change::Unset(key), *dry_run)
-                    .map(|v| (Some(v), 0))
-            }
-            _ => (),
+        if let Some(value) = config_action(cli, command)? {
+            return Ok((Some(value), 0));
         }
     }
-    let mut overrides = BTreeMap::new();
-    if let Command::Serve {
-        transport,
-        host,
-        port,
-    } = command
-    {
-        if cli.output.is_some() {
-            return Err("serve 不接受 --output；stdio 输出保留给 MCP".into());
-        }
-        for (key, value) in [
-            ("PRTS_TRANSPORT", transport.clone()),
-            ("HOST", host.clone()),
-            ("PORT", port.map(|p| p.to_string())),
-        ] {
-            if let Some(value) = value {
-                overrides.insert(key.into(), value);
-            }
-        }
-    }
-    let mut loaded = settings::load(cli.config.as_deref(), true, &overrides)?;
-    if let Some(root) = &cli.bundle_root {
-        loaded.config.bundle_root = Some(root.clone())
-    }
+    let loaded = load_settings(cli, command)?;
     match command {
         Command::Serve { .. } => {
             let mut app = crate::app::App::try_with_config(loaded.config)?;
@@ -326,9 +245,6 @@ fn execute(cli: &Cli) -> Result<(Option<Value>, i32), error::Failure> {
         Command::Config {
             command: ConfigCommand::Show { .. },
         } => Ok((Some(loaded.report), 0)),
-        Command::Config {
-            command: ConfigCommand::Validate,
-        } => Ok((Some(json!({"schema_version":1,"valid":true})), 0)),
         Command::Data {
             command:
                 DataCommand::Sync {
@@ -353,24 +269,111 @@ fn execute(cli: &Cli) -> Result<(Option<Value>, i32), error::Failure> {
             let (value, code) = inspect::data(&loaded.config, true);
             Ok((Some(value), code))
         }
-        Command::Doctor { network } => {
-            let mut report = inspect::local_doctor(&loaded.config);
-            if *network {
-                let runtime = tokio::runtime::Runtime::new().map_err(error::Failure::operation)?;
-                let checks = runtime
-                    .block_on(data::network(&loaded.config))
-                    .map_err(error::Failure::operation)?;
-                report["checks"]
-                    .as_array_mut()
-                    .expect("doctor checks")
-                    .extend(checks);
-                report["ok"] = json!(inspect::successful(
-                    report["checks"].as_array().expect("doctor checks")
-                ));
-            }
-            let code = if report["ok"] == true { 0 } else { 1 };
-            Ok((Some(report), code))
-        }
+        Command::Doctor { network } => doctor(&loaded.config, *network),
         _ => unreachable!(),
     }
+}
+
+fn runtime_request(command: &RuntimeCommand) -> crate::control::wire::Command {
+    match command {
+        RuntimeCommand::Status => crate::control::wire::Command::Status,
+        RuntimeCommand::Config { command } => match command {
+            RuntimeConfigCommand::Show => crate::control::wire::Command::ConfigShow,
+            RuntimeConfigCommand::Diff => crate::control::wire::Command::ConfigDiff,
+            RuntimeConfigCommand::Reload { expected_revision } => {
+                crate::control::wire::Command::ConfigReload {
+                    expected_revision: *expected_revision,
+                }
+            }
+        },
+        RuntimeCommand::Data {
+            command: RuntimeDataCommand::Status,
+        } => crate::control::wire::Command::DataStatus,
+        RuntimeCommand::Data {
+            command:
+                RuntimeDataCommand::Sync {
+                    target,
+                    wait_timeout,
+                },
+        } => crate::control::wire::Command::DataSync {
+            target: target.clone(),
+            wait_timeout: *wait_timeout,
+        },
+        RuntimeCommand::Jobs { command } => match command {
+            JobsCommand::List => crate::control::wire::Command::JobsList,
+            JobsCommand::Show { id } => crate::control::wire::Command::JobShow { id: id.clone() },
+            JobsCommand::Cancel { id } => {
+                crate::control::wire::Command::JobCancel { id: id.clone() }
+            }
+        },
+    }
+}
+
+fn config_action(cli: &Cli, command: &ConfigCommand) -> Result<Option<Value>, error::Failure> {
+    let path = cli.config.as_deref();
+    let (change, dry_run) = match command {
+        ConfigCommand::Validate => {
+            settings::load_context(path, true, &BTreeMap::new())?.read_validated()?;
+            return Ok(Some(json!({"schema_version":1,"valid":true})));
+        }
+        ConfigCommand::Init { force, dry_run } => (edit::Change::Init { force: *force }, dry_run),
+        ConfigCommand::Set {
+            key,
+            value,
+            dry_run,
+        } => (edit::Change::Set(key, value), dry_run),
+        ConfigCommand::Unset { key, dry_run } => (edit::Change::Unset(key), dry_run),
+        ConfigCommand::Show { .. } => return Ok(None),
+    };
+    edit::apply(path, change, *dry_run).map(Some)
+}
+
+fn load_settings(cli: &Cli, command: &Command) -> Result<settings::Settings, error::Failure> {
+    let mut overrides = BTreeMap::new();
+    if let Command::Serve {
+        transport,
+        host,
+        port,
+    } = command
+    {
+        if cli.output.is_some() {
+            return Err("serve 不接受 --output；stdio 输出保留给 MCP".into());
+        }
+        for (key, value) in [
+            ("PRTS_TRANSPORT", transport.clone()),
+            ("HOST", host.clone()),
+            ("PORT", port.map(|p| p.to_string())),
+        ] {
+            if let Some(value) = value {
+                overrides.insert(key.into(), value);
+            }
+        }
+    }
+    let mut loaded = settings::load(cli.config.as_deref(), true, &overrides)?;
+    if let Some(root) = &cli.bundle_root {
+        loaded.config.bundle_root = Some(root.clone())
+    }
+    Ok(loaded)
+}
+
+fn doctor(
+    cfg: &crate::config::RuntimeConfig,
+    network: bool,
+) -> Result<(Option<Value>, i32), error::Failure> {
+    let mut report = inspect::local_doctor(cfg);
+    if network {
+        let runtime = tokio::runtime::Runtime::new().map_err(error::Failure::operation)?;
+        let checks = runtime
+            .block_on(data::network(cfg))
+            .map_err(error::Failure::operation)?;
+        report["checks"]
+            .as_array_mut()
+            .expect("doctor checks")
+            .extend(checks);
+        report["ok"] = json!(inspect::successful(
+            report["checks"].as_array().expect("doctor checks")
+        ));
+    }
+    let code = if report["ok"] == true { 0 } else { 1 };
+    Ok((Some(report), code))
 }

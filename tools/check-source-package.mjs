@@ -14,7 +14,7 @@ const compilerFiles = [
   "examples/data_compiler.rs", "examples/data_compiler/derive.rs", "examples/data_compiler/entities.rs",
   "examples/data_compiler/sources.rs", "examples/data_compiler/tests.rs",
 ];
-const contractFiles = ["contracts/data-declarations.json", "contracts/sqlite-schema-v1.sql"];
+const contractFiles = ["contracts/data-declarations.json", "contracts/sqlite-schema-v1.sql", "contracts/trusted-keys.json"];
 const includedFiles = new Set([...compilerFiles, ...contractFiles]);
 const allowed = (name) => topLevel.has(name) || /^(src|native|vendor)\//.test(name) || includedFiles.has(name);
 const extra = names.filter((name) => !allowed(name));

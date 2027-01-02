@@ -42,7 +42,8 @@
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `PRTS_DATA_SOURCE_REPO` | `3aKHP/arknights-data-pipeline` | 数据与图片自动同步的 GitHub 源仓库，格式为 `owner/repo`。去除首尾空白，空值按默认源处理；非法格式启动失败。仓库身份不区分大小写。自定义源使用独立数据目录，已有显式同步目录须为空或已绑定同一源；详见[自定义数据源](data-and-sync.md#自定义-github-数据源)。 |
+| `PRTS_DATA_SOURCE_REPO` | `3aKHP/arknights-data-pipeline` | 数据与图片自动同步的 GitHub 源仓库，格式为 `owner/repo`。去除首尾空白，空值按默认源处理；非法格式启动失败。仓库身份不区分大小写。自定义源使用独立数据目录，已有显式同步目录须为空或已绑定同一源；详见[自定义数据源](data-and-sync.md#发布签名与自定义-github-数据源)。 |
+| `PRTS_DATA_SOURCE_PUBKEY` | 未设置 | 自定义数据源的发布签名公钥，仅配合非默认 `PRTS_DATA_SOURCE_REPO` 使用（支持裸 Minisign 公钥 `RW...`、`minisign-ed25519:RW...` 前缀或标准两行 `.pub` 文本）。默认源始终强制使用内置官方钥匙串验签，为默认源设置非空值会在启动与配置校验阶段直接拒绝；自定义源未设置时维持既有 TLS 与 SHA-256 校验，设置后启用同等级 fail-closed 验签。修改后需重启生效。 |
 | `GITHUB_TOKEN` | 空 | GitHub Personal Access Token，用于提升 Release 列表查询限额。每页仅在首次请求 `https://api.github.com` 时发送，重定向、镜像及资产下载均不携带。值须为不含空白的可打印 ASCII 字符串。 |
 | `GITHUB_MIRRORS` | 空 | 逗号分隔的 GitHub 下载镜像前缀列表（例如 `https://ghproxy.net`）。直连原地址失败后会按顺序尝试 `<mirror>/<original_url>`（首尾空白与末尾斜杠会自动归一化）。自 `3.3.3` 起仅接受显式带 `://` 权威段、不含内嵌凭据、反斜杠、查询参数或片段的 `https://<域名>[:端口][/<前缀>]` 镜像（不含 IP 字面量与 `localhost`），以及本机回环调试地址（`http://127.0.0.1`、`http://localhost`、`http://[::1]`）；不符合格式或含凭据的条目会被忽略并在 `stderr` 记录仅含序号与固定原因的脱敏告警（不回显输入内容）。 |
 | `PRTS_AUTO_SYNC_INTERVAL_SECONDS` | `3600` | 后台轮询检查 GitHub Release 更新的间隔秒数。有效范围为 `60..604800`（1 分钟至 7 天）；设为 `0` 时仅在服务启动时执行一次同步检查，关闭后续周期轮询；超出范围或非法值回退为默认值 `3600`。 |
@@ -56,7 +57,7 @@
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `IMAGES_ENABLED` | `true` | 立绘工具总开关。设为 `false` 时隐藏 `operator_artwork`（注册工具数从 24 变为 23）。 |
+| `IMAGES_ENABLED` | `true` | 立绘工具总开关。设为 `false` 时隐藏 `operator_artwork`（注册工具数从 26 变为 25）。 |
 | `LOCAL_IMAGE` | `false` | 数据源模式开关：`false`（默认）按需从 PRTS MediaWiki 实时获取立绘（不预先同步全量包，但调用工具取图时仍会产生网络下载）；`true` 在后台同步 AKDP 全量本地 PNG 资产包（GB 量级，请预留充足磁盘空间）。 |
 | `ORIGINAL_IMAGE` | `false` | 设为 `true` 时额外同步未缩放的原图分辨率分片（进一步增加磁盘与流量消耗）；仅在 `LOCAL_IMAGE=true` 时生效。 |
 | `PRTS_MAX_IMAGE_BYTES` | `8388608`（8 MiB） | Wiki 图片下载的响应体上限，按 HTTP 解压后的正整数字节数计数（非法值将导致启动失败），仅在 `LOCAL_IMAGE=false` 时生效。同时支持 TOML 同名字段，修改后需重启服务生效；调大该值会相应增加图片缓存与 Base64 响应的内存及传输开销。 |

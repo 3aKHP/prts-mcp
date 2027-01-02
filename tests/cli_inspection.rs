@@ -1,3 +1,6 @@
+#[path = "support/artwork.rs"]
+mod artwork;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -282,7 +285,7 @@ fn artwork_hash_checks_are_explicit_and_leave_files_unchanged() {
     let images = f.0.join("images");
     let generation = images.join(".releases/fixture");
     fs::create_dir_all(&generation).unwrap();
-    let png = b"fixture-image";
+    let png = b"\x89PNG\r\n\x1a\nfixture-image";
     fs::write(generation.join("image.png"), png).unwrap();
     fs::write(
         images.join(".images_meta.json"),
@@ -308,11 +311,75 @@ fn artwork_hash_checks_are_explicit_and_leave_files_unchanged() {
     let out = run();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(snapshot(&f.0), before);
-    fs::write(generation.join("image.png"), b"damaged-image").unwrap();
+    fs::write(
+        generation.join("image.png"),
+        b"\x89PNG\r\n\x1a\ndamaged-image",
+    )
+    .unwrap();
     let before = snapshot(&f.0);
     let out = run();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(snapshot(&f.0), before);
+}
+
+#[test]
+fn artwork_verify_rejects_oversized_index_and_invalid_png_with_matching_digest() {
+    use sha2::Digest;
+    let f = Fixture::new();
+    let db = f.db();
+    let images = f.0.join("images");
+    let generation = images.join("active");
+    fs::create_dir_all(&generation).unwrap();
+    fs::write(
+        images.join(".images_meta.json"),
+        r#"{"generation_root":"active"}"#,
+    )
+    .unwrap();
+    for (png, oversized_index, problem) in [
+        (
+            b"\x89PNG\r\n\x1a\nvalid".to_vec(),
+            true,
+            "artwork index exceeds",
+        ),
+        (b"not a PNG".to_vec(), false, "invalid PNG signature"),
+        (artwork::oversized_png(), false, "artwork PNG exceeds"),
+    ] {
+        fs::write(generation.join("image.png"), &png).unwrap();
+        let index = serde_json::json!({
+            "schemaVersion":"akdp-images/v1","baselineVersion":"a","currentVersion":"a",
+            "artworks":{"fixture":{"large":{"file":"image.png","w":1,"h":1,"bytes":png.len(),
+                "sha256":format!("{:x}",sha2::Sha256::digest(&png))}}}
+        });
+        let bytes = if oversized_index {
+            artwork::oversized_index(&index)
+        } else {
+            serde_json::to_vec(&index).unwrap()
+        };
+        fs::write(generation.join("index.json"), bytes).unwrap();
+        let out = f
+            .command()
+            .env("PRTS_DATA_DB", &db)
+            .env("PRTS_IMAGE_DIR", &images)
+            .env("LOCAL_IMAGE", "true")
+            .args(["data", "verify", "-o", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(
+            json(&out)["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| {
+                    check["name"] == "images"
+                        && check["status"] == "error"
+                        && check["message"]
+                            .as_str()
+                            .is_some_and(|s| s.contains(problem))
+                }),
+            "{out:?}"
+        );
+    }
 }
 
 #[test]
@@ -484,4 +551,68 @@ fn bundled_zip_archives_pass_status_and_verify_and_detect_corrupt_entries() {
         .unwrap()
         .iter()
         .any(|c| c["name"] == "levels" && c["status"] == "error"));
+}
+
+#[test]
+fn doctor_reports_release_signature_status_across_source_modes() {
+    use base64::Engine as _;
+    use ring::signature::KeyPair as _;
+
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let keypair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let keynum = 0xCAFE_BABE_0000_0001u64.to_le_bytes();
+    let mut pub_blob = Vec::with_capacity(42);
+    pub_blob.extend_from_slice(b"Ed");
+    pub_blob.extend_from_slice(&keynum);
+    pub_blob.extend_from_slice(keypair.public_key().as_ref());
+    let custom_pubkey = base64::engine::general_purpose::STANDARD.encode(&pub_blob);
+
+    let f = Fixture::new();
+
+    // 1. Default source: official_required.
+    let out = f.command().args(["doctor", "-o", "json"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body = json(&out);
+    assert_eq!(body["release_signature"]["mode"], "official_required");
+    assert_eq!(body["release_signature"]["enforced"], true);
+    assert!(body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "release_signature" && c["status"] == "ok"));
+
+    // 2. Custom source without pubkey: custom_disabled, ok status, neutral message.
+    let out = f
+        .command()
+        .env("PRTS_DATA_SOURCE_REPO", "team/assets")
+        .args(["doctor", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body = json(&out);
+    assert_eq!(body["release_signature"]["mode"], "custom_disabled");
+    assert_eq!(body["release_signature"]["enforced"], false);
+    assert!(body["checks"].as_array().unwrap().iter().any(|c| {
+        c["name"] == "release_signature"
+            && c["status"] == "ok"
+            && c["message"].as_str().is_some_and(|m| m.contains("未启用"))
+    }));
+
+    // 3. Custom source WITH pubkey: custom_required with keyId.
+    let out = f
+        .command()
+        .env("PRTS_DATA_SOURCE_REPO", "team/assets")
+        .env("PRTS_DATA_SOURCE_PUBKEY", &custom_pubkey)
+        .args(["doctor", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body = json(&out);
+    assert_eq!(body["release_signature"]["mode"], "custom_required");
+    assert_eq!(body["release_signature"]["enforced"], true);
+    assert_eq!(
+        body["release_signature"]["key_ids"],
+        serde_json::json!(["CAFEBABE00000001"])
+    );
 }

@@ -1,13 +1,15 @@
-//! Exercise configured JSON sources through the actual startup scheduler.
+//! Exercise configured JSON sources through background workers and one-shot syncs.
 use async_trait::async_trait;
 use prts_mcp_rust::{
     config::RuntimeConfig,
     storage::write_zip_entries,
     sync::{
+        control::Control,
         datasets,
-        scheduler::run_startup_sync,
-        source_guard,
+        jobs::Coordinator,
+        once, source_guard,
         transport::{DownloadStats, Transport, TransportError},
+        workers,
     },
 };
 use serde_json::{json, Value};
@@ -16,6 +18,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 struct Temp(PathBuf);
@@ -134,14 +137,36 @@ async fn json_pair_and_story_are_isolated_even_with_identical_version_ids() {
     let temp = Temp::new();
     let mut paths = Vec::new();
     for slug in ["team/source-a", "team/source-b"] {
-        let config = Arc::new(config(&temp.0.join("runtime"), slug));
-        let mut default_config = (*config).clone();
+        let config = config(&temp.0.join("runtime"), slug);
+        let mut default_config = config.clone();
         default_config.data_source = Default::default();
         let default_app = prts_mcp_rust::app::App::try_with_config(default_config).unwrap();
         assert!(default_app.data.snapshot().excel_root.is_none());
         source_guard::prepare(&config).unwrap();
         let fixture = Arc::new(fixture(&temp.0.join("fixtures"), slug));
-        run_startup_sync(config.clone(), fixture.clone(), true).await;
+        let owner = Coordinator::new(Arc::new(config.clone()), fixture.clone());
+        workers::start(owner.clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let list = owner.list();
+            let jobs = list["jobs"].as_array().unwrap();
+            let game_done = jobs
+                .iter()
+                .any(|j| j["target"] == "game" && j["status"] == "succeeded");
+            let story_done = jobs
+                .iter()
+                .any(|j| j["target"] == "story" && j["status"] == "succeeded");
+            if game_done && story_done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background workers did not finish for {slug}: {list}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        owner.stop();
+        owner.drain().await;
         assert!(config
             .gamedata_path
             .parent()
@@ -167,13 +192,19 @@ async fn json_pair_and_story_are_isolated_even_with_identical_version_ids() {
                 .join(".gamedata_pair.json"),
         )
         .unwrap();
-        let offline = Arc::new(Fixture {
+        let offline = Fixture {
             slug: slug.into(),
             assets: HashMap::new(),
             requests: Mutex::new(vec![]),
             offline: true,
-        });
-        run_startup_sync(config.clone(), offline, true).await;
+        };
+        let report = once::run(&config, "game", &offline, Control::background())
+            .await
+            .unwrap();
+        assert_eq!(report.results.len(), 3);
+        for result in report.results {
+            assert_eq!(result.status, "offline_fallback", "{}", result.target);
+        }
         assert_eq!(
             std::fs::read(
                 config

@@ -1,9 +1,14 @@
+#[path = "support/artwork.rs"]
+mod artwork;
+
 use async_trait::async_trait;
+use prts_mcp_rust::config::DataSource;
 use prts_mcp_rust::sync::{
-    images_meta::active_generation,
-    images_sync::{sync_images, ImagesSyncOpts},
+    images_meta::{active_generation, load_meta},
+    images_sync::{sync_images as production_sync_images, ImagesSyncOpts},
+    images_v2_sync,
     transport::{DownloadStats, Transport, TransportError},
-    types::SyncStatus,
+    types::{SyncResult, SyncStatus},
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -11,8 +16,103 @@ use std::{
     collections::HashMap,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
+
+/// Direct helper invoking the dormant `images_v2_sync::run_selected` module
+/// now that `images_sync::sync_images` no longer auto-probes `images2-*`
+/// (ADR-0032).
+async fn sync_images(root: &Path, transport: &dyn Transport, opts: ImagesSyncOpts) -> SyncResult {
+    let offline = |error: &str| {
+        if active_generation(root).is_some() {
+            let ver = load_meta(root).and_then(|m| {
+                m.get("currentVersion")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
+            SyncResult::new(SyncStatus::OfflineFallback, ver, Some(error.to_string()))
+        } else {
+            SyncResult::new(SyncStatus::NoData, None, Some(error.to_string()))
+        }
+    };
+    let source = DataSource::default();
+    let Some(releases) =
+        prts_mcp_rust::sync::discovery::list_releases(transport, &source, 10_000).await
+    else {
+        return offline("Network unavailable");
+    };
+    let v2 = releases
+        .iter()
+        .filter(|r| {
+            r["tag_name"].as_str().is_some_and(|tag| {
+                tag.starts_with("images2-") && !tag.starts_with("images2-baseline-")
+            })
+        })
+        .max_by_key(|r| r["tag_name"].as_str().unwrap_or_default())
+        .cloned();
+    let Some(release) = v2 else {
+        return offline("No v2 release available; keeping active v2 generation");
+    };
+    let tag = release["tag_name"].as_str().unwrap_or_default();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join(".images-writer.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let lease = Arc::new(lock);
+    match images_v2_sync::run_selected(root, transport, &source, opts.include_original, tag, lease)
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => offline(&error),
+    }
+}
+
+#[tokio::test]
+async fn production_sync_images_never_auto_probes_images2_releases_per_adr_0032() {
+    let root = Temp::new();
+    let mut world = World::new();
+    world.add("26-01-01", None, b"first");
+    // Only `images2-*` exists remotely -> production `sync_images` MUST NOT touch it.
+    let result = production_sync_images(&root.0, &world, opts()).await;
+    assert_eq!(result.status, SyncStatus::NoData);
+    assert_eq!(
+        result.error.as_deref(),
+        Some("No images delta release found")
+    );
+    assert!(
+        world.downloads.lock().unwrap().is_empty(),
+        "production sync_images must not download any images2-* asset"
+    );
+    assert!(active_generation(&root.0).is_none());
+}
+
+#[tokio::test]
+async fn on_disk_v2_generation_remains_readable_by_readonly_inspection() {
+    let root = Temp::new();
+    let mut world = World::new();
+    world.add("26-01-01", None, b"readable-v2");
+    assert_eq!(
+        sync_images(&root.0, &world, opts()).await.status,
+        SyncStatus::Updated
+    );
+    let gen = active_generation(&root.0).expect("v2 generation active");
+    let index_bytes = std::fs::read(gen.join("index.json")).unwrap();
+    let value: Value = serde_json::from_slice(&index_bytes).unwrap();
+    let parsed = prts_mcp_rust::contracts::images::parse_index(&value).expect("v2 index readable");
+    assert_eq!(parsed.current_version, "26-01-01");
+    let variant = &parsed.artworks["a"].variants["large"];
+    let disk_bytes = std::fs::read(gen.join(&variant.file)).unwrap();
+    assert_eq!(disk_bytes, png(b"readable-v2"));
+    assert_eq!(hash(&disk_bytes), variant.sha256);
+}
+fn png(payload: &[u8]) -> Vec<u8> {
+    [b"\x89PNG\r\n\x1a\n".as_slice(), payload].concat()
+}
+
 fn hash(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
@@ -28,6 +128,7 @@ struct World {
     releases: Vec<Value>,
     files: HashMap<String, Vec<u8>>,
     downloads: Mutex<Vec<String>>,
+    pause_index: Option<tokio::sync::Notify>,
 }
 impl World {
     fn new() -> Self {
@@ -35,9 +136,14 @@ impl World {
             releases: vec![],
             files: HashMap::new(),
             downloads: Mutex::new(vec![]),
+            pause_index: None,
         }
     }
     fn add(&mut self, version: &str, previous: Option<&Value>, data: &[u8]) -> Value {
+        self.add_raw(version, previous, &png(data))
+    }
+
+    fn add_raw(&mut self, version: &str, previous: Option<&Value>, data: &[u8]) -> Value {
         let archive = zip("a.png", data);
         let file = format!("{version}.zip");
         let part = json!({"file":file,"bytes":archive.len(),"sha256":hash(&archive),"group":"chararts-large","members":{"a.png":{"bytes":data.len(),"sha256":hash(data),"group":"chararts-large"}}});
@@ -96,6 +202,13 @@ impl Transport for World {
             .files
             .get(key)
             .ok_or_else(|| TransportError::Network("missing fixture".into()))?;
+        if key.ends_with("/index.json") {
+            if let Some(ready) = &self.pause_index {
+                std::fs::write(dest, b"{").unwrap();
+                ready.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
         std::fs::write(dest, bytes).unwrap();
         Ok(DownloadStats {
             bytes: bytes.len() as u64,
@@ -149,7 +262,7 @@ async fn changed_existing_image_uses_only_new_delta() {
     );
     assert_eq!(
         std::fs::read(active_generation(&root.0).unwrap().join("a.png")).unwrap(),
-        b"changed"
+        png(b"changed")
     );
     assert_eq!(
         sync_images(&root.0, &w, opts()).await.status,
@@ -254,7 +367,8 @@ async fn original_toggle_fetches_only_missing_group_and_removes_disabled_files()
     let root = Temp::new();
     let mut world = World::new();
     let mut index = world.add("26-01-01", None, b"large");
-    let bytes = b"original";
+    let bytes = png(b"original");
+    let bytes = bytes.as_slice();
     let archive = zip("o.png", bytes);
     index["artworks"]["a"]["original"] =
         json!({"file":"o.png","w":2,"h":2,"bytes":bytes.len(),"sha256":hash(bytes)});
@@ -316,7 +430,8 @@ async fn verified_part_cache_is_reused_after_failed_activation() {
     .unwrap();
     let mut world = World::new();
     let mut index = world.add("26-01-01", None, b"first");
-    let data = b"second";
+    let data = png(b"second");
+    let data = data.as_slice();
     let archive = zip("b.png", data);
     index["artworks"]["b"] = json!({"shard":"chararts","large":{"file":"b.png","w":1,"h":1,"bytes":data.len(),"sha256":hash(data)}});
     index["baselineParts"].as_array_mut().unwrap().push(json!({"file":"second.zip","bytes":archive.len(),"sha256":hash(&archive),"group":"chararts-large","members":{"b.png":{"bytes":data.len(),"sha256":hash(data),"group":"chararts-large"}}}));
@@ -355,14 +470,15 @@ async fn verified_part_cache_is_reused_after_failed_activation() {
 #[tokio::test]
 async fn old_v1_generations_migrate_by_verified_bytes_without_mutating_old_files() {
     for (version, old_bytes, expect_part) in [
-        ("25-10-01", b"current".as_slice(), false),
-        ("26-01-01", b"stale".as_slice(), true),
+        ("25-10-01", png(b"current"), false),
+        ("26-01-01", png(b"stale"), true),
     ] {
         let root = Temp::new();
         let mut world = World::new();
         world.add("26-04-01", None, b"current");
         let old = root.0.join(".releases/legacy");
         std::fs::create_dir_all(&old).unwrap();
+        let old_bytes = old_bytes.as_slice();
         std::fs::write(old.join("a.png"), old_bytes).unwrap();
         std::fs::write(old.join("index.json"), serde_json::to_vec(&json!({"schemaVersion":"akdp-images/v1","baselineVersion":version,"currentVersion":version,"shards":{},"artworks":{"a":{"shard":"chararts","large":{"file":"a.png","w":1,"h":1,"bytes":old_bytes.len(),"sha256":hash(old_bytes)}}}})).unwrap()).unwrap();
         std::fs::write(root.0.join(".images_meta.json"), serde_json::to_vec(&json!({"schemaVersion":"akdp-images/v1","baselineVersion":version,"currentVersion":version,"generation_root":".releases/legacy","shardsSynced":[]})).unwrap()).unwrap();
@@ -375,7 +491,7 @@ async fn old_v1_generations_migrate_by_verified_bytes_without_mutating_old_files
         );
         assert_eq!(
             std::fs::read(active_generation(&root.0).unwrap().join("a.png")).unwrap(),
-            b"current"
+            png(b"current")
         );
         assert_eq!(std::fs::read(old.join("a.png")).unwrap(), old_bytes);
     }
@@ -402,7 +518,8 @@ async fn unrecoverable_reused_file_falls_back_to_baseline_parts() {
     let root = Temp::new();
     let mut world = World::new();
     let mut base = world.add("26-01-01", None, b"first");
-    let data = b"second";
+    let data = png(b"second");
+    let data = data.as_slice();
     let archive = zip("b.png", data);
     let artwork = json!({"shard":"chararts","large":{"file":"b.png","w":1,"h":1,"bytes":data.len(),"sha256":hash(data)}});
     base["artworks"]["b"] = artwork.clone();
@@ -443,7 +560,10 @@ async fn unrecoverable_reused_file_falls_back_to_baseline_parts() {
         ]
     );
     let generation = active_generation(&root.0).unwrap();
-    assert_eq!(std::fs::read(generation.join("a.png")).unwrap(), b"changed");
+    assert_eq!(
+        std::fs::read(generation.join("a.png")).unwrap(),
+        png(b"changed")
+    );
     assert_eq!(std::fs::read(generation.join("b.png")).unwrap(), data);
 }
 
@@ -467,7 +587,7 @@ async fn delta_member_that_misses_the_target_digest_keeps_previous_generation() 
         .as_deref()
         .is_some_and(|error| error.contains("target mismatch: a.png")));
     assert_eq!(active_generation(&root.0).unwrap(), before);
-    assert_eq!(std::fs::read(before.join("a.png")).unwrap(), b"first");
+    assert_eq!(std::fs::read(before.join("a.png")).unwrap(), png(b"first"));
 }
 
 #[tokio::test]
@@ -475,7 +595,8 @@ async fn mid_chain_fallback_resumes_walk_without_refetching() {
     let root = Temp::new();
     let mut world = World::new();
     let mut base = world.add("26-01-01", None, b"first");
-    let data = b"stable";
+    let data = png(b"stable");
+    let data = data.as_slice();
     let archive = zip("b.png", data);
     let artwork = json!({"shard":"chararts","large":{"file":"b.png","w":1,"h":1,"bytes":data.len(),"sha256":hash(data)}});
     base["artworks"]["b"] = artwork.clone();
@@ -522,7 +643,10 @@ async fn mid_chain_fallback_resumes_walk_without_refetching() {
         ]
     );
     let generation = active_generation(&root.0).unwrap();
-    assert_eq!(std::fs::read(generation.join("a.png")).unwrap(), b"third");
+    assert_eq!(
+        std::fs::read(generation.join("a.png")).unwrap(),
+        png(b"third")
+    );
     assert_eq!(std::fs::read(generation.join("b.png")).unwrap(), data);
 }
 
@@ -614,6 +738,8 @@ async fn unchanged_generation_recovers_expired_orphans_only() {
     world.add("26-01-01", None, b"image");
     sync_images(&root.0, &world, opts()).await;
     let active = active_generation(&root.0).unwrap();
+    assert!(!root.0.join(".index.tmp").exists());
+    std::fs::write(root.0.join(".index.tmp"), b"abandoned").unwrap();
     let rel = root.0.join(".releases");
     for name in ["v2-orphan", "v2-recent", ".v2-abandoned.tmp", "unrelated"] {
         std::fs::create_dir(rel.join(name)).unwrap();
@@ -626,8 +752,213 @@ async fn unchanged_generation_recovers_expired_orphans_only() {
         SyncStatus::UpToDate
     );
     assert!(active.exists());
+    assert!(!root.0.join(".index.tmp").exists());
     assert!(rel.join("v2-recent").exists());
     assert!(rel.join("unrelated").exists());
     assert!(!rel.join("v2-orphan").exists());
     assert!(!rel.join(".v2-abandoned.tmp").exists());
+}
+
+#[tokio::test]
+async fn cancelled_index_download_removes_partial_file() {
+    let root = Temp::new();
+    let mut world = World::new();
+    world.add("001", None, b"image");
+    world.pause_index = Some(tokio::sync::Notify::new());
+    let ready = world.pause_index.as_ref().unwrap().notified();
+    let mut sync = Box::pin(sync_images(&root.0, &world, opts()));
+    tokio::select! {
+        _ = ready => (),
+        result = &mut sync => panic!("unexpected sync completion: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("index download did not start"),
+    }
+    let tmp = root.0.join(".index.tmp");
+    assert!(tmp.is_file());
+    drop(sync);
+    assert!(!tmp.exists());
+}
+
+#[tokio::test]
+async fn predecessor_limit_and_invalid_indexes_leave_no_temporary_file() {
+    let root = Temp::new();
+    let mut w = World::new();
+    let mut prior = w.add("000", None, b"first");
+    for i in 1..=129 {
+        prior = w.add(&format!("{i:03}"), Some(&prior), b"changed");
+    }
+    let result = sync_images(&root.0, &w, opts()).await;
+    assert!(result.error.unwrap().contains("hop limit"));
+    assert_eq!(w.downloads.lock().unwrap().len(), 129);
+    assert!(!root.0.join(".index.tmp").exists());
+    assert!(active_generation(&root.0).is_none());
+
+    w.files
+        .insert("images2-129/index.json".into(), b"{".to_vec());
+    let result = sync_images(&root.0, &w, opts()).await;
+    assert_eq!(result.status, SyncStatus::NoData);
+    assert!(!root.0.join(".index.tmp").exists());
+}
+
+#[tokio::test]
+async fn invalid_artwork_cannot_replace_v2_generation() {
+    let root = Temp::new();
+    let mut world = World::new();
+    let base = world.add("001", None, b"old");
+    assert_eq!(
+        sync_images(&root.0, &world, opts()).await.status,
+        SyncStatus::Updated
+    );
+    let active = active_generation(&root.0).unwrap();
+    let index = world.add("002", Some(&base), b"candidate");
+    world.files.insert(
+        "images2-002/index.json".into(),
+        artwork::oversized_index(&index),
+    );
+    for (version, problem) in [
+        ("002", "download exceeds"),
+        ("003", "invalid PNG signature"),
+        ("004", "exceeds 32 MiB"),
+    ] {
+        if version == "003" {
+            world.add_raw(version, Some(&base), b"not a PNG");
+        } else if version == "004" {
+            world.add_raw(version, Some(&base), &artwork::oversized_png());
+        }
+        let result = sync_images(&root.0, &world, opts()).await;
+        assert_eq!(result.status, SyncStatus::OfflineFallback, "{result:?}");
+        assert!(
+            result.error.as_deref().is_some_and(|e| e.contains(problem)),
+            "{result:?}"
+        );
+        assert_eq!(active_generation(&root.0).unwrap(), active);
+        assert_eq!(std::fs::read(active.join("a.png")).unwrap(), png(b"old"));
+        assert!(!root.0.join(".index.tmp").exists());
+    }
+}
+
+#[tokio::test]
+async fn matching_digest_cannot_reuse_non_png_from_old_generation() {
+    let root = Temp::new();
+    let mut world = World::new();
+    world.add("001", None, b"old");
+    sync_images(&root.0, &world, opts()).await;
+    let active = active_generation(&root.0).unwrap();
+    let invalid = b"not a PNG";
+    std::fs::write(active.join("a.png"), invalid).unwrap();
+    world.add_raw("002", None, invalid);
+    world.downloads.lock().unwrap().clear();
+    let result = sync_images(&root.0, &world, opts()).await;
+    assert_eq!(result.status, SyncStatus::OfflineFallback);
+    assert!(world
+        .downloads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|url| url.ends_with("002.zip")));
+    assert_eq!(active_generation(&root.0).unwrap(), active);
+}
+
+#[tokio::test]
+async fn superseded_non_png_is_verified_but_only_final_delta_is_materialized() {
+    let root = Temp::new();
+    let mut world = World::new();
+    let base = world.add_raw("001", None, b"not a PNG");
+    world.add("002", Some(&base), b"replacement");
+    let result = sync_images(&root.0, &world, opts()).await;
+    assert_eq!(result.status, SyncStatus::Updated, "{result:?}");
+    let active = active_generation(&root.0).unwrap();
+    assert_eq!(
+        std::fs::read(active.join("a.png")).unwrap(),
+        png(b"replacement")
+    );
+    assert!(world
+        .downloads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|key| key == "images2-baseline-001/001.zip"));
+}
+
+#[tokio::test]
+async fn wrong_digest_in_superseded_member_still_blocks_activation() {
+    let root = Temp::new();
+    let mut world = World::new();
+    let mut base = world.add_raw("001", None, b"not a PNG");
+    base["baselineParts"][0]["members"]["a.png"]["sha256"] = json!(hash(b"different"));
+    world.files.insert(
+        "images2-001/index.json".into(),
+        serde_json::to_vec(&base).unwrap(),
+    );
+    world.add("002", Some(&base), b"replacement");
+    let result = sync_images(&root.0, &world, opts()).await;
+    assert_eq!(result.status, SyncStatus::NoData);
+    assert_eq!(result.error.as_deref(), Some("member digest mismatch"));
+    assert!(active_generation(&root.0).is_none());
+}
+
+#[tokio::test]
+async fn oversized_active_v2_index_forces_rebuild_without_reuse() {
+    let root = Temp::new();
+    let mut world = World::new();
+    let index = world.add("002", None, b"image");
+    sync_images(&root.0, &world, opts()).await;
+    let before = active_generation(&root.0).unwrap();
+    std::fs::write(before.join("index.json"), artwork::oversized_index(&index)).unwrap();
+    world.downloads.lock().unwrap().clear();
+
+    let result = sync_images(&root.0, &world, opts()).await;
+    assert_eq!(result.status, SyncStatus::Updated, "{result:?}");
+    let repaired = active_generation(&root.0).unwrap();
+    assert_ne!(repaired, before);
+    assert_eq!(
+        std::fs::read(repaired.join("index.json")).unwrap(),
+        serde_json::to_vec(&index).unwrap()
+    );
+    assert!(world
+        .downloads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|key| key.ends_with(".zip")));
+}
+
+#[tokio::test]
+async fn oversized_active_v2_index_cannot_lower_same_source_version_floor() {
+    let root = Temp::new();
+    let mut current = World::new();
+    let index = current.add("002", None, b"new");
+    sync_images(&root.0, &current, opts()).await;
+    let before = active_generation(&root.0).unwrap();
+    let pointer = root.0.join(".images_meta.json");
+    let meta = std::fs::read(&pointer).unwrap();
+    std::fs::write(before.join("index.json"), artwork::oversized_index(&index)).unwrap();
+
+    let mut stale = World::new();
+    stale.add("001", None, b"old");
+    let result = sync_images(&root.0, &stale, opts()).await;
+    assert_eq!(
+        result.error.as_deref(),
+        Some("refusing image version downgrade")
+    );
+    assert_eq!(std::fs::read(pointer).unwrap(), meta);
+    assert_eq!(std::fs::read(before.join("a.png")).unwrap(), png(b"new"));
+}
+
+#[tokio::test]
+async fn unreadable_prior_index_prevents_reuse_of_matching_png() {
+    let root = Temp::new();
+    let mut world = World::new();
+    world.add("001", None, b"same");
+    sync_images(&root.0, &world, opts()).await;
+    let before = active_generation(&root.0).unwrap();
+    std::fs::write(before.join("index.json"), b"{").unwrap();
+    world.downloads.lock().unwrap().clear();
+
+    world.add("002", None, b"same");
+    let result = sync_images(&root.0, &world, opts()).await;
+    assert_eq!(result.status, SyncStatus::Updated, "{result:?}");
+    assert_eq!(
+        *world.downloads.lock().unwrap(),
+        ["images2-002/index.json", "images2-baseline-002/002.zip"]
+    );
 }

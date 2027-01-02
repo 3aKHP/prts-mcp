@@ -11,18 +11,68 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::Duration;
+
+const SINGLE_FLIGHT_POLL: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
+struct SlotState {
+    value: Option<Arc<dyn Any + Send + Sync>>,
+    loading: bool,
+}
+
+#[derive(Default)]
+struct DatasetSlot {
+    state: Mutex<SlotState>,
+    ready: Condvar,
+    loaded: AtomicBool,
+}
+
+struct LoadGuard<'a> {
+    slot: &'a DatasetSlot,
+    done: bool,
+}
+
+impl Drop for LoadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.slot
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .loading = false;
+            self.slot.ready.notify_all();
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Datasets {
-    slots: Mutex<HashMap<String, Arc<Slot>>>,
+    slots: RwLock<HashMap<String, Arc<DatasetSlot>>>,
 }
-
-type Slot = Mutex<Option<Arc<dyn Any + Send + Sync>>>;
 
 impl Datasets {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn lookup(&self, name: &str) -> Option<Arc<DatasetSlot>> {
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    fn slot(&self, name: &str) -> Arc<DatasetSlot> {
+        if let Some(slot) = self.lookup(name) {
+            return slot;
+        }
+        // Another reader may have filled the miss before we acquired the write lock.
+        let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(slots.entry(name.to_owned()).or_default())
     }
 
     /// `get_or_load`: return the cached parse, or run `load` once and cache
@@ -44,46 +94,119 @@ impl Datasets {
         load: impl FnOnce() -> Result<T, String>,
         count_of: impl FnOnce(&T) -> u64,
     ) -> Result<Arc<T>, String> {
+        self.get_or_load_with_metric(name, load, |v| Some(count_of(v)))
+    }
+
+    /// Loaded-null variant: caches `Option<T>` while publishing `None` through
+    /// the generation gate as `{loaded: false, count: 0}` atomically inside
+    /// cache publication (before the final caller cancellation check).
+    pub(crate) fn get_or_load_optional<T: Send + Sync + 'static>(
+        &self,
+        name: &str,
+        load: impl FnOnce() -> Result<Option<T>, String>,
+        count_of: impl FnOnce(&T) -> u64,
+    ) -> Result<Arc<Option<T>>, String> {
+        self.get_or_load_with_metric(name, load, |opt| opt.as_ref().map(count_of))
+    }
+
+    fn get_or_load_with_metric<T: Send + Sync + 'static>(
+        &self,
+        name: &str,
+        load: impl FnOnce() -> Result<T, String>,
+        metric_of: impl FnOnce(&T) -> Option<u64>,
+    ) -> Result<Arc<T>, String> {
         // Serialize a cold load per slot, not per dataset collection: derived
         // loaders may acquire other slots in this same generation.
-        let slot = {
-            let mut slots = self.slots.lock().expect("datasets lock");
-            Arc::clone(slots.entry(name.to_string()).or_default())
-        };
-        let mut cached = slot.lock().expect("dataset slot lock");
-        if let Some(hit) = cached.as_ref() {
-            if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
-                crate::diagnostics::record_hit(name);
-                return Ok(typed);
+        let slot = self.slot(name);
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            crate::text::cancellation::check()?;
+            if let Some(hit) = state.value.as_ref() {
+                if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
+                    crate::diagnostics::record_hit(name);
+                    return Ok(typed);
+                }
             }
+            if !state.loading {
+                state.loading = true;
+                break;
+            }
+            let (next, _) = slot
+                .ready
+                .wait_timeout(state, SINGLE_FLIGHT_POLL)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
         }
+        drop(state);
+
+        let mut guard = LoadGuard {
+            slot: &slot,
+            done: false,
+        };
         crate::diagnostics::record_miss(name);
         let value = match load() {
             Ok(value) => value,
             Err(err) => {
-                crate::diagnostics::record_load_failed(name);
+                if crate::text::cancellation::check().is_ok() {
+                    crate::diagnostics::record_load_failed(name);
+                }
                 return Err(err);
             }
         };
-        let count = count_of(&value);
+        let metric = metric_of(&value);
         let value = Arc::new(value);
-        crate::diagnostics::record_loaded(name, count);
-        *cached = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
+        {
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.value = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
+            state.loading = false;
+            slot.loaded.store(true, Ordering::Release);
+            guard.done = true;
+            match metric {
+                Some(count) => crate::diagnostics::record_loaded(name, count),
+                None => crate::diagnostics::record_loaded_absent(name),
+            }
+        }
+        slot.ready.notify_all();
+        crate::text::cancellation::check()?;
         Ok(value)
     }
 
-    /// Slot count (diagnostics / tests).
+    /// Per-generation internal state not tracked in `/debug/cache` diagnostics.
+    pub(crate) fn get_or_init_state<T: Default + Send + Sync + 'static>(
+        &self,
+        name: &str,
+    ) -> Arc<T> {
+        let slot = self.slot(name);
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = state.value.as_ref() {
+            if let Ok(typed) = Arc::clone(hit).downcast::<T>() {
+                return typed;
+            }
+        }
+        let value = Arc::new(T::default());
+        state.value = Some(Arc::clone(&value) as Arc<dyn Any + Send + Sync>);
+        slot.loaded.store(true, Ordering::Release);
+        value
+    }
+
+    /// Atomic per-slot readiness check: true iff `name` already has a published
+    /// cache entry in this generation, unaffected by concurrent cache-hit
+    /// contention on the slot mutex.
+    pub(crate) fn is_loaded(&self, name: &str) -> bool {
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .is_some_and(|slot| slot.loaded.load(Ordering::Acquire))
+    }
+
+    /// Count published slots without waiting on in-flight loads.
     pub fn len(&self) -> usize {
-        let slots: Vec<_> = self
-            .slots
-            .lock()
-            .expect("datasets lock")
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
-            .collect();
-        slots
-            .iter()
-            .filter(|slot| slot.lock().expect("dataset slot lock").is_some())
+            .filter(|slot| slot.loaded.load(Ordering::Acquire))
             .count()
     }
 
@@ -95,6 +218,60 @@ impl Datasets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_reads_and_len_proceed_during_a_cold_load() {
+        use std::sync::mpsc;
+        let ds = Datasets::new();
+        let cached = ds.get_or_load("hot", || Ok(42)).unwrap();
+        std::thread::scope(|scope| {
+            let (started, ready) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            scope.spawn(|| {
+                ds.get_or_load("cold", move || {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(1)
+                })
+                .unwrap()
+            });
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            // Existing keys must require only shared access to the map.
+            let read = ds.slots.read().unwrap();
+            let (done, results) = mpsc::channel();
+            for _ in 0..4 {
+                let done = done.clone();
+                let (ds, cached) = (&ds, &cached);
+                scope.spawn(move || {
+                    assert!(ds.is_loaded("hot"));
+                    assert!(!ds.is_loaded("cold"));
+                    assert_eq!(ds.len(), 1);
+                    let hit = ds.get_or_load("hot", || Ok(0)).unwrap();
+                    assert!(Arc::ptr_eq(cached, &hit));
+                    done.send(()).unwrap();
+                });
+            }
+            let complete = (0..4).all(|_| results.recv_timeout(Duration::from_secs(2)).is_ok());
+            drop(read);
+            release.send(()).unwrap();
+            assert!(complete);
+        });
+        assert_eq!(ds.len(), 2);
+    }
+
+    #[test]
+    fn poisoned_map_and_slot_recover() {
+        let ds = Datasets::new();
+        let slot = ds.slot("x");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _write = ds.slots.write().unwrap();
+            let _state = slot.state.lock().unwrap();
+            panic!("poison locks");
+        }));
+        assert_eq!(*ds.get_or_load("x", || Ok(1)).unwrap(), 1);
+        assert_eq!(*ds.get_or_load("y", || Ok(2)).unwrap(), 2);
+        assert_eq!(ds.len(), 2);
+    }
 
     #[test]
     fn caches_success_and_retries_failure() {
@@ -160,5 +337,84 @@ mod tests {
         assert_eq!(loads.load(Ordering::SeqCst), 1);
         assert!(values.iter().all(|value| Arc::ptr_eq(value, &values[0])));
         assert_eq!(ds.len(), 2);
+    }
+
+    #[test]
+    fn cancelled_cold_load_waiter_exits_while_builder_runs() {
+        use std::sync::mpsc;
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let ds = Arc::new(Datasets::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let release_guard = ReleaseOnDrop(Arc::clone(&release));
+
+        let b_ds = Arc::clone(&ds);
+        let b_release = Arc::clone(&release);
+        let builder = std::thread::spawn(move || {
+            b_ds.get_or_load("slow", || {
+                let _ = entered_tx.send(());
+                while !b_release.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(vec![42i64])
+            })
+            .unwrap()
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("builder should start");
+
+        let token = Arc::new(AtomicBool::new(false));
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let w_ds = Arc::clone(&ds);
+        let w_token = Arc::clone(&token);
+        let waiter = std::thread::spawn(move || {
+            let _scope = crate::text::cancellation::Scope::enter(w_token);
+            let res = w_ds.get_or_load("slow", || Ok(vec![99i64]));
+            let _ = waiter_tx.send(res);
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        token.store(true, Ordering::Release);
+
+        // Waiter must exit promptly (bounded wait) while builder is still blocked.
+        let waiter_res = waiter_rx.recv_timeout(Duration::from_secs(2));
+        let builder_still_blocked = !release.load(Ordering::Acquire);
+        drop(release_guard);
+        let built = builder.join().unwrap();
+        let _ = waiter.join();
+
+        let waiter_err = waiter_res
+            .expect("cancelled waiter timed out while builder was running")
+            .expect_err("cancelled waiter must fail");
+        assert!(!waiter_err.is_empty());
+        assert!(builder_still_blocked);
+        assert_eq!(*built, vec![42]);
+    }
+
+    #[test]
+    fn completed_raw_load_is_cached_for_fresh_callers_even_when_initiator_expires() {
+        let ds = Datasets::new();
+        let token = Arc::new(AtomicBool::new(false));
+        let err = {
+            let _scope = crate::text::cancellation::Scope::enter(Arc::clone(&token));
+            ds.get_or_load("raw_table", || {
+                token.store(true, Ordering::Release);
+                Ok(vec![1i64, 2, 3])
+            })
+        }
+        .expect_err("expired initiator still observes cancellation");
+        assert!(!err.is_empty());
+        assert!(ds.is_loaded("raw_table"));
+        let cached = ds
+            .get_or_load("raw_table", || Ok(vec![99i64]))
+            .expect("fresh caller reuses completed raw load");
+        assert_eq!(*cached, vec![1, 2, 3]);
     }
 }

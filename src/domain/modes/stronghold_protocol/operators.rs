@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::app::DataView;
 use crate::domain::operator::{character_for, resolve_char_id};
+use crate::domain::view::DataView;
 
 use super::super::{ModeEntryDetail, ModeLink, ModeLinkTarget, ModeNodeSummary};
 use super::categories::{append_field, yes_no, Bond};
@@ -136,12 +136,18 @@ pub(super) fn mount(
     let mut entries = Vec::new();
     for (id, shop) in std::mem::take(&mut season.char_shop_chess_datas) {
         let char_id = nonempty(shop.char_id.as_deref());
-        let operator_name = char_id.and_then(|id| {
-            operator_names
-                .entry(id.to_owned())
-                .or_insert_with(|| character_name(view, id))
-                .clone()
-        });
+        let operator_name = match char_id {
+            Some(id) => {
+                if let Some(cached) = operator_names.get(id) {
+                    cached.clone()
+                } else {
+                    let resolved = character_name_checked(view, id)?;
+                    operator_names.insert(id.to_owned(), resolved.clone());
+                    resolved
+                }
+            }
+            None => None,
+        };
         let name = operator_name
             .as_deref()
             .or(char_id)
@@ -381,6 +387,19 @@ impl ModeEntry for GarrisonEntry {
             links,
         }
     }
+}
+
+fn character_name_checked(view: &DataView, id: &str) -> Result<Option<String>, String> {
+    let character = match character_for(view, Some(id)) {
+        Ok(character) => character,
+        Err(err) if crate::text::cancellation::check().is_err() => return Err(err),
+        Err(_) => return Ok(None),
+    };
+    Ok(character
+        .get(id)
+        .and_then(|v| v.get("name"))
+        .and_then(|v| nonempty(v.as_str()))
+        .map(str::to_owned))
 }
 
 fn character_name(view: &DataView, id: &str) -> Option<String> {

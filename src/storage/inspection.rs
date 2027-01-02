@@ -3,6 +3,7 @@ use super::{
     database::DatabaseCandidate, identity::path_token, store::MAX_ZIP_ENTRY_BYTES, DirectoryStore,
     JsonStore, ZipStore,
 };
+use crate::contracts::images::INDEX_FILE;
 use std::{
     fs,
     io::{BufReader, Read},
@@ -12,7 +13,8 @@ use std::{
 pub(crate) fn database(
     candidate: &DatabaseCandidate,
 ) -> Result<std::sync::Arc<super::sqlite::GameDb>, String> {
-    let before = path_token(&candidate.path).ok_or("数据库不可读")?;
+    let _lease = super::validation::reader_lease(&candidate.path)?;
+    let mut observed = super::validation::Observation::begin(&candidate.path)?;
     let sidecars: Vec<_> = ["-wal", "-journal"]
         .iter()
         .map(|suffix| {
@@ -22,12 +24,25 @@ pub(crate) fn database(
         })
         .collect();
     let sidecar_tokens: Vec<_> = sidecars.iter().map(|p| path_token(p)).collect();
-    // Open first to hold an existing reader lease while hashing and verifying.
-    let db = super::sqlite::GameDb::for_inspection(&candidate.path)?;
     if let Some(pointer) = &candidate.pointer {
-        if super::digest::hash_file(&candidate.path)? != pointer.sha256 {
+        if observed.sha256()? != pointer.sha256 {
             return Err("数据库 SHA-256 不匹配".into());
         }
+    }
+    let check_identity = || {
+        observed.check()?;
+        if sidecars
+            .iter()
+            .map(|p| path_token(p))
+            .ne(sidecar_tokens.iter().cloned())
+        {
+            return Err("校验期间数据库发生变化，请重试".to_string());
+        }
+        Ok(())
+    };
+    check_identity()?;
+    let db = super::sqlite::GameDb::for_inspection(&candidate.path)?;
+    if let Some(pointer) = &candidate.pointer {
         if db.metadata("source_version")?.as_deref() != Some(pointer.source_version.as_str())
             || db.metadata("publication_revision")?.as_deref()
                 != Some(pointer.revision.to_string().as_str())
@@ -36,11 +51,7 @@ pub(crate) fn database(
         }
     }
     db.verify()?;
-    if path_token(&candidate.path).as_ref() != Some(&before)
-        || sidecars.iter().map(|p| path_token(p)).collect::<Vec<_>>() != sidecar_tokens
-    {
-        return Err("校验期间数据库发生变化，请重试".into());
-    }
+    check_identity()?;
     Ok(db)
 }
 
@@ -129,7 +140,7 @@ fn json_archive_with_limit(
     if super::sqlite::is_database(path) {
         return Err("数据文件是 SQLite 数据库而非 ZIP 归档".into());
     }
-    let missing = crate::sync::validation::validate_archive_zip(path, required)?;
+    let missing = super::zip_validation::validate_archive_zip(path, required)?;
     if !missing.is_empty() {
         return Err(format!("必需 JSON 缺失或无效: {}", missing.join(", ")));
     }
@@ -156,7 +167,7 @@ fn json_archive_with_limit(
 
 pub(crate) fn story(path: &Path) -> Result<usize, String> {
     let before = path_token(path).ok_or("剧情 ZIP 不可读")?;
-    let missing = crate::sync::validation::validate_storyjson_zip(path)?;
+    let missing = super::zip_validation::validate_storyjson_zip(path)?;
     if !missing.is_empty() {
         return Err(format!("剧情缺失或无效条目: {}", missing.len()));
     }
@@ -181,37 +192,23 @@ pub(crate) fn story(path: &Path) -> Result<usize, String> {
 }
 
 pub(crate) fn artwork(root: &Path, original: bool) -> Result<usize, String> {
-    let generation =
-        crate::sync::images_meta::active_generation(root).ok_or("本地立绘无有效激活代")?;
+    let generation = super::images::active_generation(root).ok_or("本地立绘无有效激活代")?;
     let base = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let generation = fs::canonicalize(generation).map_err(|e| e.to_string())?;
     if !generation.starts_with(base) {
         return Err("立绘代次超出数据目录".into());
     }
-    let store = DirectoryStore::new(&generation);
-    let index_path = generation.join("index.json");
+    let index_path = generation.join(INDEX_FILE);
     let before = path_token(&index_path).ok_or("立绘索引不可读")?;
-    let value = store.read_json("index.json").map_err(|e| e.to_string())?;
-    let index = crate::sync::images_meta::parse_index(&value).ok_or("立绘索引无效")?;
+    let value = super::images::generation_index(&generation)?;
+    let index = crate::contracts::images::parse_index(&value).ok_or("立绘索引无效")?;
     let mut count = 0;
     for artwork in index.artworks.values() {
         for (name, variant) in &artwork.variants {
             if name == "original" && !original {
                 continue;
             }
-            let path = store.resolve(&variant.file).map_err(|e| e.to_string())?;
-            let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-            if !path.starts_with(&generation) {
-                return Err("立绘文件超出激活代目录".into());
-            }
-            let token = path_token(&path).ok_or("立绘文件缺失")?;
-            let size = fs::metadata(&path).map_err(|e| e.to_string())?.len();
-            if size as f64 != variant.bytes || super::digest::hash_file(&path)? != variant.sha256 {
-                return Err("立绘大小或 SHA-256 不匹配".into());
-            }
-            if path_token(&path).as_ref() != Some(&token) {
-                return Err("校验期间立绘发生变化，请重试".into());
-            }
+            super::images::verify_variant(&generation, variant, std::io::sink())?;
             count += 1;
         }
     }

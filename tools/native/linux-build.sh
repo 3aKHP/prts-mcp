@@ -44,7 +44,7 @@ if [ "$run_msrv" = "1" ]; then
   rustup toolchain install "$msrv_version" --profile minimal
   CARGO_TARGET_DIR=/work/.native-cache/msrv-target cargo +"$msrv_version" check --locked --bins --example package_data --example data_compiler --target "$PRTS_NATIVE_TARGET"
 fi
-test_args=(--locked --target "$PRTS_NATIVE_TARGET" --lib --test native_text_corpus --test regex_corpus --test cli --test cli_inspection --test cli_process --test runtime_control --test runtime_jobs --test service_systemd --test cli_sync --test story_index --test data_backends --test database_sync --example package_data --example data_compiler)
+test_args=(--locked --target "$PRTS_NATIVE_TARGET" --lib --test native_text_corpus --test regex_corpus --test cli --test cli_inspection --test cli_process --test runtime_control --test runtime_jobs --test service_systemd --test cli_sync --test story_index --test data_backends --test database_sync --test release_signing --example package_data --example data_compiler)
 if [ "$warm_cache" = "1" ]; then
   cargo test --no-run "${test_args[@]}"
 else

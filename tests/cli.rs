@@ -23,6 +23,25 @@ impl Drop for Fixture {
     }
 }
 #[test]
+fn config_set_creates_missing_runtime_table() {
+    let f = Fixture::new();
+    let path = f.0.join("minimal.toml");
+    fs::write(&path, "schema_version = 1 # kept\n").unwrap();
+    let output = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .args(["config", "set", "runtime.IMAGES_ENABLED", "false"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains("# kept"));
+    assert!(text.contains("[runtime]"));
+    assert!(text.contains("IMAGES_ENABLED = false"));
+}
+
+#[test]
 fn malformed_github_token_fails_before_network_and_is_redacted() {
     let f = Fixture::new();
     for args in [
@@ -505,6 +524,128 @@ fn file_network_configuration_reports_alias_overrides_and_relative_ca() {
 }
 
 #[test]
+fn validate_rejects_invalid_management_settings_from_env_and_toml_without_echo() {
+    let f = Fixture::new();
+    let path = f.0.join("bad.toml");
+    for (key, value) in [
+        ("PRTS_INSTANCE_NAME", "private name"),
+        ("PRTS_CONTROL_ENDPOINT", "private.sock"),
+        (
+            "GITHUB_MIRRORS",
+            "https://valid.example,http://mirror.example/private",
+        ),
+        ("GITHUB_MIRRORS", "https://user:private@mirror.example"),
+        ("GITHUB_MIRRORS", "https://mirror.example/?private"),
+        ("GITHUB_MIRRORS", "https://mirror.example/#private"),
+        ("GITHUB_MIRRORS", "https://10.0.0.1/private"),
+        ("GITHUB_MIRRORS", "https://[::1]/private"),
+        ("GITHUB_MIRRORS", "https://localhost/private"),
+        ("GITHUB_MIRRORS", "https://mirror..example/private"),
+        ("GITHUB_MIRRORS", r"https://mirror.example/path\private"),
+    ] {
+        for from_env in [true, false] {
+            let mut command = f.command();
+            if from_env {
+                command.env(key, value);
+            } else {
+                fs::write(
+                    &path,
+                    format!("schema_version=1\n[runtime]\n{key}='{value}'\n"),
+                )
+                .unwrap();
+                command.arg("--config").arg(&path);
+            }
+            let output = command
+                .args(["config", "validate", "-o", "json"])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            let message = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(message.contains(key), "{message}");
+            assert!(!message.contains("private") && !message.contains("mirror.example"));
+        }
+    }
+}
+
+#[test]
+fn validate_rejects_invalid_file_mirror_even_when_environment_overrides_it() {
+    let f = Fixture::new();
+    let path = f.0.join("mirrors.toml");
+    fs::write(
+        &path,
+        "schema_version=1\n[runtime]\nGITHUB_MIRRORS='http://bad.example/private'\n",
+    )
+    .unwrap();
+    let output = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .env("GITHUB_MIRRORS", "https://valid.example")
+        .args(["config", "validate", "-o", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("private") && !text.contains(".example"));
+    }
+    assert!(String::from_utf8_lossy(&output.stderr).contains("GITHUB_MIRRORS"));
+
+    // Ordinary reads still use startup's warn-and-skip policy.
+    let shown = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .args(["config", "show", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(shown.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    let mirrors = report["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["key"] == "GITHUB_MIRRORS")
+        .unwrap();
+    assert_eq!(mirrors["value"], serde_json::json!([]));
+}
+
+#[test]
+fn show_counts_only_supported_mirrors_and_redacts_inputs() {
+    let f = Fixture::new();
+    let output = f
+        .command()
+        .env(
+            "GITHUB_MIRRORS",
+            " https://good.example// , http://localhost:8080, https://private@bad.example ",
+        )
+        .args(["config", "show", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let field = report["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["key"] == "GITHUB_MIRRORS")
+        .unwrap();
+    assert_eq!(
+        field["value"],
+        serde_json::json!(["[redacted]", "[redacted]"])
+    );
+    assert_eq!(field["input"], "[redacted]");
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("private") && !text.contains(".example"));
+    }
+}
+
+#[test]
 fn invalid_management_and_proxy_file_values_are_rejected_without_secret_echo() {
     let f = Fixture::new();
     let path = f.0.join("bad.toml");
@@ -585,4 +726,148 @@ fn wiki_image_limit_configuration() {
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{value}: {out:?}");
     }
+}
+
+#[test]
+fn data_source_pubkey_validation_config_show_set_and_default_source_rejection() {
+    use base64::Engine as _;
+    use ring::signature::KeyPair as _;
+
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let keypair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let keynum = 0x1234_5678_9ABC_DEF0u64.to_le_bytes();
+    let mut pub_blob = Vec::with_capacity(42);
+    pub_blob.extend_from_slice(b"Ed");
+    pub_blob.extend_from_slice(&keynum);
+    pub_blob.extend_from_slice(keypair.public_key().as_ref());
+    let valid_pubkey = base64::engine::general_purpose::STANDARD.encode(&pub_blob);
+
+    let f = Fixture::new();
+
+    // 1. Default source shows official_required with both embedded keys.
+    let out = f
+        .command()
+        .args(["config", "show", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["derived"]["release_signature"]["mode"],
+        "official_required"
+    );
+    assert_eq!(report["derived"]["release_signature"]["enforced"], true);
+    assert_eq!(
+        report["derived"]["release_signature"]["key_ids"],
+        serde_json::json!(["7C905642A49B87FC", "877ADD77570E638F"])
+    );
+
+    // 2. Default source + PRTS_DATA_SOURCE_PUBKEY is rejected by validate, show, and prts-mcp startup.
+    for args in [["config", "validate"], ["config", "show"]] {
+        let out = f
+            .command()
+            .env("PRTS_DATA_SOURCE_PUBKEY", &valid_pubkey)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+    }
+    let server_out = Command::new(env!("CARGO_BIN_EXE_prts-mcp"))
+        .env_clear()
+        .env("HOME", &f.0)
+        .env("PRTS_TRANSPORT", "stdio")
+        .env("PRTS_DATA_SOURCE_PUBKEY", &valid_pubkey)
+        .output()
+        .unwrap();
+    assert_eq!(server_out.status.code(), Some(2), "{server_out:?}");
+
+    // 3. `config set PRTS_DATA_SOURCE_PUBKEY` without custom repo is rejected and preserves file.
+    let path = f.0.join("signing.toml");
+    let initial = "schema_version = 1\n[runtime]\n";
+    fs::write(&path, initial).unwrap();
+    let out = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .args(["config", "set", "PRTS_DATA_SOURCE_PUBKEY", &valid_pubkey])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+
+    // 4. Custom source without pubkey shows neutral custom_disabled status.
+    let out = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .args(["config", "set", "PRTS_DATA_SOURCE_REPO", "team/assets"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .args(["config", "show", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["derived"]["release_signature"]["mode"],
+        "custom_disabled"
+    );
+    assert_eq!(report["derived"]["release_signature"]["enforced"], false);
+
+    // 5. Invalid pubkey format is rejected on custom source.
+    let out = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .args([
+            "config",
+            "set",
+            "PRTS_DATA_SOURCE_PUBKEY",
+            "not-a-valid-key",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+
+    // 6. Valid pubkey on custom source succeeds and reports custom_required + keyId.
+    let out = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .args(["config", "set", "PRTS_DATA_SOURCE_PUBKEY", &valid_pubkey])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .args(["config", "validate"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = f
+        .command()
+        .arg("--config")
+        .arg(&path)
+        .args(["config", "show", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["derived"]["release_signature"]["mode"],
+        "custom_required"
+    );
+    assert_eq!(report["derived"]["release_signature"]["enforced"], true);
+    assert_eq!(
+        report["derived"]["release_signature"]["key_ids"],
+        serde_json::json!(["123456789ABCDEF0"])
+    );
 }

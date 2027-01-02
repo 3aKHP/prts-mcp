@@ -1,23 +1,23 @@
 //! Story full-text search — port of TS `data/storySearch.ts`.
 //!
-//! The index belongs to the DATASET, not a session: one global cache keyed
-//! by the story zip's stat descriptor. A package swap changes the
-//! descriptor, so the next call rebuilds ONCE and the old index releases
-//! with its last reader (docs/03 索引属于数据集; docs/07 换包重新构建一次并可
-//! 释放旧索引). The build holds the cache mutex, giving single-flight for
-//! free — concurrent callers share one rebuild.
+//! The shared index is keyed by the opened archive identity. A single
+//! builder runs outside the cache mutex and publishes only if still current.
+//! Interrupted builds keep their checkpoints in the owning data view.
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use super::packed_lines::PackedLines;
 use super::reader::{
-    format_line_parts, is_memoir_event, load_event_table, py_repr, read_story_from_store,
+    format_line_parts, is_memoir_event, load_event_table_for_index, py_repr, read_story_for_index,
 };
+use crate::domain::view::DataView;
 use crate::storage::ZipStore;
+use crate::text::cancellation;
 
 pub struct StorySearchChapter {
     pub event_id: String,
@@ -42,80 +42,112 @@ impl StorySearchIndex {
     }
 }
 
+const STORY_INDEX_WAIT_POLL: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
 struct SharedIndex {
-    descriptor: String,
-    index: Arc<StorySearchIndex>,
+    current: Option<(String, Arc<StorySearchIndex>)>,
     builds: u64,
+    building: bool,
 }
 
-static INDEX_CACHE: OnceLock<Mutex<Option<SharedIndex>>> = OnceLock::new();
-
-fn cache() -> &'static Mutex<Option<SharedIndex>> {
-    INDEX_CACHE.get_or_init(|| Mutex::new(None))
+#[derive(Default)]
+struct SharedIndexCache {
+    state: Mutex<SharedIndex>,
+    ready: Condvar,
 }
 
-/// `zip:{path}:{size}:{mtime_ns}` — the TS ZipStore descriptor.
+struct StoryBuildGuard<'a> {
+    cache: &'a SharedIndexCache,
+    done: bool,
+}
+
+impl Drop for StoryBuildGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            if let Ok(mut state) = self.cache.state.lock() {
+                state.building = false;
+            }
+            self.cache.ready.notify_all();
+        }
+    }
+}
+
+static INDEX_CACHE: OnceLock<SharedIndexCache> = OnceLock::new();
+
+fn cache() -> &'static SharedIndexCache {
+    INDEX_CACHE.get_or_init(SharedIndexCache::default)
+}
+
+/// Diagnostic descriptor for the file currently at this path. Cache keys
+/// use the opened handle, which may still refer to an earlier generation.
 pub fn zip_descriptor(zip_path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(zip_path).ok()?;
-    // mtime seconds + nanoseconds concatenated — the TS `${stat.mtimeNs}`
-    // analogue sufficient for change detection.
-    #[cfg(unix)]
-    let mtime_ns = {
-        use std::os::unix::fs::MetadataExt;
-        format!("{}{}", meta.mtime(), meta.mtime_nsec())
-    };
-    #[cfg(windows)]
-    let mtime_ns = {
-        use std::os::windows::fs::MetadataExt;
-        meta.last_write_time().to_string()
-    };
-    Some(format!(
-        "zip:{}:{}:{}",
-        zip_path.display(),
-        meta.len(),
-        mtime_ns
-    ))
+    crate::storage::identity::path_token(zip_path)
 }
 
 /// Total index builds since process start (diagnostics/bench evidence).
 pub fn index_build_count() -> u64 {
-    cache()
-        .lock()
-        .expect("story index lock")
-        .as_ref()
-        .map(|s| s.builds)
-        .unwrap_or(0)
+    cache().state.lock().expect("story index lock").builds
 }
 
-/// The shared index: cached by descriptor, rebuilt once per zip identity.
+/// The shared index: cached by opened archive identity, rebuilt once per archive generation.
 pub fn story_search_index(
-    zip_path: &Path,
+    _zip_path: &Path,
     store: &ZipStore,
 ) -> Result<Arc<StorySearchIndex>, String> {
     const SLOT: &str = "story_search:story_search_index";
-    let descriptor = zip_descriptor(zip_path);
-    let mut guard = cache().lock().expect("story index lock");
-    if let Some(shared) = guard.as_ref() {
-        if Some(&shared.descriptor) == descriptor.as_ref() {
-            crate::diagnostics::record_hit(SLOT);
-            crate::diagnostics::record_loaded(SLOT, shared.index.chapters.len() as u64);
-            return Ok(Arc::clone(&shared.index));
+    let cache = cache();
+    cancellation::check()?;
+    let Some(identity_key) = store.opened_identity()? else {
+        return Ok(Arc::new(build_story_search_index(store)?));
+    };
+    {
+        let mut guard = cache.state.lock().expect("story index lock");
+        loop {
+            cancellation::check()?;
+            if let Some((descriptor, index)) = guard.current.as_ref() {
+                if descriptor == &identity_key {
+                    let index = Arc::clone(index);
+                    crate::diagnostics::record_hit(SLOT);
+                    crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
+                    return Ok(index);
+                }
+            }
+            if !guard.building {
+                guard.building = true;
+                break;
+            }
+            let (next, _) = cache
+                .ready
+                .wait_timeout(guard, STORY_INDEX_WAIT_POLL)
+                .expect("story index lock");
+            guard = next;
         }
+    }
+    let mut build_guard = StoryBuildGuard { cache, done: false };
+    if store.is_superseded() {
+        drop(build_guard);
+        return Ok(Arc::new(build_story_search_index(store)?));
     }
     crate::diagnostics::record_miss(SLOT);
     let index = Arc::new(build_story_search_index(store)?);
-    let builds = guard.as_ref().map(|s| s.builds + 1).unwrap_or(1);
-    crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
-    *guard = Some(SharedIndex {
-        descriptor: descriptor.unwrap_or_default(),
-        index: Arc::clone(&index),
-        builds,
-    });
+    let superseded_after = store.is_superseded();
+    {
+        let mut guard = cache.state.lock().expect("story index lock");
+        guard.builds += 1;
+        if !superseded_after {
+            crate::diagnostics::record_loaded(SLOT, index.chapters.len() as u64);
+            guard.current = Some((identity_key, Arc::clone(&index)));
+        }
+        guard.building = false;
+        build_guard.done = true;
+    }
+    cache.ready.notify_all();
     Ok(index)
 }
 
 fn build_story_search_index(store: &ZipStore) -> Result<StorySearchIndex, String> {
-    let table = load_event_table(store)?;
+    let table = load_event_table_for_index(store)?;
     let mut event_ids = HashSet::new();
     let mut jobs = Vec::new();
 
@@ -174,18 +206,20 @@ fn load_index_chapters(
         .min(4)
         .min(jobs.len());
     let next = AtomicUsize::new(0);
+    let token = cancellation::current();
     let mut results = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
+                    let _scope = token.clone().map(cancellation::Scope::enter);
                     let mut completed = Vec::new();
-                    loop {
+                    while cancellation::check().is_ok() {
                         let ordinal = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&(event_id, story_key, data)) = jobs.get(ordinal) else {
                             break;
                         };
-                        let result = read_story_from_store(store, story_key, true).map(|chapter| {
-                            StorySearchChapter {
+                        let result = read_story_for_index(store, story_key).map(|maybe| {
+                            maybe.map(|chapter| StorySearchChapter {
                                 event_id: event_id.to_owned(),
                                 story_key: story_key.to_owned(),
                                 story_code: data
@@ -199,7 +233,7 @@ fn load_index_chapters(
                                     .unwrap_or("")
                                     .to_owned(),
                                 lines: PackedLines::new(chapter.lines),
-                            }
+                            })
                         });
                         completed.push((ordinal, result));
                     }
@@ -212,14 +246,12 @@ fn load_index_chapters(
             .flat_map(|h| h.join().expect("story index reader panicked"))
             .collect::<Vec<_>>()
     });
+    cancellation::check()?;
     results.sort_unstable_by_key(|(ordinal, _)| *ordinal);
     let mut chapters = Vec::with_capacity(results.len());
     for (_, result) in results {
-        match result {
-            Ok(chapter) => chapters.push(chapter),
-            Err(message)
-                if message.contains("not found") || message.contains("JSON parse failure") => {}
-            Err(message) => return Err(message),
+        if let Some(chapter) = result? {
+            chapters.push(chapter);
         }
     }
     Ok(chapters)
@@ -249,6 +281,31 @@ pub fn build_story_search(
     )
 }
 
+pub(crate) fn build_story_search_for_view(
+    view: &DataView,
+    pattern: &str,
+    character: Option<&str>,
+    line_type: Option<&str>,
+    context_lines: i64,
+    max_results: i64,
+    event_id: Option<&str>,
+) -> Result<Value, String> {
+    let store = view
+        .story_store()
+        .ok_or_else(|| "剧情数据不可用。".to_string())?;
+    build_story_search_inner(
+        &store,
+        StorySearchQuery {
+            pattern,
+            character,
+            line_type,
+            context_lines,
+            max_results,
+            event_id,
+        },
+    )
+}
+
 pub(crate) fn build_story_search_from_store(
     store: &ZipStore,
     pattern: &str,
@@ -258,6 +315,37 @@ pub(crate) fn build_story_search_from_store(
     max_results: i64,
     event_id: Option<&str>,
 ) -> Result<Value, String> {
+    build_story_search_inner(
+        store,
+        StorySearchQuery {
+            pattern,
+            character,
+            line_type,
+            context_lines,
+            max_results,
+            event_id,
+        },
+    )
+}
+
+pub(super) struct StorySearchQuery<'a> {
+    pub(super) pattern: &'a str,
+    pub(super) character: Option<&'a str>,
+    pub(super) line_type: Option<&'a str>,
+    pub(super) context_lines: i64,
+    pub(super) max_results: i64,
+    pub(super) event_id: Option<&'a str>,
+}
+
+fn build_story_search_inner(store: &ZipStore, args: StorySearchQuery<'_>) -> Result<Value, String> {
+    let StorySearchQuery {
+        pattern,
+        character,
+        line_type,
+        context_lines,
+        max_results,
+        event_id,
+    } = args;
     let zip_path = store.zip_path();
     if max_results < 1 {
         return Err("max_results 必须 >= 1。".to_string());
@@ -290,16 +378,7 @@ pub(crate) fn build_story_search_from_store(
 
     if let Some(db) = store.database_handle()? {
         if db.derived_ready() {
-            return super::sqlite_search::search(
-                &db,
-                pattern,
-                &regex,
-                character,
-                line_type,
-                context_lines,
-                max_results,
-                event_id,
-            );
+            return super::sqlite_search::search(&db, &args, &regex);
         }
     }
     let index =
@@ -313,50 +392,52 @@ pub(crate) fn build_story_search_from_store(
 
     let mut results: Vec<Value> = Vec::new();
     let character_lower = character.map(str::to_lowercase);
-    for (chapter_index, line_index) in index.records() {
-        if results.len() as i64 >= max_results {
-            break;
-        }
-        let chapter = &index.chapters[chapter_index];
-        let line = chapter.lines.get(line_index).expect("index owns its lines");
-        if let Some(event_id) = event_id {
-            if chapter.event_id != event_id {
-                continue;
-            }
-        }
-        if let Some(character_lower) = &character_lower {
-            let role = line.role.unwrap_or("");
-            if line.line_type != "dialog" || role.to_lowercase() != *character_lower {
-                continue;
-            }
-        }
-        if let Some(line_type) = line_type {
-            if line.line_type != line_type {
-                continue;
-            }
-        }
-        if !regex.is_match(line.text)? {
+    'chapters: for chapter in &index.chapters {
+        cancellation::check()?;
+        if event_id.is_some_and(|event| chapter.event_id != event) {
             continue;
         }
+        for (line_index, line) in chapter.lines.iter().enumerate() {
+            if line_index % 64 == 0 {
+                cancellation::check()?;
+            }
+            if let Some(character_lower) = &character_lower {
+                let role = line.role.unwrap_or("");
+                if line.line_type != "dialog" || role.to_lowercase() != *character_lower {
+                    continue;
+                }
+            }
+            if let Some(line_type) = line_type {
+                if line.line_type != line_type {
+                    continue;
+                }
+            }
+            if !regex.is_match(line.text)? {
+                continue;
+            }
 
-        let start = line_index.saturating_sub(context_lines as usize);
-        let end = (line_index + context_lines as usize + 1).min(chapter.lines.len());
-        let context: Vec<Value> = (start..end)
-            .map(|j| {
-                let context_line = chapter.lines.get(j).expect("bounded context");
-                json!({
-                    "text": format_line_parts(context_line.line_type, context_line.role, context_line.text),
-                    "is_match": j == line_index,
+            let start = line_index.saturating_sub(context_lines as usize);
+            let end = (line_index + context_lines as usize + 1).min(chapter.lines.len());
+            let context: Vec<Value> = (start..end)
+                .map(|j| {
+                    let line = chapter.lines.get(j).expect("bounded context");
+                    json!({
+                        "text": format_line_parts(line.line_type, line.role, line.text),
+                        "is_match": j == line_index,
+                    })
                 })
-            })
-            .collect();
-        results.push(json!({
-            "event_id": chapter.event_id,
-            "story_key": chapter.story_key,
-            "story_code": chapter.story_code,
-            "line_number": line_index + 1,
-            "context": context,
-        }));
+                .collect();
+            results.push(json!({
+                "event_id": chapter.event_id,
+                "story_key": chapter.story_key,
+                "story_code": chapter.story_code,
+                "line_number": line_index + 1,
+                "context": context,
+            }));
+            if results.len() as i64 >= max_results {
+                break 'chapters;
+            }
+        }
     }
 
     Ok(json!({
@@ -374,7 +455,7 @@ pub(crate) fn build_story_search_from_store(
 
 pub fn render_story_search(data: &Value) -> String {
     let pattern = data["pattern"].as_str().unwrap_or("");
-    let results = data["results"].as_array().cloned().unwrap_or_default();
+    let results = data["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if results.is_empty() {
         let filters = &data["filters"];
         let mut filter_parts: Vec<String> = Vec::new();
@@ -399,11 +480,11 @@ pub fn render_story_search(data: &Value) -> String {
         pattern,
         data["total"].as_i64().unwrap_or(0)
     )];
-    for r in &results {
+    for r in results {
         let context = r["context"]
             .as_array()
-            .cloned()
-            .unwrap_or_default()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
             .iter()
             .map(|item| {
                 format!(
@@ -426,4 +507,131 @@ pub fn render_story_search(data: &Value) -> String {
         ));
     }
     parts.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    static STORY_INDEX_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn cancelled_story_index_waiter_exits_while_builder_runs() {
+        let _test_guard = STORY_INDEX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("prts-story-waiter-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("story.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("story_review_table.json", opts).unwrap();
+            std::io::Write::write_all(&mut zip, br#"{}"#).unwrap();
+            zip.finish().unwrap();
+        }
+        let store = Arc::new(ZipStore::new(&zip_path));
+
+        // Hold the single-flight building flag to simulate an active cold build
+        // without depending on real ZIP build timing.
+        let cache = cache();
+        {
+            let mut state = cache.state.lock().unwrap();
+            while state.building {
+                state = cache.ready.wait(state).unwrap();
+            }
+            state.current = None;
+            state.building = true;
+        }
+        let reset = StoryBuildGuard { cache, done: false };
+
+        let token = Arc::new(AtomicBool::new(false));
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let w_path = zip_path.clone();
+        let w_store = Arc::clone(&store);
+        let w_token = Arc::clone(&token);
+        let waiter = std::thread::spawn(move || {
+            let _scope = cancellation::Scope::enter(w_token);
+            let res = story_search_index(&w_path, &w_store).map(|_| ());
+            let _ = waiter_tx.send(res);
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        token.store(true, Ordering::Release);
+
+        let waiter_res = waiter_rx.recv_timeout(Duration::from_secs(2));
+        let still_building = cache.state.lock().unwrap().building;
+        drop(reset);
+        let _ = waiter.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let err = waiter_res
+            .expect("cancelled waiter timed out while builder flag was active")
+            .expect_err("cancelled waiter must not block until builder finishes");
+        assert!(!err.is_empty());
+        assert!(
+            still_building,
+            "builder flag must still be active when waiter exits"
+        );
+    }
+
+    #[test]
+    fn lazy_sqlite_story_store_caches_repeated_index_lookups() {
+        let _test_guard = STORY_INDEX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("prts-lazy-sqlite-idx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("game.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(include_str!("../../../contracts/sqlite-schema-v1.sql"))
+                .unwrap();
+            for (k, v) in [
+                ("contract", crate::storage::sqlite::CONTRACT),
+                ("index_version", "1"),
+                ("language", "zh_CN"),
+                ("sources_complete", "1"),
+                ("derived_complete", "1"),
+                ("story_available", "1"),
+                ("source_version", "lazy-test"),
+            ] {
+                conn.execute("INSERT INTO meta VALUES(?1,?2)", [k, v])
+                    .unwrap();
+            }
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut encoder, b"{}").unwrap();
+            let compressed = encoder.finish().unwrap();
+            conn.execute(
+                "INSERT INTO source_blobs VALUES('m',2,?1)",
+                [compressed.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sources VALUES('story','zh_CN/gamedata/excel/story_review_table.json','m')",
+                [],
+            )
+            .unwrap();
+        }
+        let store = ZipStore::new(&db_path);
+        assert!(
+            !store.is_superseded(),
+            "unchanged lazily opened SQLite store must not look superseded"
+        );
+        let before = index_build_count();
+        let first = story_search_index(&db_path, &store).unwrap();
+        let second = story_search_index(&db_path, &store).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated index lookups on unchanged lazy SQLite store must hit cache"
+        );
+        assert_eq!(index_build_count(), before + 1);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::app::DataView;
+use crate::domain::view::DataView;
 
 use super::{
     valid_segment, DirLookup, EntryLookup, ModeEntryDetail, ModeNodeSummary, ModeNodeType,

@@ -39,8 +39,16 @@ if (config.os === 'linux') {
       env: { ...buildEnv, CARGO_TARGET_DIR: join(root, '.native-cache', 'msrv-target') },
     });
   }
-  run('cargo', ['test', ...(warmCache ? ['--no-run'] : []), '--locked', '--target', config.target, '--lib', '--test', 'native_text_corpus',
-    '--test', 'regex_corpus', '--test', 'cli', '--test', 'cli_inspection', '--test', 'cli_process', '--test', 'runtime_control', '--test', 'runtime_jobs', '--test', 'service_systemd', '--test', 'cli_sync', '--test', 'story_index', '--test', 'data_backends', '--test', 'database_sync',
+  // Only suites that use tracked fixtures or construct their own data.
+  const suites = [
+    'native_text_corpus', 'regex_corpus', 'cli', 'cli_inspection', 'cli_process',
+    'runtime_control', 'runtime_jobs', 'service_systemd', 'cli_sync', 'story_index',
+    'data_backends', 'database_sync', 'custom_data_source', 'release_selection_corpus',
+    'release_signing', 'emudhra_trust_regression', 'images_lock', 'images_sync',
+    'images_transfer_bounds', 'images_v2', 'gamedata_cases', 'gamemode_vfs', 'skeleton',
+  ];
+  run('cargo', ['test', ...(warmCache ? ['--no-run'] : []), '--locked', '--target', config.target, '--lib',
+    ...suites.flatMap((suite) => ['--test', suite]),
     '--example', 'package_data', '--example', 'data_compiler'], { stdio: 'inherit' });
   run('cargo', ['build', '--locked', '--release', '--bins', '--example', 'package_data', '--example', 'data_compiler', '--target', config.target], { stdio: 'inherit' });
   if (!warmCache) {

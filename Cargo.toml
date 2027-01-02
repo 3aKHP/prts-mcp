@@ -1,6 +1,6 @@
 [package]
 name = "prts-mcp"
-version = "3.3.3"
+version = "3.4.0"
 edition = "2021"
 rust-version = "1.89"
 publish = ["crates-io"]
@@ -10,7 +10,7 @@ homepage = "https://github.com/3aKHP/prts-mcp"
 keywords = ["mcp", "arknights", "prts", "game-data"]
 categories = ["command-line-utilities"]
 readme = "README.md"
-include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/rust-toolchain.toml", "/src/**", "!/src/bin/prts-mcp-rust.rs", "/native/**", "/vendor/**", "/contracts/data-declarations.json", "/contracts/sqlite-schema-v1.sql", "/examples/data_compiler.rs", "/examples/data_compiler/**", "/LICENSE", "/NOTICE", "/README.md", "/CHANGELOG.md"]
+include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/rust-toolchain.toml", "/src/**", "!/src/bin/prts-mcp-rust.rs", "/native/**", "/vendor/**", "/contracts/data-declarations.json", "/contracts/sqlite-schema-v1.sql", "/contracts/trusted-keys.json", "/examples/data_compiler.rs", "/examples/data_compiler/**", "/LICENSE", "/NOTICE", "/README.md", "/CHANGELOG.md"]
 license-file = "LICENSE"
 
 [lib]
@@ -24,7 +24,7 @@ path = "src/lib.rs"
 # ---------------------------------------------------------------------------
 
 [dependencies]
-hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"] }
+hyper-util = { version = "0.1.23", features = ["client-proxy", "client-proxy-system"] }
 base64 = "0.22"
 # Async runtime + HTTP server.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "io-std", "sync", "fs", "process"] }
@@ -40,8 +40,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 
 # Archive + hashing (sync layer, P2+).
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-sha2 = "0.10"
 ring = "0.17"
+blake2 = "0.10"
 
 # Sync layer (P2): async trait objects for the injectable transport, and
 # mtime/utimes for the cross-process lock lease protocol (TS uses
@@ -82,6 +82,7 @@ signal-hook = "0.3"
 default = []
 
 [dev-dependencies]
+sha2 = "0.10"
 tokio = { version = "1", features = ["test-util"] }
 # MCP SDK evaluated by the P1 probe (examples/rmcp_probe.rs): rmcp 3.5.1 could
 # not reproduce the oracle's wire behavior (SSE framing, priming events,

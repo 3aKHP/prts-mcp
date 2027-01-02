@@ -1,9 +1,4 @@
 //! JSON store abstraction — port of the TS stores.ts read path.
-//!
-//! Three stores with the oracle's exact selection semantics: DirectoryStore
-//! (filesystem), ZipStore (single zip, lazily opened), FallbackStore (primary
-//! entry wins; a primary entry that exists but fails to parse is an error and
-//! never silently falls back).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -21,12 +16,23 @@ pub enum StoreError {
     NotFound(String),
     #[error("Dataset zip entry not found: {0}")]
     ZipEntryNotFound(String),
-    #[error("Dataset file not found in fallback chain: {0}")]
-    FallbackNotFound(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("JSON parse failure in {path}: {message}")]
     BadJson { path: String, message: String },
+}
+
+impl StoreError {
+    /// True when the entry is absent, has an unsafe path, or contains invalid JSON/UTF-8.
+    pub(crate) fn is_missing_or_malformed(&self) -> bool {
+        matches!(
+            self,
+            Self::UnsafePath(_)
+                | Self::NotFound(_)
+                | Self::ZipEntryNotFound(_)
+                | Self::BadJson { .. }
+        )
+    }
 }
 
 pub trait JsonStore: Send + Sync {
@@ -38,17 +44,23 @@ pub trait JsonStore: Send + Sync {
 
 /// normalizePath(): backslashes fold to '/', absolute paths and any `..`
 /// segment are rejected, empty and `.` segments drop out.
-fn normalize_path(path: &str) -> Result<String, StoreError> {
-    let normalized = path.replace('\\', "/");
-    if normalized.starts_with('/') {
-        return Err(StoreError::UnsafePath(path.to_string()));
+pub(super) fn normalize_path(path: &str) -> Result<String, StoreError> {
+    normalize_relative(path, false)
+}
+
+/// Lookups may use aliases such as "./a" or "a//b". Physical ZIP members
+/// must have unambiguous names so the normalized lookup reaches the same file.
+fn normalize_relative(path: &str, physical_member: bool) -> Result<String, StoreError> {
+    let unsafe_path = || StoreError::UnsafePath(path.to_owned());
+    if path.starts_with(['/', '\\']) || path.contains([':', '\0']) {
+        return Err(unsafe_path());
     }
     let mut parts = Vec::new();
-    for part in normalized.split('/') {
+    for part in path.split(['/', '\\']) {
         match part {
-            "" | "." => {}
-            ".." => return Err(StoreError::UnsafePath(path.to_string())),
-            p => parts.push(p.to_string()),
+            "" | "." if !physical_member => {}
+            "" | "." | ".." => return Err(unsafe_path()),
+            p => parts.push(p),
         }
     }
     Ok(parts.join("/"))
@@ -79,22 +91,15 @@ fn entry_too_large(limit: u64) -> std::io::Error {
     )
 }
 
-fn normalize_zip_member_name(name: &str) -> Result<String, StoreError> {
-    if name.contains('\0') {
-        return Err(StoreError::UnsafePath(name.to_string()));
-    }
-    let normalized = name.replace('\\', "/");
-    if normalized.is_empty() || normalized.starts_with('/') {
-        return Err(StoreError::UnsafePath(name.to_string()));
-    }
-    let mut parts = Vec::new();
-    for part in normalized.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(StoreError::UnsafePath(name.to_string()));
-        }
-        parts.push(part);
-    }
-    Ok(parts.join("/"))
+/// Physical members must be unambiguous after lookup normalization.
+/// Only directory entries may have a trailing separator.
+pub(crate) fn normalize_zip_member_name(name: &str, directory: bool) -> Result<String, StoreError> {
+    let member = if directory {
+        name.strip_suffix(['/', '\\']).unwrap_or(name)
+    } else {
+        name
+    };
+    normalize_relative(member, true)
 }
 
 fn normalize_zip_prefix(prefix: &str) -> String {
@@ -156,13 +161,13 @@ impl ZipDirectoryBackend {
             let entry = archive
                 .by_index_data(index)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-            if entry.is_dir() {
-                continue;
-            }
             let name = entry
                 .name()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-            let normalized = normalize_zip_member_name(&name)?;
+            let normalized = normalize_zip_member_name(&name, entry.is_dir())?;
+            if entry.is_dir() {
+                continue;
+            }
             if entries.insert(normalized, index).is_some() {
                 return Err(StoreError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -212,12 +217,24 @@ impl ZipDirectoryBackend {
             let mut archive = self.archive.lock().map_err(|_| {
                 StoreError::Io(std::io::Error::other("ZipDirectoryBackend lock poisoned"))
             })?;
+            crate::text::cancellation::check().map_err(|e| {
+                StoreError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, e))
+            })?;
             let entry = archive
                 .by_index_with_options(
                     index,
                     zip::read::ZipReadOptions::new().enforce_header_consistency(true),
                 )
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                .map_err(|e| match e {
+                    zip::result::ZipError::FileNotFound => {
+                        StoreError::ZipEntryNotFound(display_path.to_string())
+                    }
+                    zip::result::ZipError::Io(err) => StoreError::Io(err),
+                    other => StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        other.to_string(),
+                    )),
+                })?;
             bytes.reserve(entry.size().min(max_bytes).min(16 * 1024 * 1024) as usize);
             let mut limited = entry.take(max_bytes.saturating_add(1));
             limited.read_to_end(&mut bytes).map_err(StoreError::Io)?;
@@ -228,7 +245,10 @@ impl ZipDirectoryBackend {
                 format!("Dataset zip entry exceeds {max_bytes}-byte limit: {display_path}"),
             )));
         }
-        String::from_utf8(bytes).map_err(|e| StoreError::Io(std::io::Error::other(e)))
+        String::from_utf8(bytes).map_err(|e| StoreError::BadJson {
+            path: display_path.to_string(),
+            message: e.to_string(),
+        })
     }
 }
 
@@ -299,9 +319,13 @@ impl DirectoryStore {
         match &self.backend {
             DirectoryBackend::Fs => {
                 let target = self.resolve(path)?;
-                std::fs::read_to_string(&target).map_err(|e| match e.kind() {
+                let bytes = std::fs::read(&target).map_err(|e| match e.kind() {
                     std::io::ErrorKind::NotFound => StoreError::NotFound(path.to_string()),
                     _ => StoreError::Io(e),
+                })?;
+                String::from_utf8(bytes).map_err(|e| StoreError::BadJson {
+                    path: path.to_string(),
+                    message: e.to_string(),
                 })
             }
             DirectoryBackend::Database {
@@ -310,9 +334,13 @@ impl DirectoryStore {
             } => {
                 let normalized = normalize_path(path)?;
                 let bytes = database
-                    .raw(namespace, &normalized)
-                    .map_err(|e| StoreError::Io(std::io::Error::other(e)))?;
-                String::from_utf8(bytes).map_err(|e| StoreError::Io(std::io::Error::other(e)))
+                    .raw_optional(namespace, &normalized)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
+                    .ok_or_else(|| StoreError::NotFound(path.to_string()))?;
+                String::from_utf8(bytes).map_err(|e| StoreError::BadJson {
+                    path: path.to_string(),
+                    message: e.to_string(),
+                })
             }
             DirectoryBackend::Zip { archive, prefix } => {
                 let normalized = normalize_path(path)?;
@@ -385,8 +413,21 @@ impl JsonStore for DirectoryStore {
     fn exists(&self, path: &str) -> Result<bool, StoreError> {
         match &self.backend {
             DirectoryBackend::Fs => {
-                // Unsafe paths propagate (TS throws); the `?` keeps that error.
-                Ok(self.resolve(path)?.is_file())
+                // Unsafe paths propagate (TS throws); distinguish confirmed
+                // absence (`NotFound` / `NotADirectory`) from transient I/O errors.
+                let full = self.resolve(path)?;
+                match std::fs::metadata(&full) {
+                    Ok(meta) => Ok(meta.is_file()),
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(err) => Err(StoreError::Io(err)),
+                }
             }
             DirectoryBackend::Database {
                 database,
@@ -414,11 +455,18 @@ impl JsonStore for DirectoryStore {
     }
 }
 
-type ZipCache = Mutex<Option<ZipArchive<std::fs::File>>>;
+enum ZipHandle {
+    Unopened,
+    File(std::fs::File, Option<String>),
+    Archive(ZipArchive<std::fs::File>, Option<String>),
+}
+
+type ZipCache = Mutex<ZipHandle>;
 
 pub struct ZipStore {
     zip_path: PathBuf,
     database: Option<Arc<super::sqlite::GameDb>>,
+    opened_database: Mutex<Option<Arc<super::sqlite::GameDb>>>,
     // Mirrors the TS lazy `_zip: AdmZip | null` — opened on first use and
     // dropped by close(). ZipArchive keeps a file handle, not the archive in
     // memory: entries are read from disk per request.
@@ -442,7 +490,22 @@ impl ZipStore {
     }
 
     pub(crate) fn uses_database(&self) -> bool {
-        self.database.is_some() || super::sqlite::is_database(&self.zip_path)
+        if self.database.is_some()
+            || self
+                .opened_database
+                .lock()
+                .expect("ZipStore db lock")
+                .is_some()
+        {
+            return true;
+        }
+        if !matches!(
+            *self.cache.lock().expect("ZipStore lock"),
+            ZipHandle::Unopened
+        ) {
+            return false;
+        }
+        super::sqlite::is_database(&self.zip_path)
     }
 
     /// SQLite metadata belongs to its admitted generation. ZIP behavior remains
@@ -462,7 +525,8 @@ impl ZipStore {
         Self {
             zip_path: zip_path.into(),
             database: None,
-            cache: Mutex::new(None),
+            opened_database: Mutex::new(None),
+            cache: Mutex::new(ZipHandle::Unopened),
         }
     }
 
@@ -470,7 +534,8 @@ impl ZipStore {
         Self {
             zip_path: db.path.clone(),
             database: Some(db),
-            cache: Mutex::new(None),
+            opened_database: Mutex::new(None),
+            cache: Mutex::new(ZipHandle::Unopened),
         }
     }
 
@@ -478,8 +543,20 @@ impl ZipStore {
         if let Some(db) = &self.database {
             return Ok(Some(Arc::clone(db)));
         }
+        let mut opened = self.opened_database.lock().expect("ZipStore db lock");
+        if let Some(db) = opened.as_ref() {
+            return Ok(Some(Arc::clone(db)));
+        }
+        if !matches!(
+            *self.cache.lock().expect("ZipStore lock"),
+            ZipHandle::Unopened
+        ) {
+            return Ok(None);
+        }
         if super::sqlite::is_database(&self.zip_path) {
-            return super::sqlite::GameDb::open(&self.zip_path).map(Some);
+            let db = super::sqlite::GameDb::open(&self.zip_path)?;
+            *opened = Some(Arc::clone(&db));
+            return Ok(Some(db));
         }
         Ok(None)
     }
@@ -488,32 +565,90 @@ impl ZipStore {
         &self.zip_path
     }
 
+    /// Identity token of the actual opened ZIP file handle (or admitted SQLite
+    /// `GameDb`), without parsing the ZIP central directory until an archive
+    /// read actually occurs.
+    pub(crate) fn opened_identity(&self) -> Result<Option<String>, String> {
+        if let Some(db) = self.database_handle()? {
+            return Ok(Some(format!("db:{}:{}", db.path.display(), db.identity)));
+        }
+        let mut guard = self.cache.lock().expect("ZipStore lock");
+        if matches!(*guard, ZipHandle::Unopened) {
+            let file = std::fs::File::open(&self.zip_path).map_err(|e| e.to_string())?;
+            let token = super::identity::file_token(&file)
+                .map(|token| format!("zip:{}:{token}", self.zip_path.display()));
+            *guard = ZipHandle::File(file, token);
+        }
+        match &*guard {
+            ZipHandle::File(_, token) | ZipHandle::Archive(_, token) => Ok(token.clone()),
+            ZipHandle::Unopened => unreachable!(),
+        }
+    }
+
+    /// True when this pinned archive or lazily opened SQLite file has been
+    /// replaced at `zip_path` by a different file identity on disk.
+    pub(crate) fn is_superseded(&self) -> bool {
+        if self.database.is_some() {
+            return false;
+        }
+        let Ok(Some(opened)) = self.opened_identity() else {
+            return true;
+        };
+        let Some(current_token) = super::identity::path_token(&self.zip_path) else {
+            return true;
+        };
+        let prefix = if opened.starts_with("db:") {
+            "db"
+        } else {
+            "zip"
+        };
+        opened != format!("{prefix}:{}:{current_token}", self.zip_path.display())
+    }
+
     fn with_archive<T>(
         &self,
         run: impl FnOnce(&mut ZipArchive<std::fs::File>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let mut guard = self.cache.lock().expect("ZipStore lock");
-        if guard.is_none() {
-            let file = std::fs::File::open(&self.zip_path).map_err(StoreError::Io)?;
-            let archive = ZipArchive::new(file)
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-            *guard = Some(archive);
+        crate::text::cancellation::check()
+            .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, e)))?;
+        match std::mem::replace(&mut *guard, ZipHandle::Unopened) {
+            ZipHandle::Archive(mut archive, token) => {
+                let result = run(&mut archive);
+                *guard = ZipHandle::Archive(archive, token);
+                result
+            }
+            ZipHandle::File(file, token) => {
+                let mut archive = ZipArchive::new(file)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let result = run(&mut archive);
+                *guard = ZipHandle::Archive(archive, token);
+                result
+            }
+            ZipHandle::Unopened => {
+                let file = std::fs::File::open(&self.zip_path).map_err(StoreError::Io)?;
+                let token = super::identity::file_token(&file)
+                    .map(|token| format!("zip:{}:{token}", self.zip_path.display()));
+                let mut archive = ZipArchive::new(file)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+                let result = run(&mut archive);
+                *guard = ZipHandle::Archive(archive, token);
+                result
+            }
         }
-        let archive = guard.as_mut().expect("archive just opened");
-        run(archive)
     }
 
-    /// TS `close()` drops the cached archive (resource release only).
+    /// TS `close()` drops the cached archive and any lazily opened database
+    /// handle (resource release only; explicitly pinned `from_database`
+    /// snapshots remain intact).
     pub fn close(&self) {
-        self.cache.lock().expect("ZipStore lock").take();
+        *self.cache.lock().expect("ZipStore lock") = ZipHandle::Unopened;
+        *self.opened_database.lock().expect("ZipStore db lock") = None;
     }
 }
 
 impl JsonStore for ZipStore {
     fn exists(&self, path: &str) -> Result<bool, StoreError> {
-        if self.database.is_none() && !self.zip_path.is_file() {
-            return Ok(false);
-        }
         let inner = normalize_path(path)?;
         if let Some(db) = self
             .database_handle()
@@ -523,7 +658,22 @@ impl JsonStore for ZipStore {
                 .exists("story", &inner)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e)));
         }
-        self.with_archive(|archive| Ok(archive.by_name(&inner).is_ok()))
+        let pinned_zip = !matches!(
+            *self.cache.lock().expect("ZipStore lock"),
+            ZipHandle::Unopened
+        );
+        if !pinned_zip && !self.zip_path.is_file() {
+            return Ok(false);
+        }
+        self.with_archive(|archive| match archive.by_name(&inner) {
+            Ok(_) => Ok(true),
+            Err(zip::result::ZipError::FileNotFound) => Ok(false),
+            Err(zip::result::ZipError::Io(err)) => Err(StoreError::Io(err)),
+            Err(other) => Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                other.to_string(),
+            ))),
+        })
     }
 
     fn read_json(&self, path: &str) -> Result<Value, StoreError> {
@@ -533,17 +683,25 @@ impl JsonStore for ZipStore {
             .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
         {
             let bytes = db
-                .raw("story", &inner)
-                .map_err(|_| StoreError::ZipEntryNotFound(path.to_string()))?;
+                .raw_optional("story", &inner)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
+                .ok_or_else(|| StoreError::ZipEntryNotFound(path.to_string()))?;
             return serde_json::from_slice(&bytes).map_err(|e| StoreError::BadJson {
                 path: path.into(),
                 message: e.to_string(),
             });
         }
         let bytes = self.with_archive(|archive| {
-            let entry = archive
-                .by_name(&inner)
-                .map_err(|_| StoreError::ZipEntryNotFound(path.to_string()))?;
+            let entry = archive.by_name(&inner).map_err(|e| match e {
+                zip::result::ZipError::FileNotFound => {
+                    StoreError::ZipEntryNotFound(path.to_string())
+                }
+                zip::result::ZipError::Io(err) => StoreError::Io(err),
+                other => StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    other.to_string(),
+                )),
+            })?;
             let mut bytes = Vec::new();
             Self::copy_entry(entry, &mut bytes)?;
             Ok(bytes)
@@ -554,39 +712,6 @@ impl JsonStore for ZipStore {
             path: path.to_string(),
             message: e.to_string(),
         })
-    }
-}
-
-pub struct FallbackStore {
-    primary: Box<dyn JsonStore>,
-    fallback: Box<dyn JsonStore>,
-}
-
-impl FallbackStore {
-    pub fn new(primary: Box<dyn JsonStore>, fallback: Box<dyn JsonStore>) -> Self {
-        Self { primary, fallback }
-    }
-
-    fn store_for(&self, path: &str) -> Result<&dyn JsonStore, StoreError> {
-        if self.primary.exists(path)? {
-            return Ok(self.primary.as_ref());
-        }
-        if self.fallback.exists(path)? {
-            return Ok(self.fallback.as_ref());
-        }
-        Err(StoreError::FallbackNotFound(path.to_string()))
-    }
-}
-
-impl JsonStore for FallbackStore {
-    fn exists(&self, path: &str) -> Result<bool, StoreError> {
-        Ok(self.primary.exists(path)? || self.fallback.exists(path)?)
-    }
-
-    fn read_json(&self, path: &str) -> Result<Value, StoreError> {
-        // A primary entry that exists but holds bad JSON errors here — the
-        // fallback is only consulted when the primary entry is absent.
-        self.store_for(path)?.read_json(path)
     }
 }
 
@@ -614,6 +739,13 @@ mod tests {
     #[test]
     fn rejects_unsafe_paths() {
         let store = DirectoryStore::new("/tmp/whatever");
+        for name in ["C:/a", "a:b", "dir/a:stream", "nul\0.json"] {
+            assert!(matches!(
+                store.resolve(name),
+                Err(StoreError::UnsafePath(_))
+            ));
+            assert!(normalize_zip_member_name(name, false).is_err());
+        }
         assert!(store.read_json("../escape.json").is_err());
         assert!(store.read_json("/abs.json").is_err());
         assert!(store.read_json("a/../../b.json").is_err());
@@ -719,41 +851,6 @@ mod tests {
         let store = ZipStore::new("/tmp/definitely-not-here-9x.zip");
         assert!(!store.exists("a.json").unwrap());
         assert!(store.read_json("a.json").is_err());
-    }
-
-    #[test]
-    fn fallback_prefers_primary_and_never_masks_bad_json() {
-        let (dir, _zip) = zip_fixture("fallback");
-        let primary = dir.join("primary");
-        let fallback = dir.join("fallback");
-        std::fs::create_dir_all(primary.join("zh_CN/gamedata/excel")).unwrap();
-        std::fs::create_dir_all(fallback.join("zh_CN/gamedata/excel")).unwrap();
-        let rel = "zh_CN/gamedata/excel/sample.json";
-        std::fs::write(primary.join(rel), r#"{"source":"primary"}"#).unwrap();
-        std::fs::write(fallback.join(rel), r#"{"source":"fallback"}"#).unwrap();
-        let store = FallbackStore::new(
-            Box::new(DirectoryStore::new(&primary)),
-            Box::new(DirectoryStore::new(&fallback)),
-        );
-        assert_eq!(store.read_json(rel).unwrap()["source"], "primary");
-
-        // Primary entry present but bad JSON → error, not silent fallback.
-        std::fs::write(primary.join(rel), "{broken").unwrap();
-        assert!(matches!(
-            store.read_json(rel),
-            Err(StoreError::BadJson { .. })
-        ));
-
-        // Primary entry removed → fallback serves it.
-        std::fs::remove_file(primary.join(rel)).unwrap();
-        assert_eq!(store.read_json(rel).unwrap()["source"], "fallback");
-
-        // Missing in both → fallback-chain wording.
-        assert!(matches!(
-            store.read_json("zh_CN/none.json"),
-            Err(StoreError::FallbackNotFound(_))
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1010,6 +1107,115 @@ mod tests {
             .read_to_string_with_limit("over.json", "over.json", 64)
             .unwrap_err();
         assert!(err.to_string().contains("64-byte limit"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_store_close_releases_lazy_database_but_preserves_pinned_snapshot() {
+        let dir = std::env::temp_dir().join(format!("prts-zip-close-db-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("story.sqlite");
+        let write_db = |path: &Path, marker: &str| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(include_str!("../../contracts/sqlite-schema-v1.sql"))
+                .unwrap();
+            for (k, v) in [
+                ("contract", crate::storage::sqlite::CONTRACT),
+                ("index_version", "1"),
+                ("language", "zh_CN"),
+                ("sources_complete", "1"),
+                ("derived_complete", "1"),
+                ("story_available", "1"),
+                ("source_version", marker),
+            ] {
+                conn.execute("INSERT INTO meta VALUES(?1,?2)", [k, v])
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO source_blobs VALUES('m',2,?1)",
+                [b"{}".as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sources VALUES('story','zh_CN/gamedata/excel/story_review_table.json','m')",
+                [],
+            )
+            .unwrap();
+        };
+        write_db(&db_path, "v1");
+        let lazy = ZipStore::new(&db_path);
+        let first_db = lazy.database_handle().unwrap().unwrap();
+        assert_eq!(
+            first_db.metadata("source_version").unwrap().as_deref(),
+            Some("v1")
+        );
+        let weak_lazy = Arc::downgrade(&first_db);
+        let pinned_db_path = dir.join("pinned.sqlite");
+        write_db(&pinned_db_path, "pinned");
+        let pinned_db = crate::storage::sqlite::GameDb::open(&pinned_db_path).unwrap();
+        let weak_pinned = Arc::downgrade(&pinned_db);
+        let pinned = ZipStore::from_database(pinned_db);
+
+        // Closing the lazy store drops its cached handle (portable on Windows too).
+        lazy.close();
+        drop(first_db);
+        assert!(
+            weak_lazy.upgrade().is_none(),
+            "lazy opened_database handle must be released by close()"
+        );
+
+        // Closing a `from_database` store preserves its pinned snapshot.
+        pinned.close();
+        assert!(weak_pinned.upgrade().is_some());
+        let still_pinned = pinned.database_handle().unwrap().unwrap();
+        assert_eq!(
+            still_pinned.metadata("source_version").unwrap().as_deref(),
+            Some("pinned")
+        );
+
+        // On Unix, also verify open-file replacement: before close(), uses_database()
+        // and exists() follow the pinned handle; after close(), reopening sees v2.
+        #[cfg(unix)]
+        {
+            let _kept = lazy.database_handle().unwrap().unwrap();
+            let replacement = dir.join("story-v2.sqlite");
+            write_db(&replacement, "v2");
+            std::fs::rename(&replacement, &db_path).unwrap();
+            assert!(lazy.uses_database());
+            assert!(lazy
+                .exists("zh_CN/gamedata/excel/story_review_table.json")
+                .unwrap());
+            lazy.close();
+            drop(_kept);
+            let reopened = lazy.database_handle().unwrap().unwrap();
+            assert_eq!(
+                reopened.metadata("source_version").unwrap().as_deref(),
+                Some("v2")
+            );
+            drop(reopened);
+        }
+
+        drop(still_pinned);
+        drop(lazy);
+        drop(pinned);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_store_stays_bound_to_opened_archive_after_unlink() {
+        let dir = std::env::temp_dir().join(format!("prts-zip-pin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("story.zip");
+        write_zip_entries(&zip_path, &[("zh_CN/a.json", br#"{"ok":1}"#)]).unwrap();
+        let store = ZipStore::new(&zip_path);
+        assert!(store.opened_identity().unwrap().is_some());
+        std::fs::remove_file(&zip_path).unwrap();
+        assert!(!store.uses_database());
+        assert!(store.exists("zh_CN/a.json").unwrap());
+        assert_eq!(store.read_json("zh_CN/a.json").unwrap()["ok"], 1);
+        store.close();
+        assert!(!store.exists("zh_CN/a.json").unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

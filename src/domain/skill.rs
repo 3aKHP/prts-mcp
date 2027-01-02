@@ -11,12 +11,11 @@ use super::skill_data::{BlackboardValue, SkillLevel, SkillTable};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-use crate::app::DataView;
 use crate::domain::messages;
 use crate::domain::operator::{
     character_table, name_to_char_id, operator_not_found, resolve_char_id,
 };
-use crate::storage::JsonStore;
+use crate::domain::view::DataView;
 use crate::text::numbers::{is_js_integer, js_number_to_string, js_to_fixed, round_half_away};
 use crate::text::sanitizer::strip_wikitext;
 
@@ -30,30 +29,26 @@ const SP_TYPE_ZH: &[(&str, &str)] = &[
 
 /// Whether skill_table.json exists in the effective excel store.
 pub fn has_skill_data(view: &DataView) -> bool {
-    view.excel_store()
-        .is_some_and(|store| store.exists("skill_table.json").unwrap_or(false))
+    view.has_excel_file("skill_table.json").unwrap_or(false)
 }
 
 fn skill_table(view: &DataView) -> Result<Arc<SkillTable>, String> {
-    let Some(store) = view.excel_store() else {
-        return Err("__missing__战斗技能".to_string());
-    };
-    view.datasets.get_or_load_counted("skill:skill_table", move || {
-        if !store.exists("skill_table.json").unwrap_or(false) {
-            let shown = store
-                .resolve("skill_table.json")
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "skill_table.json".to_string());
-            return Err(format!(
-                "战斗技能数据文件不存在：{shown}。数据目录可能为空，或挂载路径有误（GAMEDATA_PATH 应指向游戏数据根目录）。"
-            ));
-        }
-        store.read_json_as::<SkillTable>("skill_table.json").map_err(|e| e.to_string())
-    }, |table| table.len() as u64)
+    view.datasets.get_or_load_counted(
+        "skill:skill_table",
+        || {
+            view.require_excel_file("skill_table.json")
+                .map_err(|e| e.message("战斗技能"))?
+                .read_json_as::<SkillTable>("skill_table.json")
+                .map_err(|e| e.to_string())
+        },
+        |table| table.len() as u64,
+    )
 }
 
 fn skill_table_for(view: &DataView, id: Option<&str>) -> Result<Arc<SkillTable>, String> {
     if let Some(db) = view.database() {
+        view.require_excel_file("skill_table.json")
+            .map_err(|e| e.message("战斗技能"))?;
         let mut entries = serde_json::Map::new();
         if let Some(info) = id
             .map(|id| db.entity("character_table", "", id))
@@ -387,7 +382,7 @@ fn skill_search_records(view: &DataView) -> Result<Arc<Vec<Value>>, String> {
     view.datasets.get_or_load_counted(
         "skill:skill_search_records",
         || {
-            if !has_skill_data(view) {
+            if !view.has_excel_file("skill_table.json")? {
                 // Older data roots may lack skill_table.json: the scope then
                 // reports no matches rather than a data error.
                 return Ok(Vec::new());
@@ -471,7 +466,7 @@ pub fn build_skill_search(
 
 pub fn render_skill_search(data: &Value) -> String {
     let pattern = data["pattern"].as_str().unwrap_or("");
-    let results = data["results"].as_array().cloned().unwrap_or_default();
+    let results = data["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if results.is_empty() {
         return format!("未找到匹配 '{pattern}' 的干员战斗技能。");
     }
@@ -480,7 +475,7 @@ pub fn render_skill_search(data: &Value) -> String {
         pattern,
         data["total"].as_i64().unwrap_or(0)
     )];
-    for r in &results {
+    for r in results {
         lines.push(format!(
             "- **{}**｜{}：{}",
             r["operator"].as_str().unwrap_or(""),

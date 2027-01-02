@@ -102,3 +102,6 @@
 | [ADR-0027](ADR-0027-stronghold-multiversion-vfs.md) | 卫戍协议多版本 VFS 双视图与前缀检索契约 | Accepted | 2026-12-24 |
 | [ADR-0028](ADR-0028-bundled-archive-data-storage.md) | 内置只读备用数据的未解压归档存储契约（`prts-mcp-bundle/v2`） | Accepted | 2026-12-25 |
 | [ADR-0029](ADR-0029-stronghold-historical-archive.md) | 卫戍协议历史赛季归档的跨仓数据契约与消费规则（`prts-mcp-stronghold-archive/v1`） | Accepted | 2026-12-28 |
+| [ADR-0030](ADR-0030-http-bind-and-docker-root-posture.md) | 3.x HTTP 默认绑定、可选鉴权与 Docker 非 root 姿态的维持与搁置 | Accepted / 增强 Deferred | 2026-12-30 |
+| [ADR-0031](ADR-0031-release-signing-and-agile-keyring.md) | 跨仓数据与图片发布签名与算法敏捷钥匙串 | Accepted | 2027-01-02 |
+| [ADR-0032](ADR-0032-retire-images-v2-activation.md) | 取消 `akdp-images/v2`（`images2-*`）生产激活并停用自动探针 | Accepted | 2027-01-02 |

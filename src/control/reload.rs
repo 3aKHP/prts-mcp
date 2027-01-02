@@ -1,7 +1,6 @@
 //! Validate a complete file candidate, then atomically publish allowed fields.
 use crate::{
-    cli::settings::Context,
-    config::RuntimeConfig,
+    config::{settings::Context, RuntimeConfig},
     sync::{jobs::Coordinator, transport::ReqwestTransport},
 };
 use serde_json::{json, Value};
@@ -56,7 +55,7 @@ impl Configuration {
         if expected.is_some_and(|revision| revision != applied.revision) {
             return Err("配置 revision 已变化，请重新 diff".into());
         }
-        let mut candidate = self.context.read()?;
+        let mut candidate = self.context.read_validated()?;
         candidate.config.bundle_root = applied.config.bundle_root.clone();
         let mut changes = Vec::new();
         let before = applied.report["fields"]
@@ -109,13 +108,6 @@ impl Configuration {
         let restart = immutable != *applied.config || candidate.transport != self.transport;
         if restart && !changes.iter().any(|v| v["action"] == "restart") {
             changes.push(json!({"key":"derived_configuration","action":"restart"}));
-        }
-        for mirror in &candidate.config.github_mirrors {
-            let url =
-                reqwest::Url::parse(mirror).map_err(|_| "GITHUB_MIRRORS 必须为有效 HTTP(S) URL")?;
-            if !["http", "https"].contains(&url.scheme()) || url.host_str().is_none() {
-                return Err("GITHUB_MIRRORS 必须为有效 HTTP(S) URL".into());
-            }
         }
         if expected.is_some() && restart {
             return Err(
@@ -196,6 +188,53 @@ mod tests {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+    #[tokio::test]
+    async fn unsupported_mirrors_reject_diff_and_reload_without_disclosure() {
+        let fixture = Fixture::new();
+        fixture.write("GITHUB_MIRRORS='https://mirror.example'\n");
+        let (configuration, jobs) = fixture.load(BTreeMap::new(), BTreeMap::new());
+        let initial = jobs.snapshot();
+        for mirror in [
+            "http://mirror.example/private",
+            "https://user:private@mirror.example",
+            "https://mirror.example/?private",
+            "https://mirror.example/#private",
+            "https://127.0.0.1/private",
+            "https://[::1]/private",
+            "https://localhost/private",
+            "https://mirror..example/private",
+            r"https://mirror.example/prefix\private",
+        ] {
+            fixture.write(&format!(
+                "GITHUB_MIRRORS='https://mirror.example,{mirror}'\n"
+            ));
+            for revision in [None, Some(1)] {
+                let error = configuration.evaluate(revision).unwrap_err();
+                assert!(error.contains("GITHUB_MIRRORS"));
+                assert!(!error.contains("private") && !error.contains("mirror.example"));
+                assert_eq!(configuration.show()["revision"], 1);
+                assert!(Arc::ptr_eq(&initial.transport, &jobs.snapshot().transport));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn masked_invalid_file_mirror_blocks_diff_and_reload() {
+        let fixture = Fixture::new();
+        fixture.write("");
+        let env = BTreeMap::from([("GITHUB_MIRRORS".into(), "https://valid.example".into())]);
+        let (configuration, jobs) = fixture.load(env, BTreeMap::new());
+        fixture.write(
+            "GITHUB_MIRRORS='http://bad.example/private'\nPRTS_AUTO_SYNC_INTERVAL_SECONDS=120\n",
+        );
+        for expected in [None, Some(1)] {
+            let error = configuration.evaluate(expected).unwrap_err();
+            assert!(error.contains("GITHUB_MIRRORS"));
+            assert!(!error.contains("bad.example") && !error.contains("private"));
+            assert_eq!(jobs.snapshot().revision, 1);
+        }
+    }
+
     #[tokio::test]
     async fn reload_is_atomic_revision_checked_and_redacted() {
         let fixture = Fixture::new();
@@ -313,6 +352,36 @@ mod tests {
             configuration.evaluate(None).unwrap()["restart_required"],
             true
         );
+        assert!(configuration.evaluate(Some(1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn data_source_pubkey_change_requires_restart() {
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let keypair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut pub_blob = Vec::with_capacity(42);
+        pub_blob.extend_from_slice(b"Ed");
+        pub_blob.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        pub_blob.extend_from_slice(keypair.public_key().as_ref());
+        let pubkey = base64::engine::general_purpose::STANDARD.encode(&pub_blob);
+
+        let fixture = Fixture::new();
+        fixture.write("PRTS_DATA_SOURCE_REPO='team/assets'\n");
+        let (configuration, _) = fixture.load(BTreeMap::new(), BTreeMap::new());
+        fixture.write(&format!(
+            "PRTS_DATA_SOURCE_REPO='team/assets'\nPRTS_DATA_SOURCE_PUBKEY='{pubkey}'\n"
+        ));
+        let diff = configuration.evaluate(None).unwrap();
+        assert_eq!(diff["restart_required"], true);
+        assert!(diff["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["key"] == "PRTS_DATA_SOURCE_PUBKEY" && v["action"] == "restart"));
         assert!(configuration.evaluate(Some(1)).is_err());
     }
 }

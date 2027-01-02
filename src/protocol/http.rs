@@ -500,11 +500,46 @@ fn not_found() -> Response {
     response
 }
 
+static DIAGNOSTICS_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn diagnostics_timeout() -> Response {
+    json_response(
+        StatusCode::GATEWAY_TIMEOUT,
+        json!({"error": "diagnostics timed out"}),
+    )
+}
+
+async fn debug_response(snapshot: impl FnOnce() -> Value + Send + 'static) -> Response {
+    tokio::time::timeout(crate::tools::QUERY_TIMEOUT, async move {
+        let permit = DIAGNOSTICS_SLOTS
+            .acquire()
+            .await
+            .expect("diagnostics semaphore remains open");
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel = crate::tools::CancelOnDrop(Arc::clone(&token));
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = crate::text::cancellation::Scope::enter(token);
+            if crate::text::cancellation::check().is_err() {
+                return diagnostics_timeout();
+            }
+            json_response(StatusCode::OK, snapshot())
+        })
+        .await
+        .unwrap_or_else(|error| {
+            crate::log_err(&format!("Diagnostics worker failed: {error}"));
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+    })
+    .await
+    .unwrap_or_else(|_| diagnostics_timeout())
+}
+
 async fn debug_cache(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
     if !shared.debug_authorized(&headers) {
         return not_found();
     }
-    json_response(StatusCode::OK, crate::diagnostics::cache_snapshot())
+    debug_response(crate::diagnostics::cache_snapshot).await
 }
 
 async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
@@ -515,18 +550,65 @@ async fn debug_metrics(State(shared): State<Arc<Shared>>, headers: HeaderMap) ->
     if !shared.debug_authorized(&headers) {
         return not_found();
     }
-    let observations = shared.sessions.observations().await;
-    let idle_timeout = shared.sessions.idle_timeout_ms();
-    let mut snapshot = metrics.snapshot(crate::SERVER_VERSION, idle_timeout, &observations);
-    let view = shared.app.snapshot();
-    let config = shared.app.config();
-    snapshot["data_backend"] = json!({
-        "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
-        "effective": view.effective_backend(),
-        "fallback": config.allow_json_fallback && view.effective_backend() == "json",
-        "fallback_reason": (config.allow_json_fallback && view.database.is_none()).then_some("no_validated_database"),
-    });
-    json_response(StatusCode::OK, snapshot)
+    tokio::time::timeout(crate::tools::QUERY_TIMEOUT, async move {
+        let permit = DIAGNOSTICS_SLOTS
+            .acquire()
+            .await
+            .expect("diagnostics semaphore remains open");
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel = crate::tools::CancelOnDrop(Arc::clone(&token));
+        let app = shared.app.clone();
+        let snap_token = Arc::clone(&token);
+        let (effective_backend, has_database, permit) = match tokio::task::spawn_blocking(move || {
+            let _scope = crate::text::cancellation::Scope::enter(snap_token);
+            let view = app.snapshot_cancellable()?;
+            let effective = view.effective_backend();
+            let has_db = view.database.is_some();
+            // Drop the DataView snapshot on this blocking worker rather than
+            // handing an Arc<DataView> across the async join boundary.
+            drop(view);
+            Ok::<_, String>((effective, has_db, permit))
+        })
+        .await
+        {
+            Ok(Ok(triple)) => triple,
+            Ok(Err(_)) => return diagnostics_timeout(),
+            Err(error) => {
+                crate::log_err(&format!("Diagnostics worker failed: {error}"));
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+        // Capture live session observations, timestamp, and cumulative session
+        // counters together under the session-table lock right after cold
+        // backend resolution so blocking-pool queueing cannot drift them apart.
+        let session_snapshot = shared.sessions.snapshot_for_metrics().await;
+        let idle_timeout = shared.sessions.idle_timeout_ms();
+        let app = shared.app.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = crate::text::cancellation::Scope::enter(token);
+            if crate::text::cancellation::check().is_err() {
+                return diagnostics_timeout();
+            }
+            let mut snapshot =
+                metrics.snapshot_with_sessions(crate::SERVER_VERSION, idle_timeout, &session_snapshot);
+            let config = app.config();
+            snapshot["data_backend"] = json!({
+                "preference": if config.data_backend == crate::config::DataBackend::Sqlite { "sqlite" } else { "json" },
+                "effective": effective_backend,
+                "fallback": config.allow_json_fallback && effective_backend == "json",
+                "fallback_reason": (config.allow_json_fallback && !has_database).then_some("no_validated_database"),
+            });
+            json_response(StatusCode::OK, snapshot)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            crate::log_err(&format!("Diagnostics worker failed: {error}"));
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+    })
+    .await
+    .unwrap_or_else(|_| diagnostics_timeout())
 }
 
 async fn mcp_endpoint(
@@ -708,6 +790,27 @@ async fn mcp_endpoint_inner(
     response
 }
 
+/// Routing fields are single values. Also reject duplicates already joined
+/// by an intermediary instead of silently using the first interpretation.
+fn routing_headers(headers: &HeaderMap) -> Result<dispatch::ModernHeaders<'_>, &'static str> {
+    let single = |name: &'static str| {
+        let mut values = headers.get_all(name).iter();
+        let Some(first) = values.next() else {
+            return Ok(None);
+        };
+        let value = first.to_str().map_err(|_| name)?.trim_matches([' ', '\t']);
+        if values.next().is_some() || value.contains(',') || value.is_empty() {
+            return Err(name);
+        }
+        Ok(Some(value))
+    };
+    Ok(dispatch::ModernHeaders {
+        version: single("mcp-protocol-version")?,
+        method: single("mcp-method")?,
+        name: single("mcp-name")?,
+    })
+}
+
 async fn handle_post(
     shared: Arc<Shared>,
     body: Value,
@@ -721,11 +824,17 @@ async fn handle_post(
     {
         return batch_error("Invalid Request: batch length exceeds limit");
     }
-    let modern_version_header = headers
-        .get("mcp-protocol-version")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim_matches([' ', '\t']));
-    let mcp_method_header = headers.get("mcp-method").and_then(|v| v.to_str().ok());
+    let routing = match routing_headers(&headers) {
+        Ok(routing) => routing,
+        Err(name) => {
+            return transport_error(
+                StatusCode::BAD_REQUEST,
+                -32020,
+                &format!("Bad Request: invalid or ambiguous {name} header"),
+                jsonrpc::request_id(&body),
+            )
+        }
+    };
 
     // Era classification (wire: era-boundary + supplemental probes).
     let messages = messages_of(&body);
@@ -735,39 +844,39 @@ async fn handle_post(
     // The frozen SDK classifies revisions before 2026-07-28 as legacy,
     // including clients that send MCP-Protocol-Version on every request.
     // Mcp-Method alone does not claim a modern protocol revision.
-    let header_names_modern =
-        modern_version_header.is_some_and(|version| version >= super::MODERN_PROTOCOL_VERSION);
-
     if any_envelope {
-        // Modern headers must agree with the envelope.
-        if modern_version_header.is_some() && mcp_method_header.is_none() {
-            return json_response(
-                    StatusCode::BAD_REQUEST,
-                    jsonrpc::error(
-                        jsonrpc::request_id(&body),
-                        -32020,
-                        &format!(
-                            "Bad Request: the request headers and body disagree: the body names method {} but the required Mcp-Method header is absent",
-                            jsonrpc::method_of(&messages[0]).unwrap_or("")
-                        ),
-                        Some(json!({ "mismatch": { "header": "(missing)", "body": format!("the body names method {}", jsonrpc::method_of(&messages[0]).unwrap_or("")) } })),
-                    ),
-                );
-        }
-        return handle_modern(shared, &body, query, headers).await;
+        // Only batches with no routing headers retain headerless dispatch.
+        let headerless_batch = body.is_array()
+            && routing.version.is_none()
+            && routing.method.is_none()
+            && routing.name.is_none();
+        let modern_headers = (!headerless_batch).then_some(&routing);
+        let channel = resolve_channel(&query, &headers, shared.env_channel);
+        return handle_modern(shared, &body, channel, modern_headers).await;
     }
-    if header_names_modern {
-        // Modern headers without envelope must not fall back to legacy.
+    if let Some(version) = routing
+        .version
+        .filter(|&v| v >= super::MODERN_PROTOCOL_VERSION)
+    {
+        // A modern revision cannot fall back to legacy. Distinguish a missing
+        // metadata object from an object missing specific reserved fields.
+        let missing = match body.pointer("/params/_meta").and_then(Value::as_object) {
+            None => vec!["_meta"],
+            Some(meta) => dispatch::REQUIRED_META
+                .into_iter()
+                .filter(|key| !meta.contains_key(*key))
+                .collect(),
+        };
         return json_response(
             StatusCode::BAD_REQUEST,
             jsonrpc::error(
                 jsonrpc::request_id(&body),
                 -32602,
                 &format!(
-                    "Invalid params: the MCP-Protocol-Version header names protocol revision {}, but the request is missing the required per-request envelope key(s): _meta",
-                    modern_version_header.unwrap_or_default()
+                    "Invalid params: the MCP-Protocol-Version header names protocol revision {version}, but the request is missing the required per-request envelope key(s): {}",
+                    missing.join(", ")
                 ),
-                Some(json!({ "envelope": { "missing": ["_meta"] } })),
+                Some(json!({ "envelope": { "missing": missing } })),
             ),
         );
     }
@@ -828,16 +937,21 @@ async fn handle_delete(shared: Arc<Shared>, session_header: Option<String>) -> R
 async fn handle_modern(
     shared: Arc<Shared>,
     body: &Value,
-    query: std::collections::HashMap<String, String>,
-    headers: HeaderMap,
+    channel: OutputChannel,
+    headers: Option<&dispatch::ModernHeaders<'_>>,
 ) -> Response {
-    let channel = resolve_channel(&query, &headers, shared.env_channel);
     let mut responses = ResponseBuffer::new(body.is_array());
     let mut worst = StatusHint::Ok;
     for message in messages_of(body) {
         let response = if message.is_object() {
-            let dispatched =
-                dispatch::handle_http_modern(message, channel, &shared.app, &shared.tools).await;
+            let dispatched = dispatch::handle_http_modern_with_headers(
+                message,
+                channel,
+                &shared.app,
+                &shared.tools,
+                headers,
+            )
+            .await;
             let WireOutcome::Response(value) = dispatched.outcome else {
                 continue;
             };
@@ -993,6 +1107,26 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn debug_snapshots_run_off_worker_and_preserve_auth_and_schema() {
+        let worker = std::thread::current().id();
+        let response = debug_response(move || json!(std::thread::current().id() != worker)).await;
+        assert_eq!(read_json(response).await, true);
+
+        let mut shared = shared();
+        Arc::get_mut(&mut shared).unwrap().debug_token = Some("test".into());
+        let denied = debug_metrics(State(shared.clone()), HeaderMap::new()).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer test".parse().unwrap());
+        let metrics = debug_metrics(State(shared.clone()), headers.clone()).await;
+        let metrics = read_json(metrics).await;
+        assert_eq!(metrics["schema_version"], "prts-mcp.rust.metrics/v1");
+        assert_eq!(metrics["data_backend"]["preference"], "sqlite");
+        let cache = debug_cache(State(shared), headers).await;
+        assert_eq!(read_json(cache).await.as_object().unwrap().len(), 11);
     }
 
     #[tokio::test]
@@ -1298,6 +1432,207 @@ mod tests {
         })
     }
 
+    #[cfg(repo_tests)]
+    #[tokio::test]
+    async fn modern_era_boundary_matches_every_frozen_response() {
+        let shared = shared();
+        let wire: Value = serde_json::from_str(include_str!(
+            "../../contracts/wire/http-modern/era-boundary.json"
+        ))
+        .unwrap();
+        for step in wire["steps"].as_array().unwrap() {
+            let mut headers = post_headers();
+            if let Some(fields) = step["request"]["headers"].as_object() {
+                for (key, value) in fields {
+                    headers.insert(
+                        header::HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                        value.as_str().unwrap().parse().unwrap(),
+                    );
+                }
+            }
+            let response = post(&shared, headers, &step["request"]["body"]).await;
+            let expected = &step["response"];
+            assert_eq!(
+                response.status().as_u16(),
+                expected["status"].as_u64().unwrap() as u16
+            );
+            let body: Value =
+                serde_json::from_str(expected["body_text"].as_str().unwrap()).unwrap();
+            assert_eq!(read_json(response).await, body, "{}", step["label"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn modern_header_reports_missing_meta_or_ordered_missing_keys() {
+        use crate::protocol::{
+            ENVELOPE_CLIENT_CAPABILITIES as CAPS, ENVELOPE_PROTOCOL_VERSION as VERSION,
+        };
+        let shared = shared();
+        for (meta, missing) in [
+            (json!(null), json!(["_meta"])),
+            (json!([]), json!(["_meta"])),
+            (json!({}), json!([VERSION, CAPS])),
+            (json!({CAPS:{}}), json!([VERSION])),
+        ] {
+            let mut headers = post_headers();
+            headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+            let response = post(
+                &shared,
+                headers,
+                &json!({"id":3, "method":"tools/list","params":{"_meta":meta}}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = read_json(response).await;
+            assert_eq!(error["error"]["code"], -32602);
+            assert_eq!(error["error"]["data"]["envelope"]["missing"], missing);
+        }
+    }
+
+    #[tokio::test]
+    async fn envelope_errors_precede_header_mismatches_and_method_dispatch() {
+        let shared = shared();
+        let body = modern_call();
+        for (version, method, name, mismatch) in [
+            ("2025-03-26", "tools/list", None, "2025-03-26"),
+            ("2026-07-28", "tools/list", None, "tools/list"),
+            ("2026-07-28", "tools/call", None, "(missing)"),
+            ("2026-07-28", "tools/call", Some("other"), "other"),
+            (
+                "2026-07-28",
+                "tools/call",
+                Some("=?base64?!!?="),
+                "=?base64?!!?=",
+            ),
+            ("2026-07-28", "tools/call", Some("=?base64?dGVzdA==?="), ""),
+        ] {
+            let mut headers = post_headers();
+            headers.insert("mcp-protocol-version", version.parse().unwrap());
+            headers.insert("mcp-method", method.parse().unwrap());
+            if let Some(name) = name {
+                headers.insert("mcp-name", name.parse().unwrap());
+            }
+            let mut invalid = body.clone();
+            invalid["params"]["_meta"][crate::protocol::ENVELOPE_PROTOCOL_VERSION] = json!(12);
+            let response = post(&shared, headers.clone(), &invalid).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(read_json(response).await["error"]["code"], -32602);
+            let response = post(&shared, headers, &body).await;
+            if mismatch.is_empty() {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    read_json(response).await["error"]["message"],
+                    "Tool test not found"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let error = read_json(response).await;
+                assert_eq!(error["error"]["code"], -32020);
+                assert_eq!(error["error"]["data"]["mismatch"]["header"], mismatch);
+            }
+        }
+    }
+
+    fn modern_call() -> Value {
+        let mut call = modern_list();
+        call["method"] = json!("tools/call");
+        call["params"]["name"] = json!("test");
+        call
+    }
+
+    #[tokio::test]
+    async fn modern_batches_enforce_supplied_routing_headers_on_each_message() {
+        let shared = shared();
+        let mut headers = post_headers();
+        let batch = json!([modern_list()]);
+        assert_eq!(
+            post(&shared, headers.clone(), &batch).await.status(),
+            StatusCode::OK
+        );
+
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let response = post(&shared, headers.clone(), &batch).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], -32020);
+        assert_eq!(error["error"]["data"]["mismatch"]["header"], "(missing)");
+
+        headers.insert("mcp-method", "tools/list".parse().unwrap());
+        let mixed = json!([modern_list(), modern_call()]);
+        let response = post(&shared, headers.clone(), &mixed).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let items = read_json(response).await;
+        assert!(items[0]["result"]["tools"].is_array());
+        assert_eq!(items[1]["error"]["code"], -32020);
+
+        let call = json!([modern_call()]);
+        headers.insert("mcp-method", "tools/call".parse().unwrap());
+        headers.insert("mcp-name", "wrong".parse().unwrap());
+        let response = post(&shared, headers.clone(), &call).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32020);
+
+        headers.insert("mcp-name", "test".parse().unwrap());
+        headers.insert("mcp-protocol-version", "2025-03-26".parse().unwrap());
+        let response = post(&shared, headers, &call).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(read_json(response).await["error"]["code"], -32020);
+    }
+
+    #[tokio::test]
+    async fn idless_modern_tool_call_never_dispatches() {
+        let mut shared = shared();
+        Arc::get_mut(&mut shared).unwrap().tools = Arc::new(vec![ToolEntry {
+            name: "test",
+            declaration: json!({}),
+            dispatch: |_, _| panic!("notification invoked a tool"),
+        }]);
+        let mut body = modern_call();
+        body.as_object_mut().unwrap().remove("id");
+        let mut headers = post_headers();
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        for field in [
+            None,
+            Some(("mcp-method", "tools/call")),
+            Some(("mcp-name", "test")),
+        ] {
+            if let Some((key, value)) = field {
+                headers.insert(key, value.parse().unwrap());
+            }
+            let response = post(&shared, headers.clone(), &body).await;
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_or_combined_routing_headers_are_rejected_before_dispatch() {
+        let shared = shared();
+        let mut base = post_headers();
+        let fields = [
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/call"),
+            ("mcp-name", "test"),
+        ];
+        for (key, value) in fields {
+            base.insert(key, value.parse().unwrap());
+        }
+        for (key, value) in fields {
+            for extra in [value, "other", "combined"] {
+                let mut headers = base.clone();
+                if extra == "combined" {
+                    headers.insert(key, format!("{value}, other").parse().unwrap());
+                } else {
+                    headers.append(key, extra.parse().unwrap());
+                }
+                let response = post(&shared, headers, &modern_call()).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
+                let body = read_json(response).await;
+                assert_eq!(body["error"]["code"], -32020);
+                assert_eq!(body["id"], 112);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn modern_status_matches_era_boundary_and_prioritizes_not_found() {
         let shared = shared();
@@ -1474,5 +1809,23 @@ mod tests {
         assert!(body.next().await.is_none());
         assert_eq!(start.elapsed(), Duration::from_secs(32));
         assert!(!sessions.contains(&id).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn debug_response_timeout_cancels_before_running_snapshot() {
+        let permit1 = DIAGNOSTICS_SLOTS.acquire().await.unwrap();
+        let permit2 = DIAGNOSTICS_SLOTS.acquire().await.unwrap();
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let response = debug_response(move || {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            json!({"ok": true})
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(read_json(response).await["error"], "diagnostics timed out");
+        drop(permit1);
+        drop(permit2);
+        assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

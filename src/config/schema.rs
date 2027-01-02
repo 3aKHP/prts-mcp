@@ -1,5 +1,29 @@
 //! One schema for file parsing, editing, templates and configuration reports.
+use std::path;
 use toml_edit::{Item, Value};
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn valid_endpoint(path: &path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        path.to_str().is_some_and(|s| {
+            s.starts_with(r"\\.\pipe\prts-mcp-")
+                && !s[r"\\.\pipe\prts-mcp-".len()..].is_empty()
+                && !s[r"\\.\pipe\prts-mcp-".len()..].contains(['\\', '/', '\0'])
+        })
+    }
+    #[cfg(unix)]
+    {
+        path.is_absolute() && !path.as_os_str().as_encoded_bytes().contains(&0)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -139,6 +163,12 @@ pub const FIELDS: &[Field] = &[
         description: "GitHub 数据源 owner/repo",
     },
     Field {
+        key: "PRTS_DATA_SOURCE_PUBKEY",
+        kind: String,
+        example: "",
+        description: "自定义数据源发布签名公钥（仅配合自定义 PRTS_DATA_SOURCE_REPO 使用）",
+    },
+    Field {
         key: "GITHUB_TOKEN",
         kind: String,
         example: "",
@@ -217,6 +247,11 @@ pub fn sensitive(key: &str) -> bool {
 pub fn redacted(key: &str) -> bool {
     sensitive(key) || key == "GITHUB_MIRRORS" || key.to_ascii_uppercase().ends_with("PROXY")
 }
+/// Strict for management edits and validation. Startup still filters and warns.
+pub(super) fn validate_file_mirrors(raw: &str) -> Result<(), std::string::String> {
+    super::sync::validate_mirrors(&super::sync::parse_mirrors(raw))
+}
+
 impl Field {
     /// New configuration values are strict; legacy environment parsing is untouched.
     pub fn parse(&self, raw: &str) -> Result<Value, std::string::String> {
@@ -228,6 +263,9 @@ impl Field {
             Milliseconds => Value::from(raw.parse::<f64>().map_err(|_| invalid())?),
         };
         self.read(&Item::Value(value.clone()))?;
+        if self.key == "GITHUB_MIRRORS" {
+            validate_file_mirrors(raw)?;
+        }
         Ok(value)
     }
     pub fn read(&self, item: &Item) -> Result<std::string::String, std::string::String> {
@@ -270,13 +308,14 @@ impl Field {
         if self.key == "PRTS_DATA_SOURCE_REPO" {
             crate::config::DataSource::parse(Some(&raw))?;
         }
+        if self.key == "PRTS_DATA_SOURCE_PUBKEY" && !raw.trim().is_empty() {
+            crate::sync::signature::Keyring::from_custom_pubkey(&raw)
+                .map_err(|err| format!("PRTS_DATA_SOURCE_PUBKEY 无效: {err}"))?;
+        }
         match self.key {
-            "PRTS_INSTANCE_NAME" if !crate::control::instances::valid_name(&raw) => {
-                return Err(invalid())
-            }
+            "PRTS_INSTANCE_NAME" if !valid_name(&raw) => return Err(invalid()),
             "PRTS_CONTROL_ENDPOINT"
-                if !raw.is_empty()
-                    && !crate::control::instances::valid_endpoint(std::path::Path::new(&raw)) =>
+                if !raw.is_empty() && !valid_endpoint(path::Path::new(&raw)) =>
             {
                 return Err(invalid())
             }

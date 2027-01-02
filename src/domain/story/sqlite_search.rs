@@ -1,4 +1,5 @@
 //! Bounded-memory story queries over immutable, producer-compiled text.
+use super::search::StorySearchQuery;
 use crate::storage::sqlite::GameDb;
 use crate::text::regex_compat::JsRegex;
 use rusqlite::{params, Connection};
@@ -49,6 +50,9 @@ pub(super) struct Line<'a> {
 pub(super) fn decode(mut payload: &[u8]) -> Result<Vec<Line<'_>>, String> {
     let mut result = Vec::new();
     while !payload.is_empty() {
+        if result.len() % 64 == 0 {
+            crate::text::cancellation::check()?;
+        }
         if payload.len() < 9 {
             return Err("truncated story block header".into());
         }
@@ -79,17 +83,29 @@ pub(super) fn decode(mut payload: &[u8]) -> Result<Vec<Line<'_>>, String> {
     Ok(result)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn search(
+// Keep scoped scans in event order. CROSS JOIN fixes the outer loop on
+// chapters so a common speaker cannot turn a narrow event into a corpus scan.
+const EVENT_DIALOG: &str = "SELECT c.ordinal,c.event,c.story_key,c.code,l.line,l.text,l.kind
+     FROM story_chapters c CROSS JOIN story_lines l ON l.chapter=c.ordinal
+     WHERE l.role_fold=?1 AND c.event=?2 ORDER BY c.ordinal,l.line";
+const ALL_DIALOG: &str = "SELECT c.ordinal,c.event,c.story_key,c.code,l.line,l.text,l.kind
+     FROM story_lines l JOIN story_chapters c ON c.ordinal=l.chapter
+     WHERE l.role_fold=?1 ORDER BY l.chapter,l.line";
+
+pub(super) fn search(
     db: &GameDb,
-    pattern: &str,
+    query: &StorySearchQuery<'_>,
     regex: &JsRegex,
-    character: Option<&str>,
-    line_type: Option<&str>,
-    radius: i64,
-    maximum: i64,
-    event: Option<&str>,
 ) -> Result<Value, String> {
+    let StorySearchQuery {
+        pattern,
+        character,
+        line_type,
+        context_lines: radius,
+        max_results: maximum,
+        event_id: event,
+    } = *query;
+    crate::text::cancellation::check()?;
     let connection = db.scan_connection()?;
     if let Some(event) = event {
         if !event_exists(&connection, event)? {
@@ -100,56 +116,50 @@ pub fn search(
         }
     }
     let mut results = Vec::new();
-    let character_fold = character.map(str::to_lowercase);
-    let rows_mode = character.is_some();
-    if rows_mode {
-        let event_clause = if event.is_some() {
-            "c.event=?1"
-        } else {
-            "?1 IS NULL"
-        };
-        let role_clause = if character.is_some() {
-            "l.kind='dialog' AND l.role_fold=?2"
-        } else {
-            "?2 IS NULL"
-        };
-        let kind_clause = if line_type.is_some() {
-            "l.kind=?3"
-        } else {
-            "?3 IS NULL"
-        };
-        let sql=format!("SELECT c.ordinal,c.event,c.story_key,c.code,l.line,l.text FROM story_chapters c JOIN story_lines l ON l.chapter=c.ordinal WHERE {event_clause} AND ({role_clause}) AND {kind_clause} ORDER BY l.chapter,l.line");
-        let mut statement = connection.prepare_cached(&sql).map_err(error)?;
-        let mut rows = statement
-            .query(params![event, character_fold, line_type])
-            .map_err(error)?;
-        while let Some(row) = rows.next().map_err(error)? {
-            crate::text::cancellation::check()?;
-            if !regex.is_match(row.get_ref(5).map_err(error)?.as_str().map_err(error)?)? {
-                continue;
-            }
-            let chapter: i64 = row.get(0).map_err(error)?;
-            let line: i64 = row.get(4).map_err(error)?;
-            results.push(json!({"event_id":row.get::<_,String>(1).map_err(error)?,"story_key":row.get::<_,String>(2).map_err(error)?,"story_code":row.get::<_,String>(3).map_err(error)?,"line_number":line+1,"context":context(&connection,chapter,line,radius)?}));
-            if results.len() as i64 >= maximum {
-                break;
+    if let Some(character) = character {
+        if line_type.is_none_or(|kind| kind == "dialog") {
+            let name = character.to_lowercase();
+            let sql = if event.is_some() {
+                EVENT_DIALOG
+            } else {
+                ALL_DIALOG
+            };
+            let mut statement = connection.prepare_cached(sql).map_err(error)?;
+            let mut rows = statement
+                .query(rusqlite::params_from_iter(
+                    std::iter::once(name.as_str()).chain(event),
+                ))
+                .map_err(error)?;
+            while let Some(row) = rows.next().map_err(error)? {
+                crate::text::cancellation::check()?;
+                if row.get_ref(6).map_err(error)?.as_str().map_err(error)? != "dialog" {
+                    continue;
+                }
+                if !regex.is_match(row.get_ref(5).map_err(error)?.as_str().map_err(error)?)? {
+                    continue;
+                }
+                let chapter: i64 = row.get(0).map_err(error)?;
+                let line: i64 = row.get(4).map_err(error)?;
+                results.push(json!({"event_id":row.get::<_,String>(1).map_err(error)?,"story_key":row.get::<_,String>(2).map_err(error)?,"story_code":row.get::<_,String>(3).map_err(error)?,"line_number":line+1,"context":context(&connection,chapter,line,radius)?}));
+                if results.len() as i64 >= maximum {
+                    break;
+                }
             }
         }
     } else {
-        super::sqlite_blocks::search(
-            db,
-            &connection,
-            regex,
-            line_type,
-            radius,
-            maximum,
-            event,
-            &mut results,
-        )?;
+        super::sqlite_blocks::search(db, &connection, regex, query, &mut results)?;
     }
     Ok(
         json!({"pattern":pattern,"filters":{"character":character,"line_type":line_type,"context_lines":radius,"event_id":event},"total":results.len(),"results":results}),
     )
+}
+
+fn appearance_sql(scoped: bool) -> String {
+    let predicate = if scoped { "WHERE c.event=?2" } else { "" };
+    format!("SELECT c.event,c.code,c.name,c.story_key,
+             EXISTS(SELECT 1 FROM story_lines l WHERE l.chapter=c.ordinal AND l.kind='dialog' AND l.role_fold=?1),
+             EXISTS(SELECT 1 FROM story_lines l WHERE l.chapter=c.ordinal AND instr(l.text_fold,?1)>0)
+             FROM story_chapters c {predicate} ORDER BY c.ordinal")
 }
 
 pub fn appearances(
@@ -168,8 +178,15 @@ pub fn appearances(
         }
     }
     let name_fold = name.to_lowercase();
-    let mut statement=connection.prepare_cached("SELECT c.event,c.code,c.name,c.story_key,EXISTS(SELECT 1 FROM story_lines l WHERE l.chapter=c.ordinal AND l.kind='dialog' AND l.role_fold=?1),EXISTS(SELECT 1 FROM story_lines l WHERE l.chapter=c.ordinal AND instr(l.text_fold,?1)>0) FROM story_chapters c WHERE (?2 IS NULL OR c.event=?2) ORDER BY c.ordinal").map_err(error)?;
-    let mut rows = statement.query(params![name_fold, scope]).map_err(error)?;
+    crate::text::cancellation::check()?;
+    let mut statement = connection
+        .prepare_cached(&appearance_sql(scope.is_some()))
+        .map_err(error)?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(
+            std::iter::once(name_fold.as_str()).chain(scope),
+        ))
+        .map_err(error)?;
     let mut result = Vec::new();
     while let Some(row) = rows.next().map_err(error)? {
         crate::text::cancellation::check()?;
@@ -197,13 +214,15 @@ pub fn speakers(db: &GameDb, event: &str) -> Result<Value, String> {
     let mut statement = connection
         .prepare_cached("SELECT role,count FROM story_speakers WHERE event=?1")
         .map_err(error)?;
-    let mut result = statement
-        .query_map([event], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })
-        .map_err(error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(error)?;
+    let mut rows = statement.query([event]).map_err(error)?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next().map_err(error)? {
+        crate::text::cancellation::check()?;
+        result.push((
+            row.get::<_, String>(0).map_err(error)?,
+            row.get::<_, i64>(1).map_err(error)?,
+        ));
+    }
     result.sort_by(|a, b| {
         b.1.cmp(&a.1)
             .then_with(|| crate::text::js_compat::compare_ids(&a.0, &b.0))
@@ -218,6 +237,38 @@ pub fn speakers(db: &GameDb, event: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn event_queries_seek_chapters_in_order() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../../contracts/sqlite-schema-v1.sql"))
+            .unwrap();
+        for sql in [
+            super::super::sqlite_blocks::block_sql(false, true),
+            super::super::sqlite_blocks::block_sql(true, true),
+            EVENT_DIALOG.to_owned(),
+            appearance_sql(true),
+        ] {
+            let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let args = vec!["test"; stmt.parameter_count()];
+            let plan = stmt
+                .query_map(rusqlite::params_from_iter(args), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n");
+            assert!(
+                plan.contains("SEARCH c USING INDEX story_event_order"),
+                "{sql}: {plan}"
+            );
+            assert!(
+                !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
+                "{sql}: {plan}"
+            );
+        }
+    }
+
     #[test]
     fn malformed_blocks_return_errors() {
         assert!(decode(&[0]).is_err());

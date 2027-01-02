@@ -2,7 +2,7 @@
 
 - 状态：Accepted
 - 决策日期：2026-10-31
-- 关联：[ADR-0001](ADR-0001-sqlite-data-backend.md)、[PR #294](https://github.com/3aKHP/prts-mcp/pull/294)、[PR #302](https://github.com/3aKHP/prts-mcp/pull/302)、[Issue #263](https://github.com/3aKHP/prts-mcp/issues/263)、[Issue #266](https://github.com/3aKHP/prts-mcp/issues/266)、[Issue #298](https://github.com/3aKHP/prts-mcp/issues/298)
+- 关联：[ADR-0001](ADR-0001-sqlite-data-backend.md)、[ADR-0032](ADR-0032-retire-images-v2-activation.md)、[PR #294](https://github.com/3aKHP/prts-mcp/pull/294)、[PR #302](https://github.com/3aKHP/prts-mcp/pull/302)、[Issue #263](https://github.com/3aKHP/prts-mcp/issues/263)、[Issue #266](https://github.com/3aKHP/prts-mcp/issues/266)、[Issue #298](https://github.com/3aKHP/prts-mcp/issues/298)
 
 > 本文在 3.2.0 发布评审中补写。#294 合入时把 3.2 的落地语义直接改写进 ADR-0001 正文，违反本目录“正文合入后不再修改”的规则；ADR-0001 已恢复原文，本条接续记录 3.2 的决策。决定部分的语义取自 #294 的 PR 描述与提交 `f9c0221` 对 ADR-0001 的改写内容。#294 当时没有记录备选方案的比较，备选方案一节的否决与采纳理由均为本次补写时的事后解释，只有其中引用的 `f9c0221` 原文属于当时记录。
 

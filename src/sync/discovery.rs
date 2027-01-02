@@ -159,14 +159,25 @@ fn is_truthy_field(release: &Value, key: &str) -> bool {
     matches!(release.get(key), Some(Value::Bool(true)))
 }
 
+pub(super) fn published(release: &Value) -> bool {
+    !is_truthy_field(release, "draft") && !is_truthy_field(release, "prerelease")
+}
+
 /// `latestDataRelease`: pick the newest data release by (versionId, revision)
 /// tuple. Two releases claiming the same tuple is an upstream integrity
 /// violation — fail closed.
 pub fn latest_data_release(releases: &[Value]) -> Result<Option<Value>, SyncError> {
+    latest_data_release_with_warning(releases, |line| eprintln!("{line}"))
+}
+
+fn latest_data_release_with_warning(
+    releases: &[Value],
+    warn: impl FnOnce(&str),
+) -> Result<Option<Value>, SyncError> {
     let mut best: Option<(DataTagVersion, Value)> = None;
     let mut seen: std::collections::HashSet<(String, u64)> = std::collections::HashSet::new();
     for release in releases {
-        if is_truthy_field(release, "draft") || is_truthy_field(release, "prerelease") {
+        if !published(release) {
             continue;
         }
         let Some(tag) = release.get("tag_name").and_then(|v| v.as_str()) else {
@@ -176,12 +187,11 @@ pub fn latest_data_release(releases: &[Value]) -> Result<Option<Value>, SyncErro
             continue;
         };
         let key = (parsed.version_id.clone(), parsed.revision);
-        if !seen.insert(key.clone()) {
-            eprintln!(
-                "[sync] duplicate data release identity (versionId={}, revision={}) claimed by \"{tag}\"; failing closed",
-                key.0, key.1
-            );
-            return Err(SyncError::DuplicateReleaseIdentity);
+        if !seen.insert(key) {
+            // parse_data_tag also accepts opaque version IDs containing control characters.
+            let error = SyncError::DuplicateReleaseIdentity;
+            warn(&format!("[sync] {error}; failing closed"));
+            return Err(error);
         }
         if best.as_ref().is_none_or(|(k, _)| is_newer(k, &parsed)) {
             best = Some((parsed, release.clone()));
@@ -240,6 +250,7 @@ pub fn latest_release_by_prefix(
 ) -> Option<Value> {
     let mut candidates: Vec<&Value> = releases
         .iter()
+        .filter(|release| published(release))
         .filter(|release| {
             let tag = release.get("tag_name").and_then(|t| t.as_str());
             match tag {
@@ -541,11 +552,31 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_diagnostic_omits_opaque_version_id() {
+        let tag = release_entry("datarev-secret\r\nforged-r2");
+        let mut diagnostic = String::new();
+        let error =
+            latest_data_release_with_warning(&[tag.clone(), tag], |line| diagnostic.push_str(line))
+                .unwrap_err();
+        assert!(matches!(error, SyncError::DuplicateReleaseIdentity));
+        assert_eq!(
+            diagnostic,
+            "[sync] duplicate data release identity; failing closed"
+        );
+    }
+
+    #[test]
     fn draft_and_prerelease_releases_are_skipped() {
         let mut draft = release_entry("datarev-V-r2");
         draft["draft"] = Value::Bool(true);
         let normal = release_entry("data-V");
-        let releases = vec![draft, normal.clone()];
+        let mut preview = release_entry("datarev-V-r3");
+        preview["prerelease"] = Value::Bool(true);
+        let releases = vec![draft, preview, normal.clone()];
+        assert_eq!(
+            latest_release_by_prefix(&releases, "data", None),
+            Some(normal.clone())
+        );
         let latest = latest_data_release(&releases).unwrap().unwrap();
         assert_eq!(latest["tag_name"], "data-V");
     }

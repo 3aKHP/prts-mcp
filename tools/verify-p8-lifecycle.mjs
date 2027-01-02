@@ -20,20 +20,22 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { createEphemeralSigner } from "./test-signer.mjs";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 const RUST = join(ROOT, "target/release/prts-mcp-rust");
 const DATA_RELEASE_DIR = join(ROOT, ".runtime/data");
 const WORK = join(ROOT, ".runtime/p8-lifecycle");
+const SOURCE_REPO = "fixture/p8-lifecycle";
 
 let failures = 0;
 const check = (name, ok, detail = "") => {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` — ${detail.slice(0, 160)}` : ""}`);
   if (!ok) failures++;
 };
-const gh = (tag, asset) => `https://github.com/3aKHP/arknights-data-pipeline/releases/download/${tag}/${asset}`;
+const gh = (tag, asset) => `https://github.com/${SOURCE_REPO}/releases/download/${tag}/${asset}`;
 
-function buildMirror(tag) {
+function buildMirror(tag, signer) {
   const artifactOption = process.argv.indexOf("--artifact-dir");
   const releaseDir = artifactOption >= 0 ? process.argv[artifactOption + 1] : join(DATA_RELEASE_DIR, tag);
   const fixtureDir = join(WORK, "mirror");
@@ -45,6 +47,10 @@ function buildMirror(tag) {
     execFileSync("cp", [join(releaseDir, asset), join(fixtureDir, asset)]);
     lines.push(`${gh(tag, asset)} ${asset}`);
   }
+  const manifestBytes = readFileSync(join(fixtureDir, "manifest.json"));
+  writeFileSync(join(fixtureDir, "manifest.json.sig"), signer.signManifest(manifestBytes, tag));
+  assets.push("manifest.json.sig");
+  lines.push(`${gh(tag, "manifest.json.sig")} manifest.json.sig`);
   writeFileSync(join(fixtureDir, "assets.txt"), lines.join("\n") + "\n");
   writeFileSync(join(fixtureDir, "releases.json"), JSON.stringify([
     { tag_name: tag, created_at: "2026-10-08T05:00:00Z",
@@ -53,16 +59,18 @@ function buildMirror(tag) {
   return fixtureDir;
 }
 
-function startRustHttp(vol, mirrors) {
+function startRustHttp(vol, mirrors, pubkey) {
   // XDG_DATA_HOME (NOT GAMEDATA_PATH): a custom GAMEDATA_PATH disables
   // auto-sync by contract — the lifecycle needs the sync to RUN into the
-  // volume, so the default-path branch with a redirected XDG root is used.
+  // volume, so a signed custom source with a redirected XDG root is used.
   const child = spawn(RUST, ["--transport", "http"], {
     env: {
       PATH: process.env.PATH, HOME: process.env.HOME,
       XDG_DATA_HOME: vol,
       // This lifecycle suite checks the JSON archive/pair volume contract.
       PRTS_DATA_BACKEND: "json",
+      PRTS_DATA_SOURCE_REPO: SOURCE_REPO,
+      PRTS_DATA_SOURCE_PUBKEY: pubkey,
       GITHUB_MIRRORS: mirrors,
       HTTPS_PROXY: "http://127.0.0.1:9",
       IMAGES_ENABLED: "false",
@@ -133,7 +141,8 @@ function stdioCall(env, calls) {
 
 async function main() {
   const tag = JSON.parse(readFileSync(join(ROOT, "packaging/npm/data-release.json"))).release_tag;
-  const mirror = spawn("node", [join(ROOT, "tools/images-mirror.mjs"), buildMirror(tag)], {
+  const signer = createEphemeralSigner();
+  const mirror = spawn("node", [join(ROOT, "tools/images-mirror.mjs"), buildMirror(tag, signer)], {
     env: { PATH: process.env.PATH }, stdio: ["ignore", "pipe", "inherit"],
   });
   const portLine = await new Promise((resolve) => {
@@ -143,13 +152,13 @@ async function main() {
   const mirrorUrl = `http://127.0.0.1:${JSON.parse(portLine).port}/`;
   console.log("mirror:", mirrorUrl, "release:", tag);
 
-  // 1. Complete update on a fresh volume.
+  // 1. Complete update on a fresh volume (signed custom source with ephemeral pubkey).
   const vol = join(WORK, "vol");
   execFileSync("rm", ["-rf", vol]);
   mkdirSync(vol, { recursive: true });
-  const dataGamedata = () => join(vol, "prts-mcp/gamedata");
+  const dataGamedata = () => join(vol, "prts-mcp/sources", SOURCE_REPO, "gamedata");
   {
-    const child = startRustHttp(vol, mirrorUrl);
+    const child = startRustHttp(vol, mirrorUrl, signer.pubkey);
     const listened = await child.waitLog("listening on", 30000);
     const synced = listened && (await child.waitLog("Next auto-sync check", 300000));
     const text = synced ? await toolCall(child, "search", { pattern: "阿米娅", scope: "operators", limit: 3 }) : "";
@@ -162,7 +171,7 @@ async function main() {
   {
     const releasesBefore = readdirSync(join(dataGamedata(), ".releases")).length;
     const metaBefore = readFileSync(join(dataGamedata(), "archives/extract_meta.json"), "utf-8");
-    const child = startRustHttp(vol, "http://127.0.0.1:9/");
+    const child = startRustHttp(vol, "http://127.0.0.1:9/", signer.pubkey);
     const listened = await child.waitLog("listening on", 30000);
     await sleep(2500); // offline branch settles fast; then query
     const stages = listened ? await toolCall(child, "list_stages", {}) : "";

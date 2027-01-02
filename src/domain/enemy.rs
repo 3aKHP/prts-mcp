@@ -7,9 +7,9 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::enemy_cache::EnemyDatabase;
-use crate::app::DataView;
 use crate::domain::enemy_db::DATABASE_PROJECTION;
 use crate::domain::messages;
+use crate::domain::view::{DataView, ExcelFileError};
 use crate::storage::JsonStore;
 use crate::text::js_compat::compare_ids;
 
@@ -40,19 +40,17 @@ fn has_database(view: &DataView) -> bool {
 }
 
 pub fn handbook(view: &DataView) -> Result<Arc<Value>, String> {
-    let Some(store) = view.excel_store() else {
-        return Err(messages::excel_missing_message("敌人图鉴", Path::new("")));
-    };
     view.datasets.get_or_load_counted(
         "enemy:enemy_handbook",
-        move || {
-            if !store.exists(HANDBOOK_FILE).unwrap_or(false) {
-                let shown = store
-                    .resolve(HANDBOOK_FILE)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| HANDBOOK_FILE.to_string());
-                return Err(format!("敌人图鉴数据文件不存在：{shown}。"));
-            }
+        || {
+            let store = view
+                .require_excel_file(HANDBOOK_FILE)
+                .map_err(|e| match e {
+                    ExcelFileError::Missing(path) => {
+                        format!("敌人图鉴数据文件不存在：{}。", path.display())
+                    }
+                    other => other.message("敌人图鉴"),
+                })?;
             store.read_json(HANDBOOK_FILE).map_err(|e| e.to_string())
         },
         |raw| {
@@ -147,26 +145,14 @@ fn search_records(view: &DataView) -> Result<Arc<Vec<EnemySearchRecord>>, String
                 let tags = info
                     .get("enemyTags")
                     .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let search_text = [
-                    info.get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    info.get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    info.get("ability")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                ]
-                .into_iter()
-                .chain(tags.iter().filter_map(|t| t.as_str().map(str::to_string)))
-                .collect::<Vec<_>>()
-                .join(" ");
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let search_text = ["name", "description", "ability"]
+                    .into_iter()
+                    .map(|field| info.get(field).and_then(Value::as_str).unwrap_or(""))
+                    .chain(tags.iter().filter_map(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 records.push(EnemySearchRecord {
                     enemy_id: enemy_id.clone(),
                     search_text,
@@ -202,19 +188,6 @@ pub fn build_enemies_listing(
     let raw = handbook(view)?;
     let ed = raw.pointer("/enemyData").and_then(Value::as_object);
 
-    let mut entries: Vec<(String, Value)> = ed
-        .into_iter()
-        .flat_map(|m| m.iter())
-        .filter(|(_, info)| {
-            info.get("hideInHandbook") != Some(&Value::Bool(true))
-                && info
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| !n.is_empty())
-        })
-        .map(|(eid, info)| (eid.clone(), info.clone()))
-        .collect();
-
     let threat_filter = threat_level.map(|t| t.to_uppercase());
     if let Some(filter) = &threat_filter {
         if !ENEMY_LEVEL_ZH.iter().any(|(k, _)| k == filter) {
@@ -223,18 +196,23 @@ pub fn build_enemies_listing(
                 serde_json::to_string(threat_level.unwrap_or_default()).unwrap_or_default()
             ));
         }
-        entries.retain(|(_, info)| {
-            info.get("enemyLevel")
-                .and_then(Value::as_str)
-                .is_some_and(|l| l.to_uppercase() == *filter)
-        });
     }
-
-    entries.sort_by(|a, b| {
-        let sa = a.1.get("sortId").and_then(Value::as_i64).unwrap_or(9999);
-        let sb = b.1.get("sortId").and_then(Value::as_i64).unwrap_or(9999);
-        sa.cmp(&sb).then_with(|| compare_ids(&a.0, &b.0))
-    });
+    let mut entries: Vec<_> = ed
+        .into_iter()
+        .flat_map(|m| m.iter())
+        .filter(|(_, info)| {
+            info.get("hideInHandbook") != Some(&Value::Bool(true))
+                && info
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| !n.is_empty())
+                && threat_filter.as_ref().is_none_or(|filter| {
+                    info.get("enemyLevel")
+                        .and_then(Value::as_str)
+                        .is_some_and(|l| l.to_uppercase() == *filter)
+                })
+        })
+        .collect();
 
     let total = entries.len();
     let filters = json!({
@@ -254,12 +232,16 @@ pub fn build_enemies_listing(
         }));
     }
 
-    let displayed: Vec<&(String, Value)> = if full {
-        entries.iter().collect()
+    let compare = |a: &(&String, &Value), b: &(&String, &Value)| {
+        let sa = a.1.get("sortId").and_then(Value::as_i64).unwrap_or(9999);
+        let sb = b.1.get("sortId").and_then(Value::as_i64).unwrap_or(9999);
+        sa.cmp(&sb).then_with(|| compare_ids(a.0, b.0))
+    };
+    let displayed = if full {
+        entries.sort_unstable_by(compare);
+        entries.as_slice()
     } else {
-        let start = (offset.max(0) as usize).min(total);
-        let end = (offset.saturating_add(limit).max(0) as usize).min(total);
-        entries.get(start..end).unwrap_or(&[]).iter().collect()
+        super::sorted_page(&mut entries, offset, limit, compare)
     };
 
     let enemies: Vec<Value> = displayed
@@ -306,7 +288,7 @@ pub fn render_enemies_listing(data: &Value) -> String {
     let limit = data["limit"].as_i64().unwrap_or(0);
     let full = data["full"].as_bool().unwrap_or(false);
     let mut out = format!("# 敌人图鉴（共 {total} 个）\n");
-    for enemy in data["enemies"].as_array().cloned().unwrap_or_default() {
+    for enemy in data["enemies"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         let mut line = format!(
             "- **{}** [{}] ({})",
             enemy["name"].as_str().unwrap_or(""),
@@ -352,11 +334,11 @@ pub fn build_enemy_info(view: &DataView, excel_path: &Path, name: &str) -> Resul
     };
 
     let level_raw = info.get("enemyLevel").and_then(Value::as_str).unwrap_or("");
-    let damage_types_raw: Vec<Value> = info
+    let damage_types_raw = info
         .get("damageType")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let damage_types_label = damage_types_raw
         .iter()
         .filter_map(Value::as_str)
@@ -380,7 +362,7 @@ pub fn build_enemy_info(view: &DataView, excel_path: &Path, name: &str) -> Resul
         "ability": info.get("ability").and_then(Value::as_str).unwrap_or(""),
         "damage_types_raw": damage_types_raw,
         "damage_types_label": damage_types_label,
-        "enemy_tags": info.get("enemyTags").and_then(Value::as_array).cloned().unwrap_or_default(),
+        "enemy_tags": info.get("enemyTags").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]),
         "stats": Value::Null,
     });
     // The stats join replaces the null when a level-0 database entry exists.
@@ -557,11 +539,11 @@ pub fn build_enemy_search(
 
 fn enemy_search_entry(info: &Value, enemy_id: &str) -> Value {
     let level_raw = info.get("enemyLevel").and_then(Value::as_str).unwrap_or("");
-    let damage_types_raw: Vec<Value> = info
+    let damage_types_raw = info
         .get("damageType")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let damage_types_label = damage_types_raw
         .iter()
         .filter_map(Value::as_str)
@@ -585,13 +567,13 @@ fn enemy_search_entry(info: &Value, enemy_id: &str) -> Value {
         "ability": info.get("ability").and_then(Value::as_str).unwrap_or(""),
         "damage_types_raw": damage_types_raw,
         "damage_types_label": damage_types_label,
-        "enemy_tags": info.get("enemyTags").and_then(Value::as_array).cloned().unwrap_or_default(),
+        "enemy_tags": info.get("enemyTags").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]),
     })
 }
 
 pub fn render_enemy_search(data: &Value) -> String {
     let pattern = data["pattern"].as_str().unwrap_or("");
-    let results = data["results"].as_array().cloned().unwrap_or_default();
+    let results = data["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if results.is_empty() {
         return format!("未找到匹配 '{pattern}' 的敌人。");
     }
@@ -599,7 +581,7 @@ pub fn render_enemy_search(data: &Value) -> String {
         "# 搜索结果：{pattern}（共 {} 个）\n",
         data["total"].as_i64().unwrap_or(0)
     )];
-    for entry in &results {
+    for entry in results {
         lines.push(render_handbook_card(entry, false).join("\n"));
         lines.push(String::new());
     }

@@ -2,32 +2,22 @@
 //! This is a local consistency guard, not an authenticity mechanism.
 use super::primitives::atomic_write_json;
 use crate::config::{DataBackend, DataSource, RuntimeConfig};
+pub use crate::storage::source_guard::verify;
+use crate::storage::source_guard::{check_marker, MARKER};
 use serde_json::json;
 use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
 };
 
-const MARKER: &str = ".prts-data-source.json";
 const LOCK: &str = ".prts-data-source.lock";
 
-fn check_marker(root: &Path, source: &DataSource) -> Result<bool, String> {
-    let path = root.join(MARKER);
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.to_string()),
-        Ok(meta) if !meta.is_file() => return Err("source marker is not a regular file".into()),
-        Ok(_) => (),
-    }
-    let value: serde_json::Value =
-        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("invalid source marker: {e}"))?;
-    if value != json!({"schemaVersion": 1, "repo": source.slug()}) {
-        return Err(
-            "data directory belongs to another source or has an invalid source marker".into(),
-        );
-    }
-    Ok(true)
+fn marker_temp(name: &str) -> bool {
+    // atomic_write_json prepends a dot even to an already hidden basename.
+    name.strip_prefix(MARKER)
+        .or_else(|| name.strip_prefix('.')?.strip_prefix(MARKER))
+        .and_then(|suffix| suffix.strip_prefix('.')?.strip_suffix(".tmp"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('.'))
 }
 
 /// Bind empty custom-source directories; never adopt existing unmarked data.
@@ -54,11 +44,16 @@ pub fn ensure(root: &Path, source: &DataSource) -> Result<(), String> {
         }
         for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            if entry.file_name() != LOCK {
-                return Err(
-                    "custom source requires an empty directory or a matching source marker".into(),
-                );
+            let name = entry.file_name();
+            if name == LOCK
+                || (name.to_str().is_some_and(marker_temp)
+                    && entry.file_type().map_err(|e| e.to_string())?.is_file())
+            {
+                continue;
             }
+            return Err(
+                "custom source requires an empty directory or a matching source marker".into(),
+            );
         }
         atomic_write_json(
             &root.join(MARKER),
@@ -126,20 +121,6 @@ pub fn sync_roots(config: &RuntimeConfig) -> Vec<PathBuf> {
     roots
 }
 
-/// Read-only check: readers must never claim or initialize a directory.
-/// A marker is written before any custom-source data, and never replaced.
-pub fn verify(root: &Path, source: &DataSource) -> Result<(), String> {
-    match check_marker(root, source) {
-        Ok(true) => Ok(()),
-        Ok(false) if source.is_default() => Ok(()),
-        Ok(false) => Err(format!(
-            "{}: custom data source marker missing",
-            root.display()
-        )),
-        Err(error) => Err(format!("{}: {error}", root.display())),
-    }
-}
-
 pub fn verify_data(config: &RuntimeConfig) -> Result<(), String> {
     for root in data_roots(config) {
         verify(&root, &config.data_source)?;
@@ -174,6 +155,29 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn recovers_from_interrupted_marker_write_only_in_empty_directory() {
+        let dir = Temp::new();
+        let root = dir.path();
+        let source = DataSource::parse(Some("a/data")).unwrap();
+        for prefix in ["", "."] {
+            fs::write(root.join(format!("{prefix}{MARKER}.stale.tmp")), b"{").unwrap();
+        }
+        let other = root.join("other.tmp");
+        fs::write(&other, b"data").unwrap();
+        assert!(ensure(root, &source).is_err());
+        fs::remove_file(other).unwrap();
+        let subdir = root.join(format!(".{MARKER}.data.tmp"));
+        fs::create_dir(&subdir).unwrap();
+        assert!(ensure(root, &source).is_err());
+        fs::remove_dir(subdir).unwrap();
+        fs::write(root.join(MARKER), b"{").unwrap();
+        assert!(ensure(root, &source).is_err());
+        fs::remove_file(root.join(MARKER)).unwrap();
+        ensure(root, &source).unwrap();
+        verify(root, &source).unwrap();
+    }
+
     #[test]
     fn rejects_legacy_and_other_sources_without_modifying_data() {
         let dir = Temp::new();

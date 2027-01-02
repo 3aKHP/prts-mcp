@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::app::DataView;
 use crate::domain::enemy::{db_levels, handbook, name_to_enemy_id};
 use crate::domain::enemy_db::parse_level;
 use crate::domain::enemy_stage_stats::format_cached_stage_stats;
@@ -13,6 +12,7 @@ use crate::domain::enemy_stats::overwritten_enemy_name;
 use crate::domain::level_parser::{enemy_refs, level_path, spawn_counts};
 use crate::domain::messages;
 use crate::domain::stage::stages_map;
+use crate::domain::view::DataView;
 use crate::storage::projection::Projection;
 use crate::storage::{DirectoryStore, JsonStore};
 
@@ -205,7 +205,7 @@ pub fn render_stage_enemies(data: &Value) -> String {
         "# {} — 敌人列表",
         data["stage_label"].as_str().unwrap_or("")
     )];
-    for enemy in data["enemies"].as_array().cloned().unwrap_or_default() {
+    for enemy in data["enemies"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         lines.push(format!(
             "\n## {}（{}）",
             enemy["name"].as_str().unwrap_or(""),
@@ -242,27 +242,28 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
             let Some(store) = levels_store(view) else {
                 return Ok(crate::domain::enemy_db::OrderedMap::new());
             };
-            let mut index: AppearanceIndex = crate::domain::enemy_db::OrderedMap::new();
+            let mut index = AppearanceIndex::new();
             for (stage_id, stage) in stages.iter() {
-                if stage.get("levelId").and_then(Value::as_str).is_none() {
+                crate::text::cancellation::check()?;
+                let Some(level_id) = stage.get("levelId").and_then(Value::as_str) else {
                     continue;
-                }
-                let path = level_path(
-                    stage
-                        .get("levelId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                );
-                if !store.exists(&path).unwrap_or(false) {
-                    continue;
+                };
+                let path = level_path(level_id);
+                match store.exists(&path) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(err) if err.is_missing_or_malformed() => continue,
+                    Err(err) => return Err(err.to_string()),
                 }
                 // Reverse lookup only counts wave actions. Map tiles, routes,
                 // and enemy attribute overrides are used by other tools, not
                 // by this index, and need not become temporary Value trees.
-                let Ok(level) = store
+                let level = match store
                     .read_json_projected(&path, Projection::Fields(&[("waves", Projection::All)]))
-                else {
-                    continue;
+                {
+                    Ok(level) => level,
+                    Err(err) if err.is_missing_or_malformed() => continue,
+                    Err(err) => return Err(err.to_string()),
                 };
                 if !level.is_object() {
                     continue;
@@ -275,6 +276,7 @@ fn enemy_appearance_index(view: &DataView) -> Result<Arc<AppearanceIndex>, Strin
                     }
                 }
             }
+            crate::text::cancellation::check()?;
             Ok(index)
         },
         |index| index.len() as u64,
@@ -302,12 +304,50 @@ fn resolve_enemy_id(view: &DataView, name: &str) -> Result<Option<String>, Strin
 }
 
 /// `buildEnemyAppearances`: Err carries the exact message text.
+/// Single source of truth for whether `get_enemy_appearances` can serve from
+/// the precomputed SQLite index instead of scanning level files. Propagates
+/// SQLite metadata read failures instead of silently misclassifying them.
+pub(crate) fn enemy_appearances_use_sqlite_index(view: &DataView) -> Result<bool, String> {
+    if view.levels_root.is_none() {
+        return Ok(false);
+    }
+    let Some(db) = view.database() else {
+        return Ok(false);
+    };
+    Ok(db.metadata("appearances_unavailable")?.as_deref() != Some("1"))
+}
+
+/// Resolve both whether SQLite serves `get_enemy_appearances` and whether the
+/// call can use the fast point-query lane, once per request.
+pub(crate) fn classify_enemy_appearances_route(view: &DataView) -> Result<(bool, bool), String> {
+    let use_sqlite_index = enemy_appearances_use_sqlite_index(view)?;
+    let fast_slot = use_sqlite_index
+        || view.levels_root.is_none()
+        || view
+            .datasets
+            .is_loaded("stage_enemy:enemy_appearance_index");
+    Ok((use_sqlite_index, fast_slot))
+}
+
 pub fn build_enemy_appearances(
     view: &DataView,
     levels_path: &Path,
     name: &str,
     limit: i64,
     offset: i64,
+) -> Result<Value, String> {
+    let use_sqlite_index = enemy_appearances_use_sqlite_index(view)
+        .map_err(|message| format!("读取敌人出场关卡失败：{message}"))?;
+    build_enemy_appearances_routed(view, levels_path, name, limit, offset, use_sqlite_index)
+}
+
+pub(crate) fn build_enemy_appearances_routed(
+    view: &DataView,
+    levels_path: &Path,
+    name: &str,
+    limit: i64,
+    offset: i64,
+    use_sqlite_index: bool,
 ) -> Result<Value, String> {
     if let Some(err) = messages::validate_bounds("limit", limit, Some(1), Some(200))
         .or_else(|| messages::validate_bounds("offset", offset, Some(0), None))
@@ -327,14 +367,10 @@ pub fn build_enemy_appearances(
         }
         Err(message) => return Err(format!("读取敌人出场关卡失败：{message}")),
     };
-    let appearances = if let Some(db) = view.database().filter(|db| {
-        db.metadata("appearances_unavailable")
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some("1")
-    }) {
-        db.enemy_appearances(&enemy_id)
+    let appearances = if use_sqlite_index {
+        view.database()
+            .expect("indexed appearances require database")
+            .enemy_appearances(&enemy_id)
             .map_err(|message| format!("读取敌人出场关卡失败：{message}"))?
     } else {
         match enemy_appearance_index(view) {
@@ -367,7 +403,7 @@ pub fn build_enemy_appearances(
     let stage_entries: Vec<Value> = page
         .iter()
         .map(|(stage_id, count)| {
-            let stage = stages.get(stage_id).cloned().unwrap_or_else(|| json!({}));
+            let stage = stages.get(stage_id).unwrap_or(&Value::Null);
             json!({
                 "stage_id": stage_id,
                 "stage_name": stage.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("（无名）"),
@@ -408,7 +444,7 @@ pub fn render_enemy_appearances(data: &Value) -> String {
         data["enemy_id"].as_str().unwrap_or(""),
         data["total"].as_i64().unwrap_or(0)
     )];
-    for stage in data["stages"].as_array().cloned().unwrap_or_default() {
+    for stage in data["stages"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         lines.push(format!(
             "- **{}** {}（{}）：{} 个",
             stage["stage_name"].as_str().unwrap_or(""),
@@ -501,4 +537,53 @@ pub fn sqlite_export(view: &DataView) -> Result<Vec<(String, String, i64)>, Stri
                 .map(move |(stage, count)| (enemy.to_owned(), stage.clone(), *count))
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::datasets::Datasets;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn cancelled_enemy_appearance_scan_does_not_publish_partial_index() {
+        let root = std::env::temp_dir().join(format!("prts-enemy-cancel-{}", uuid::Uuid::new_v4()));
+        let excel = root.join("excel");
+        let levels = root.join("levels");
+        std::fs::create_dir_all(&excel).unwrap();
+        std::fs::create_dir_all(levels.join("zh_CN/gamedata/levels/obt/main")).unwrap();
+        std::fs::write(
+            excel.join("stage_table.json"),
+            r#"{"stages":{"s1":{"stageId":"s1","code":"1-1","name":"A","levelId":"obt/main/level_1"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            levels.join("zh_CN/gamedata/levels/obt/main/level_1.json"),
+            r#"{"waves":[{"fragments":[{"actions":[{"actionType":"SPAWN","key":"enemy_1","count":2}]}]}]}"#,
+        )
+        .unwrap();
+        let view = DataView {
+            excel_root: Some(excel),
+            levels_root: Some(levels),
+            story_zip: None,
+            excel_zip: None,
+            levels_zip: None,
+            database: None,
+            datasets: Arc::new(Datasets::default()),
+        };
+        {
+            let token = Arc::new(AtomicBool::new(true));
+            let _scope = crate::text::cancellation::Scope::enter(token);
+            assert!(enemy_appearance_index(&view).is_err());
+        }
+        assert!(!view
+            .datasets
+            .is_loaded("stage_enemy:enemy_appearance_index"));
+        let built = enemy_appearance_index(&view).expect("subsequent build succeeds");
+        assert_eq!(
+            built.get("enemy_1").map(Vec::as_slice),
+            Some(&[("s1".to_string(), 2)][..])
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

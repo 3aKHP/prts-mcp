@@ -19,6 +19,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
 COPY README.md LICENSE NOTICE ./
 COPY contracts/data-declarations.json contracts/data-declarations.json
+COPY contracts/trusted-keys.json contracts/trusted-keys.json
 COPY src/ src/
 COPY native/ native/
 COPY vendor/ vendor/

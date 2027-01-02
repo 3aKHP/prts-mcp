@@ -112,180 +112,130 @@ fn registry() -> &'static CacheRegistry {
     REGISTRY.get_or_init(CacheRegistry::default)
 }
 
-fn slot(name: &str) -> Arc<CacheSlot> {
-    let mut slots = registry().slots.lock().expect("cache registry lock");
-    slots
-        .entry(name.to_string())
-        .or_insert_with(|| Arc::new(CacheSlot::default()))
-        .clone()
+impl CacheRegistry {
+    fn slot(&self, name: &str) -> Arc<CacheSlot> {
+        let mut slots = self.slots.lock().expect("cache registry lock");
+        Arc::clone(
+            slots
+                .entry(name.to_string())
+                .or_insert_with(|| Arc::new(CacheSlot::default())),
+        )
+    }
+
+    fn record_hit(&self, name: &str) {
+        self.slot(name).hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_miss(&self, name: &str) {
+        self.slot(name).misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_loaded(&self, name: &str, count: u64) {
+        let s = self.slot(name);
+        s.loaded.store(true, Ordering::Relaxed);
+        s.count.store(count, Ordering::Relaxed);
+    }
+
+    fn record_load_failed(&self, name: &str) {
+        let s = self.slot(name);
+        s.loaded.store(false, Ordering::Relaxed);
+        s.count.store(0, Ordering::Relaxed);
+    }
+
+    fn record_loaded_absent(&self, name: &str) {
+        let s = self.slot(name);
+        s.loaded.store(false, Ordering::Relaxed);
+        s.count.store(0, Ordering::Relaxed);
+    }
+
+    fn record_bytes(&self, name: &str, bytes: u64, count: u64) {
+        let s = self.slot(name);
+        s.bytes.store(bytes, Ordering::Relaxed);
+        s.count.store(count, Ordering::Relaxed);
+        s.loaded.store(count > 0, Ordering::Relaxed);
+    }
+
+    fn on_activation_change(&self) {
+        let mut slots = self.slots.lock().expect("cache registry lock");
+        for name in DATASET_SLOTS {
+            slots
+                .entry(name.to_string())
+                .or_insert_with(|| Arc::new(CacheSlot::default()));
+        }
+        for (name, s) in slots.iter() {
+            if OTHER_SLOTS.contains(&name.as_str()) {
+                continue;
+            }
+            s.clears.fetch_add(1, Ordering::Relaxed);
+            s.loaded.store(false, Ordering::Relaxed);
+            s.count.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn cache_snapshot(&self) -> Value {
+        let mut slots = self.slots.lock().expect("cache registry lock");
+        // The public snapshot order differs from the invalidation groups.
+        let mut out: Map<String, Value> = CACHE_DOMAINS
+            .into_iter()
+            .map(|domain| (domain.to_owned(), Value::Object(Map::new())))
+            .collect();
+        for &name in DATASET_SLOTS.iter().chain(&OTHER_SLOTS) {
+            let slot = slots
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(CacheSlot::default()));
+            let (domain, key) = name.split_once(':').expect("qualified slot");
+            out[domain][key] = slot.stat_json();
+        }
+        Value::Object(out)
+    }
 }
 
 /// A slot was served from cache.
 pub fn record_hit(name: &str) {
-    slot(name).hits.fetch_add(1, Ordering::Relaxed);
+    registry().record_hit(name);
 }
 
 /// A slot had no cached value; the caller is about to load.
 pub fn record_miss(name: &str) {
-    slot(name).misses.fetch_add(1, Ordering::Relaxed);
+    registry().record_miss(name);
 }
 
 /// A load succeeded — `count` is the value's entry count (TS `count`
 /// semantics: array length / object key count / loader override).
 pub fn record_loaded(name: &str, count: u64) {
-    let s = slot(name);
-    s.loaded.store(true, Ordering::Relaxed);
-    s.count.store(count, Ordering::Relaxed);
+    registry().record_loaded(name, count);
 }
 
 /// A load failed — the slot stays empty so the next call retries (the
 /// loader contract); the miss was already counted by `record_miss`.
 pub fn record_load_failed(name: &str) {
-    let s = slot(name);
-    s.loaded.store(false, Ordering::Relaxed);
-    s.count.store(0, Ordering::Relaxed);
+    registry().record_load_failed(name);
 }
 
 /// A load succeeded but cached an ABSENT value (TS loaded-null contract:
 /// `{loaded: false, count: 0}` — absence is not a load, yet it is cached).
 pub fn record_loaded_absent(name: &str) {
-    let s = slot(name);
-    s.loaded.store(false, Ordering::Relaxed);
-    s.count.store(0, Ordering::Relaxed);
+    registry().record_loaded_absent(name);
 }
 
 /// A byte-bearing slot's current footprint (MediaWiki image LRU). Marks the
 /// slot loaded per TS `snapshot(_imageCache.size > 0, …)` semantics.
 pub fn record_bytes(name: &str, bytes: u64, count: u64) {
-    let s = slot(name);
-    s.bytes.store(bytes, Ordering::Relaxed);
-    s.count.store(count, Ordering::Relaxed);
-    s.loaded.store(count > 0, Ordering::Relaxed);
+    registry().record_bytes(name, bytes, count);
 }
 
 /// An activation swap replaced the per-generation caches: lifetime hit/miss
 /// counters survive, current-state fields reset and `clears` increments —
 /// the observable counterpart of TS `registerActivationListener(clear…)`.
 pub fn on_activation_change() {
-    let slots = registry().slots.lock().expect("cache registry lock");
-    for name in DATASET_SLOTS.iter().chain(OTHER_SLOTS.iter()) {
-        if let Some(s) = slots.get(*name) {
-            s.clears.fetch_add(1, Ordering::Relaxed);
-            s.loaded.store(false, Ordering::Relaxed);
-            s.count.store(0, Ordering::Relaxed);
-        }
-    }
+    registry().on_activation_change();
 }
 
 /// The `/debug/cache` projection: 11 domains in the oracle's fixed order,
 /// inner keys in the oracle's per-domain order (plus the documented
 /// Rust-only `stage:stages_map` addition).
 pub fn cache_snapshot() -> Value {
-    {
-        let mut slots = registry().slots.lock().expect("cache registry lock");
-        for name in DATASET_SLOTS.iter().chain(OTHER_SLOTS.iter()) {
-            slots
-                .entry(name.to_string())
-                .or_insert_with(|| Arc::new(CacheSlot::default()));
-        }
-    }
-    let slots = registry().slots.lock().expect("cache registry lock");
-    let empty_stat = || {
-        let mut obj = Map::new();
-        obj.insert("loaded".into(), json!(false));
-        obj.insert("count".into(), json!(0));
-        obj.insert("hits".into(), json!(0));
-        obj.insert("misses".into(), json!(0));
-        obj.insert("clears".into(), json!(0));
-        Value::Object(obj)
-    };
-    let pick = |full: &str| {
-        slots
-            .get(full)
-            .map(|s| s.stat_json())
-            .unwrap_or_else(empty_stat)
-    };
-    let domain = |entries: &[(&str, &str)]| {
-        let mut obj = Map::new();
-        for (key, full) in entries {
-            obj.insert((*key).to_string(), pick(full));
-        }
-        Value::Object(obj)
-    };
-    let mut out = Map::new();
-    out.insert(
-        "operator".into(),
-        domain(&[
-            ("character_table", "operator:character_table"),
-            ("handbook_table", "operator:handbook_table"),
-            ("charword_table", "operator:charword_table"),
-            ("name_to_id", "operator:name_to_id"),
-        ]),
-    );
-    out.insert(
-        "enemy".into(),
-        domain(&[
-            ("enemy_handbook", "enemy:enemy_handbook"),
-            ("enemy_database", "enemy:enemy_database"),
-            ("enemy_name_to_id", "enemy:enemy_name_to_id"),
-            ("enemy_search_records", "enemy:enemy_search_records"),
-        ]),
-    );
-    out.insert(
-        "stage".into(),
-        domain(&[
-            ("stage_table", "stage:stage_table"),
-            ("zone_table", "stage:zone_table"),
-            ("stages_map", "stage:stages_map"),
-            ("stage_search_records", "stage:stage_search_records"),
-        ]),
-    );
-    out.insert(
-        "stage_enemy".into(),
-        domain(&[(
-            "enemy_appearance_index",
-            "stage_enemy:enemy_appearance_index",
-        )]),
-    );
-    out.insert(
-        "item".into(),
-        domain(&[
-            ("items", "item:items"),
-            ("item_lookup", "item:item_lookup"),
-            ("item_search_records", "item:item_search_records"),
-        ]),
-    );
-    out.insert(
-        "search".into(),
-        domain(&[("search_records", "search:search_records")]),
-    );
-    out.insert(
-        "building".into(),
-        domain(&[
-            ("building_table", "building:building_table"),
-            ("building_skill_records", "building:building_skill_records"),
-        ]),
-    );
-    out.insert(
-        "skill".into(),
-        domain(&[
-            ("skill_table", "skill:skill_table"),
-            ("skill_search_records", "skill:skill_search_records"),
-        ]),
-    );
-    out.insert(
-        "story_search".into(),
-        domain(&[("story_search_index", "story_search:story_search_index")]),
-    );
-    out.insert(
-        "images".into(),
-        domain(&[("char_skins", "images:char_skins")]),
-    );
-    out.insert(
-        "artwork_mediawiki".into(),
-        domain(&[("image_cache", "artwork_mediawiki:image_cache")]),
-    );
-    Value::Object(out)
+    registry().cache_snapshot()
 }
 
 // ---------------------------------------------------------------------------
@@ -393,9 +343,39 @@ pub struct RuntimeMetrics {
     tool_names: std::collections::HashSet<String>,
 }
 
-pub struct RequestToken {
+pub struct RequestToken<'a> {
+    metrics: &'a RuntimeMetrics,
     started_at: Instant,
     tool_name: Option<String>,
+    finished: bool,
+}
+
+impl Drop for RequestToken<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.metrics
+            .requests_in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+        if let Some(name) = &self.tool_name {
+            self.metrics
+                .tool_counters(name)
+                .in_flight
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Point-in-time session observations paired with the wall-clock timestamp and
+/// cumulative session counters captured under the same session-table lock.
+#[derive(Clone, Debug)]
+pub struct SessionSnapshot {
+    pub observations: Vec<(u64, u64)>,
+    pub observed_at_ms: u64,
+    pub initialized_total: u64,
+    pub closed_total: u64,
+    pub evicted_total: u64,
 }
 
 impl RuntimeMetrics {
@@ -418,18 +398,7 @@ impl RuntimeMetrics {
 
     fn observe_rss(&self) -> u64 {
         let rss = rss_bytes();
-        let mut high = self.rss_high_water.load(Ordering::Relaxed);
-        while rss > high {
-            match self.rss_high_water.compare_exchange(
-                high,
-                rss,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => high = actual,
-            }
-        }
+        self.rss_high_water.fetch_max(rss, Ordering::Relaxed);
         rss
     }
 
@@ -442,7 +411,7 @@ impl RuntimeMetrics {
         self.tool_names.contains(name).then(|| name.to_string())
     }
 
-    pub fn begin_request(&self, body: &Value) -> RequestToken {
+    pub fn begin_request(&self, body: &Value) -> RequestToken<'_> {
         self.requests_in_flight.fetch_add(1, Ordering::Relaxed);
         let tool_name = self.tool_name_of(body);
         if let Some(name) = &tool_name {
@@ -451,12 +420,15 @@ impl RuntimeMetrics {
                 .fetch_add(1, Ordering::Relaxed);
         }
         RequestToken {
+            metrics: self,
             started_at: Instant::now(),
             tool_name,
+            finished: false,
         }
     }
 
-    pub fn finish_request(&self, token: RequestToken, status_code: u16) {
+    pub fn finish_request(&self, mut token: RequestToken<'_>, status_code: u16) {
+        token.finished = true;
         let elapsed_ms = token.started_at.elapsed().as_secs_f64() * 1000.0;
         self.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
         self.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -472,7 +444,7 @@ impl RuntimeMetrics {
             counters.total.fetch_add(1, Ordering::Relaxed);
             f64_add(&counters.duration_ms_total, elapsed_ms);
             f64_max(&counters.duration_ms_max, elapsed_ms);
-            fetch_max(&counters.rss_after_max, rss);
+            counters.rss_after_max.fetch_max(rss, Ordering::Relaxed);
         }
     }
 
@@ -497,6 +469,14 @@ impl RuntimeMetrics {
         self.sessions_evicted.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn session_totals(&self) -> (u64, u64, u64) {
+        (
+            self.sessions_initialized.load(Ordering::Relaxed),
+            self.sessions_closed.load(Ordering::Relaxed),
+            self.sessions_evicted.load(Ordering::Relaxed),
+        )
+    }
+
     /// The `/debug/metrics` snapshot (D-002: `prts-mcp.rust.metrics/v1` —
     /// V8 heap fields dropped, real Linux RSS measurements retained,
     /// `runtime: "rust"` added).
@@ -506,15 +486,41 @@ impl RuntimeMetrics {
         idle_timeout_ms: Option<f64>,
         sessions: &[(u64, u64)],
     ) -> Value {
-        let now_ms = std::time::SystemTime::now()
+        let observed_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        let (initialized_total, closed_total, evicted_total) = self.session_totals();
+        self.snapshot_with_sessions(
+            server_version,
+            idle_timeout_ms,
+            &SessionSnapshot {
+                observations: sessions.to_vec(),
+                observed_at_ms,
+                initialized_total,
+                closed_total,
+                evicted_total,
+            },
+        )
+    }
+
+    /// Project `/debug/metrics` using a pre-captured, internally consistent
+    /// `SessionSnapshot` so blocking-pool queue delay never drifts active
+    /// counts, idle ages, and cumulative session counters apart.
+    pub fn snapshot_with_sessions(
+        &self,
+        server_version: &str,
+        idle_timeout_ms: Option<f64>,
+        sessions: &SessionSnapshot,
+    ) -> Value {
+        let now_ms = sessions.observed_at_ms;
         let rss = self.observe_rss();
         let mut ages = sessions
+            .observations
             .iter()
             .map(|(created, _)| now_ms.saturating_sub(*created));
         let mut idles = sessions
+            .observations
             .iter()
             .map(|(_, last)| now_ms.saturating_sub(*last));
         let oldest_age_ms = ages
@@ -572,12 +578,12 @@ impl RuntimeMetrics {
             },
             "sessions": {
                 "idle_timeout_ms": idle_timeout_ms,
-                "active": sessions.len(),
+                "active": sessions.observations.len(),
                 "oldest_age_ms": oldest_age_ms,
                 "max_idle_age_ms": max_idle_age_ms,
-                "initialized_total": self.sessions_initialized.load(Ordering::Relaxed),
-                "closed_total": self.sessions_closed.load(Ordering::Relaxed),
-                "evicted_total": self.sessions_evicted.load(Ordering::Relaxed),
+                "initialized_total": sessions.initialized_total,
+                "closed_total": sessions.closed_total,
+                "evicted_total": sessions.evicted_total,
             },
             "cache": cache_snapshot(),
         })
@@ -593,16 +599,6 @@ fn f64_max(slot: &AtomicU64, value: f64) {
         match slot.compare_exchange(bits, value.to_bits(), Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return,
             Err(actual) => bits = actual,
-        }
-    }
-}
-
-fn fetch_max(slot: &AtomicU64, value: u64) {
-    let mut current = slot.load(Ordering::Relaxed);
-    while value > current {
-        match slot.compare_exchange(current, value, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(actual) => current = actual,
         }
     }
 }
@@ -632,11 +628,12 @@ mod tests {
 
     #[test]
     fn counters_track_real_activity() {
-        record_miss("search:search_records");
-        record_loaded("search:search_records", 7);
-        record_hit("search:search_records");
-        record_hit("search:search_records");
-        let snapshot = cache_snapshot();
+        let reg = CacheRegistry::default();
+        reg.record_miss("search:search_records");
+        reg.record_loaded("search:search_records", 7);
+        reg.record_hit("search:search_records");
+        reg.record_hit("search:search_records");
+        let snapshot = reg.cache_snapshot();
         let stat = &snapshot["search"]["search_records"];
         assert_eq!(stat["loaded"], json!(true));
         assert_eq!(stat["count"], json!(7));
@@ -644,8 +641,8 @@ mod tests {
         assert_eq!(stat["misses"], json!(1));
         assert_eq!(stat["clears"], json!(0));
 
-        on_activation_change();
-        let snapshot = cache_snapshot();
+        reg.on_activation_change();
+        let snapshot = reg.cache_snapshot();
         let stat = &snapshot["search"]["search_records"];
         assert_eq!(stat["loaded"], json!(false));
         assert_eq!(stat["count"], json!(0));
@@ -709,5 +706,29 @@ mod tests {
             .as_object()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn dropped_request_token_releases_in_flight_counters() {
+        let metrics = RuntimeMetrics::new(["search".to_string()]);
+        let body: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{}}}"#,
+        )
+        .unwrap();
+        {
+            let _token = metrics.begin_request(&body);
+            let during = metrics.snapshot("test", None, &[]);
+            assert_eq!(during["requests"]["in_flight"], json!(1));
+            assert_eq!(
+                during["tool_calls"]["by_name"]["search"]["in_flight"],
+                json!(1)
+            );
+        }
+        let after = metrics.snapshot("test", None, &[]);
+        assert_eq!(after["requests"]["in_flight"], json!(0));
+        assert_eq!(
+            after["tool_calls"]["by_name"]["search"]["in_flight"],
+            json!(0)
+        );
     }
 }

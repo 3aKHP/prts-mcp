@@ -38,14 +38,14 @@ impl NetworkConfig {
             .collect();
         let value = |key: &str| values.get(key).cloned().unwrap_or_default();
         let resolver = if lookup("REQUEST_METHOD").is_some() {
-            Matcher::builder().build()
+            Matcher::builder().build_lossy()
         } else {
             Matcher::builder()
                 .http(value("HTTP_PROXY"))
                 .https(value("HTTPS_PROXY"))
                 .all(value("ALL_PROXY"))
                 .no(value("NO_PROXY"))
-                .build()
+                .build_lossy()
         };
         Self {
             values,
@@ -71,7 +71,7 @@ impl NetworkConfig {
     pub fn valid_proxy(value: &str) -> bool {
         Matcher::builder()
             .all(value)
-            .build()
+            .build_lossy()
             .intercept(&"http://validation.invalid".parse().expect("static URI"))
             .and_then(proxy_url)
             .is_some()
@@ -111,7 +111,6 @@ fn proxy_url(target: hyper_util::client::proxy::matcher::Intercept) -> Option<re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     fn settings(pairs: &[(&str, &str)]) -> NetworkConfig {
         NetworkConfig::from_lookup(|key| {
             pairs
@@ -159,43 +158,5 @@ mod tests {
             .resolver
             .intercept(&"https://remote.invalid".parse().unwrap())
             .is_none());
-    }
-    #[tokio::test]
-    async fn sync_client_uses_explicit_authenticated_proxy() {
-        authenticated_proxy("user:password", "user:password").await;
-        authenticated_proxy("user:literal%2541", "user:literal%41").await;
-        authenticated_proxy("user%25:pa%25ss%3Aword", "user%:pa%ss:word").await;
-    }
-    async fn authenticated_proxy(encoded: &str, expected: &str) {
-        use crate::sync::transport::{ReqwestTransport, Transport};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = format!("http://{encoded}@{}", listener.local_addr().unwrap());
-        let expected = format!(
-            "proxy-authorization: Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(expected)
-        )
-        .to_ascii_lowercase();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = vec![0; 4096];
-            let n = socket.read(&mut bytes).await.unwrap();
-            let request = String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase();
-            assert!(request.starts_with("get http://fixture.invalid/data "));
-            assert!(request.contains(&expected));
-            assert!(!request.contains("fixture-token"));
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                .await
-                .unwrap();
-        });
-        let cfg = settings(&[("HTTP_PROXY", &proxy)]);
-        let client =
-            ReqwestTransport::with_network(vec![], Some("fixture-token".parse().unwrap()), &cfg)
-                .unwrap();
-        client
-            .fetch_json("http://fixture.invalid/data", 3000)
-            .await
-            .unwrap();
-        server.await.unwrap();
     }
 }

@@ -2,17 +2,21 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { stdio } from '../npm/mcp.mjs';
+import { createEphemeralSigner } from '../test-signer.mjs';
 
 const delay = ms => new Promise(r=>setTimeout(r,ms));
 export async function syncProbe({root,temp,command,launch,version}) {
   const assets=join(temp,'mirror');
   execFileSync('python',[join(root,'tools/pypi/sync-fixture.py'),assets]);
-  const names=['manifest.json','zh_CN-excel.zip','zh_CN-levels.zip','zh_CN.zip'];
+  const sourceRepo='fixture/pypi-sync-probe';
+  const signer=createEphemeralSigner({untrustedComment:'ephemeral pypi sync probe signature'});
   const tag='data-26-10-08-04-51-28-56071834';
-  const url = name => `https://github.com/3aKHP/arknights-data-pipeline/releases/download/${tag}/${name}`;
+  writeFileSync(join(assets,'manifest.json.sig'),signer.signManifest(readFileSync(join(assets,'manifest.json')),tag));
+  const names=['manifest.json','manifest.json.sig','zh_CN-excel.zip','zh_CN-levels.zip','zh_CN.zip'];
+  const url = name => `https://github.com/${sourceRepo}/releases/download/${tag}/${name}`;
   const release=[{tag_name:tag,created_at:'2026-10-08T05:00:00Z',assets:names.map(name=>({name,browser_download_url:url(name)}))}];
   const server=createServer((req,res)=>{
     const upstream=decodeURIComponent(req.url.slice(1));
@@ -24,14 +28,16 @@ export async function syncProbe({root,temp,command,launch,version}) {
   server.listen(0,'127.0.0.1');await once(server,'listening');
   const mirror=`http://127.0.0.1:${server.address().port}`, home=join(temp,'fresh-data');
   const overrides={GAMEDATA_PATH:undefined,STORYJSON_PATH:undefined,PRTS_DATA_BACKEND:'json',
+    PRTS_DATA_SOURCE_REPO:sourceRepo,PRTS_DATA_SOURCE_PUBKEY:signer.pubkey,
     XDG_DATA_HOME:home,LOCALAPPDATA:home,GITHUB_MIRRORS:mirror,
     HTTPS_PROXY:'http://127.0.0.1:9',HTTP_PROXY:'http://127.0.0.1:9',ALL_PROXY:'http://127.0.0.1:9',
     NO_PROXY:'127.0.0.1,localhost',https_proxy:'http://127.0.0.1:9',http_proxy:'http://127.0.0.1:9',all_proxy:'http://127.0.0.1:9',no_proxy:'127.0.0.1,localhost'};
   const child=launch(command,[],overrides);let stderr='';const capture=s=>stderr+=s;child.stderr.on('data',capture);
+  const pairPath=join(home,'prts-mcp','sources',...sourceRepo.split('/'),'.gamedata_pair.json');
   try {
     let ready=false;
     for(let i=0;i<300;i++) {
-      if(existsSync(join(home,'prts-mcp/.gamedata_pair.json'))) {ready=true;break;}
+      if(existsSync(pairPath)) {ready=true;break;}
       if(child.exitCode!==null)throw new Error(stderr);
       await delay(100);
     }

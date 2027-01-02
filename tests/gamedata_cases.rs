@@ -151,6 +151,7 @@ impl Fixture {
             .find(|t| t.name == name)
             .unwrap_or_else(|| panic!("tool {name} registered"));
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .expect("test runtime");
         let result = rt.block_on(async { (tool.dispatch)(&self.handle, &args).await });

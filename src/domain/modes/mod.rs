@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::app::DataView;
+use crate::domain::view::DataView;
 use crate::storage::{JsonStore, StoreError};
 
 pub(crate) use search::mode_search_warning_summary;

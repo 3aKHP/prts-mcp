@@ -9,12 +9,11 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
-use crate::app::DataView;
 use crate::domain::messages;
+use crate::domain::view::DataView;
 use crate::storage::projection::Projection;
 use crate::storage::JsonStore;
 use crate::text::js_compat::compare_ids;
-use crate::tools::output::ToolOutcome;
 
 const STAGE_FILE: &str = "stage_table.json";
 const ZONE_FILE: &str = "zone_table.json";
@@ -136,32 +135,46 @@ pub fn stages_map(view: &DataView) -> Result<Arc<Map<String, Value>>, String> {
 
 /// zone table, or None when absent/malformed (loaded-null contract).
 fn zone_table(view: &DataView) -> Result<Arc<Option<Map<String, Value>>>, String> {
-    let cached = view.datasets.get_or_load_counted(
+    view.datasets.get_or_load_optional(
         "stage:zone_table",
         || {
+            crate::text::cancellation::check()?;
             let Some(store) = view.excel_store() else {
                 return Ok(None);
             };
-            if !store.exists(ZONE_FILE).unwrap_or(false) {
+            let exists = match store.exists(ZONE_FILE) {
+                Ok(exists) => exists,
+                Err(error) => {
+                    crate::text::cancellation::check()?;
+                    if !error.is_missing_or_malformed() {
+                        return Err(error.to_string());
+                    }
+                    false
+                }
+            };
+            if !exists {
                 return Ok(None);
             }
-            // Malformed zone JSON is a loaded-null, not an error.
-            let zones = store.read_json(ZONE_FILE).ok().and_then(|mut raw| {
-                match raw.get_mut("zones").map(Value::take) {
+            crate::text::cancellation::check()?;
+            // Malformed zone JSON is a loaded-null, not an error; cancellation
+            // or transient storage errors must fail without caching None.
+            let zones = match store.read_json(ZONE_FILE) {
+                Ok(mut raw) => match raw.get_mut("zones").map(Value::take) {
                     Some(Value::Object(zones)) => Some(zones),
                     _ => None,
+                },
+                Err(error) => {
+                    crate::text::cancellation::check()?;
+                    if !error.is_missing_or_malformed() {
+                        return Err(error.to_string());
+                    }
+                    None
                 }
-            });
+            };
             Ok(zones)
         },
-        |z| z.as_ref().map(|m| m.len() as u64).unwrap_or(0),
-    )?;
-    // TS loaded-null contract: a cached None is NOT "loaded" for the debug
-    // projection (datasetAccess snapshotLoaded).
-    if cached.is_none() {
-        crate::diagnostics::record_loaded_absent("stage:zone_table");
-    }
-    Ok(cached)
+        |zones| zones.len() as u64,
+    )
 }
 
 fn zone_display(zone_id: &str, zones: Option<&Map<String, Value>>) -> String {
@@ -190,25 +203,28 @@ pub struct ListingArgs {
     pub offset: i64,
 }
 
-/// `buildStagesListing` + `renderStagesListing` in one: either the wrapped
-/// outcome (payload + Markdown) or a plain error/narrative text result.
-pub fn list_stages(view: &DataView, excel_path: &Path, args: &ListingArgs) -> ToolOutcome {
+/// Return both rendered Markdown and the listing payload, or a plain text message.
+pub fn list_stages(
+    view: &DataView,
+    excel_path: &Path,
+    args: &ListingArgs,
+) -> Result<(String, Value), String> {
     let missing_message = messages::excel_missing_message("关卡", excel_path);
     // Bounds first (validateBounds), then the type whitelist — same order as
     // the TS function so error precedence matches.
     if args.limit < 1 {
-        return ToolOutcome::text("limit 必须 >= 1。");
+        return Err("limit 必须 >= 1。".into());
     }
     if args.limit > 200 {
-        return ToolOutcome::text("limit 必须 <= 200。");
+        return Err("limit 必须 <= 200。".into());
     }
     if args.offset < 0 {
-        return ToolOutcome::text("offset 必须 >= 0。");
+        return Err("offset 必须 >= 0。".into());
     }
     let type_filter = args.stage_type.as_deref().map(js_to_upper_ascii);
     if let Some(t) = &type_filter {
         if !STAGE_TYPE_KEYS.contains(&t.as_str()) {
-            return ToolOutcome::text(format!(
+            return Err(format!(
                 "无效的 type：{}。可选值：{}。",
                 serde_json::to_string(t).unwrap_or_default(),
                 STAGE_TYPE_KEYS.join("、")
@@ -216,21 +232,12 @@ pub fn list_stages(view: &DataView, excel_path: &Path, args: &ListingArgs) -> To
         }
     }
 
-    let stages = match stages_map(view) {
-        Ok(m) => m,
-        Err(message) => {
-            return ToolOutcome::text(format!("{missing_message}（{message}）"));
-        }
-    };
+    let stages = stages_map(view).map_err(|message| format!("{missing_message}（{message}）"))?;
     let zones = zone_table(view).ok();
     let zones = zones.as_deref().and_then(Option::as_ref);
 
-    // Object.entries insertion order, then compareIds (UTF-16) ordering.
-    let mut entries: Vec<(&String, &Value)> = stages.iter().collect();
-    entries.sort_by(|a, b| compare_ids(a.0, b.0));
-
-    let filtered: Vec<(&String, &Value)> = entries
-        .into_iter()
+    let mut filtered: Vec<_> = stages
+        .iter()
         .filter(|(_, entry)| {
             if let Some(chapter) = &args.chapter {
                 if get_str(entry, "zoneId") != Some(chapter.as_str()) {
@@ -247,12 +254,10 @@ pub fn list_stages(view: &DataView, excel_path: &Path, args: &ListingArgs) -> To
         .collect();
 
     let total = filtered.len();
-    // JS Array.slice(offset, offset + limit): indices clamp to [0, len].
-    let start = (args.offset.max(0) as usize).min(total);
-    let end = (args.offset.saturating_add(args.limit).max(0) as usize).min(total);
-    let page = filtered.get(start..end).unwrap_or(&[]);
-
-    let mut stage_rows = Vec::new();
+    let page = super::sorted_page(&mut filtered, args.offset, args.limit, |a, b| {
+        compare_ids(a.0, b.0)
+    });
+    let mut stage_rows = Vec::with_capacity(page.len());
     for (_id, e) in page {
         let type_raw = get_str(e, "stageType").unwrap_or("");
         let zone_id = get_str(e, "zoneId").unwrap_or("");
@@ -303,11 +308,11 @@ pub fn list_stages(view: &DataView, excel_path: &Path, args: &ListingArgs) -> To
         total,
         args.offset,
         args.limit,
-        &args.chapter.clone().unwrap_or_default(),
+        args.chapter.as_deref().unwrap_or_default(),
         type_filter.as_deref().unwrap_or_default(),
         &payload["stages"],
     );
-    ToolOutcome::structured(markdown, Value::Object(payload))
+    Ok((markdown, Value::Object(payload)))
 }
 
 fn render_listing(
@@ -423,8 +428,8 @@ pub fn build_stage_info(
     let unlocks = entry
         .get("unlockCondition")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let hard_id = get_str(entry, "hardStagedId").filter(|s| !s.is_empty());
     let level_id = get_str(entry, "levelId").filter(|s| !s.is_empty());
     let six_star_id = get_str(entry, "sixStarStageId").filter(|s| !s.is_empty());
@@ -502,8 +507,8 @@ fn format_drops(view: &DataView, drop_info: &Value) -> String {
     let display = drop_info
         .get("displayRewards")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if display.is_empty() {
         return "（无）".to_string();
     }
@@ -730,7 +735,7 @@ fn stage_search_entry(entry: &Value, stage_id: &str, zones: Option<&Map<String, 
 
 pub fn render_stage_search(data: &Value) -> String {
     let pattern = data["pattern"].as_str().unwrap_or("");
-    let results = data["results"].as_array().cloned().unwrap_or_default();
+    let results = data["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if results.is_empty() {
         return format!("未找到匹配 '{pattern}' 的关卡。");
     }
@@ -738,7 +743,7 @@ pub fn render_stage_search(data: &Value) -> String {
         "# 搜索结果：{pattern}（共 {} 个）",
         data["total"].as_i64().unwrap_or(0)
     )];
-    for entry in &results {
+    for entry in results {
         lines.push(format!(
             "\n## {} [{}] {}（id: {}）",
             entry["name"].as_str().unwrap_or(""),
@@ -827,6 +832,38 @@ mod cache_tests {
         drop(table);
         drop(stages);
         assert!(weak.upgrade().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_zone_table_load_does_not_cache_loaded_null() {
+        use std::sync::atomic::AtomicBool;
+        let root = std::env::temp_dir().join(format!("prts-zone-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(ZONE_FILE),
+            r#"{"zones":{"main_0":{"zoneNameFirst":"序章","zoneNameSecond":"黑暗时代"}}}"#,
+        )
+        .unwrap();
+        let view = DataView {
+            excel_root: Some(root.clone()),
+            levels_root: None,
+            story_zip: None,
+            excel_zip: None,
+            levels_zip: None,
+            datasets: Arc::new(crate::domain::datasets::Datasets::new()),
+            database: None,
+        };
+        let token = Arc::new(AtomicBool::new(true));
+        let _scope = crate::text::cancellation::Scope::enter(token);
+        assert!(zone_table(&view).is_err());
+        drop(_scope);
+
+        let zones = zone_table(&view).expect("uncancelled retry must load zones");
+        assert_eq!(
+            zone_display("main_0", zones.as_ref().as_ref()),
+            "序章-黑暗时代"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,4 +1,6 @@
 //! Immutable SQLite dataset; all source fields remain recoverable.
+mod uri;
+
 use flate2::read::ZlibDecoder;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Value};
@@ -17,7 +19,7 @@ static DATABASES: OnceLock<Mutex<SharedDatabases>> = OnceLock::new();
 
 pub struct GameDb {
     pub path: PathBuf,
-    identity: String,
+    pub(crate) identity: String,
     checked: AtomicUsize,
     pub(crate) connection: Mutex<Connection>,
     scans: [Mutex<Connection>; 2],
@@ -34,11 +36,7 @@ fn err(error: impl std::fmt::Display) -> String {
 
 fn reader_with_mode(path: &Path, immutable: bool) -> Result<Connection, String> {
     let immutable_url = if immutable {
-        let absolute = std::path::absolute(path).map_err(err)?;
-        let mut url =
-            reqwest::Url::from_file_path(absolute).map_err(|_| "invalid database file path")?;
-        url.set_query(Some("immutable=1"));
-        Some(url.to_string())
+        Some(uri::immutable(path)?)
     } else {
         None
     };
@@ -157,15 +155,7 @@ impl GameDb {
     fn open_checked_with(path: &Path, quick: bool, immutable: bool) -> Result<Arc<Self>, String> {
         let observed = super::validation::Observation::begin(path)?;
         let quick = quick && !super::validation::contains(path, None);
-        let lease_path = super::database::lease_path(path);
-        let lease = match std::fs::File::open(lease_path) {
-            Ok(file) => {
-                file.try_lock_shared().map_err(err)?;
-                Some(file)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.to_string()),
-        };
+        let lease = super::validation::reader_lease(path)?;
         let connection = reader_with_mode(path, immutable)?;
         let application: i32 = connection
             .pragma_query_value(None, "application_id", |r| r.get(0))
@@ -277,16 +267,30 @@ impl GameDb {
     }
 
     pub fn raw(&self, namespace: &str, path: &str) -> Result<Vec<u8>, String> {
-        let body: Vec<u8> = self
-            .connection
-            .lock()
-            .map_err(err)?
+        self.raw_optional(namespace, path)?
+            .ok_or_else(|| format!("source not found: {namespace}/{path}"))
+    }
+
+    /// Read and decompress one source blob, returning `Ok(None)` when absent.
+    pub(crate) fn raw_optional(
+        &self,
+        namespace: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let conn = self.connection.lock().map_err(err)?;
+        crate::text::cancellation::check()?;
+        let row: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT b.body FROM sources s JOIN source_blobs b ON b.sha256=s.sha256 WHERE s.namespace=?1 AND s.path=?2",
                 params![namespace, path],
                 |r| r.get(0),
             )
+            .optional()
             .map_err(err)?;
+        drop(conn);
+        let Some(body) = row else {
+            return Ok(None);
+        };
         let mut decoded = Vec::new();
         super::store::copy_bounded(
             ZlibDecoder::new(body.as_slice()),
@@ -294,7 +298,7 @@ impl GameDb {
             super::store::MAX_ZIP_ENTRY_BYTES,
         )
         .map_err(err)?;
-        Ok(decoded)
+        Ok(Some(decoded))
     }
 
     pub fn read_json(&self, namespace: &str, path: &str) -> Result<Value, String> {
@@ -324,7 +328,14 @@ impl GameDb {
         key: Option<&str>,
         aux: Option<&str>,
     ) -> Result<Map<String, Value>, String> {
-        let connection = self.connection.lock().map_err(err)?;
+        crate::text::cancellation::check()?;
+        // Whole-bucket reads share the scan pool so a cold search does not
+        // monopolize the connection used for ordinary point lookups.
+        let connection = if key.is_none() && aux.is_none() {
+            self.scan_connection()?
+        } else {
+            self.connection.lock().map_err(err)?
+        };
         let key_clause = if key.is_some() {
             "key=?3"
         } else {
@@ -342,10 +353,11 @@ impl GameDb {
             .map_err(err)?;
         let mut map = Map::new();
         while let Some(row) = rows.next().map_err(err)? {
-            let text: String = row.get(1).map_err(err)?;
+            crate::text::cancellation::check()?;
+            let text = row.get_ref(1).map_err(err)?.as_str().map_err(err)?;
             map.insert(
                 row.get(0).map_err(err)?,
-                serde_json::from_str(&text).map_err(err)?,
+                serde_json::from_str(text).map_err(err)?,
             );
         }
         Ok(map)
@@ -450,4 +462,22 @@ pub fn is_database(path: &Path) -> bool {
 #[cfg(test)]
 thread_local! {
     pub(crate) static FULL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[test]
+fn immutable_reader_opens_the_literal_filename() {
+    let path = std::env::temp_dir().join(format!("图 # %23 {}.sqlite", uuid::Uuid::new_v4()));
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=42;")
+        .unwrap();
+    let db = reader_with_mode(&path, true).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
+            .unwrap(),
+        42
+    );
+    drop(db);
+    std::fs::remove_file(path).unwrap();
 }

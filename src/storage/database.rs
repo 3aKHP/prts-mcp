@@ -7,6 +7,10 @@ use crate::config::ValidationMode;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) const ACTIVE: &str = "active";
+pub(crate) const PREVIOUS: &str = "previous";
+pub(crate) const LEASE_SUFFIX: &str = ".lease";
+const DATABASE_FILE: &str = "zh_CN.sqlite";
 const POINTER_VERSION: &str = "prts-mcp-active/v1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,12 +76,12 @@ impl ActiveDatabase {
 
 pub fn lease_path(path: &Path) -> PathBuf {
     let mut value = path.as_os_str().to_owned();
-    value.push(".lease");
+    value.push(LEASE_SUFFIX);
     value.into()
 }
 
 pub fn active(root: &Path) -> Result<Option<ActiveDatabase>, String> {
-    match std::fs::read_to_string(root.join("active")) {
+    match std::fs::read_to_string(root.join(ACTIVE)) {
         Ok(text) => ActiveDatabase::parse(&text).map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.to_string()),
@@ -104,7 +108,7 @@ pub fn candidates(
     let mut paths = Vec::new();
     for pointer in [
         active(root).ok().flatten(),
-        std::fs::read_to_string(root.join("previous"))
+        std::fs::read_to_string(root.join(PREVIOUS))
             .ok()
             .and_then(|text| ActiveDatabase::parse(&text).ok()),
     ]
@@ -117,12 +121,12 @@ pub fn candidates(
         });
     }
     paths.push(DatabaseCandidate {
-        path: root.join("zh_CN.sqlite"),
+        path: root.join(DATABASE_FILE),
         pointer: None,
     });
     if let Some(bundle) = bundle {
         paths.push(DatabaseCandidate {
-            path: bundle.join("zh_CN.sqlite"),
+            path: bundle.join(DATABASE_FILE),
             pointer: None,
         });
     }

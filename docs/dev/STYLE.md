@@ -85,6 +85,8 @@ MCP 工具的 `description` 与参数 Schema 是 LLM 选择工具的核心依据
 - 工具主描述控制在 **3 句以内**；
 - 参数命名保持全仓一致：实体名称统一用 `name`，正则搜索统一用 `pattern` + `max_results`，分页列表统一用 `limit` + `offset`，Wiki 关键词搜索用 `query`（与正则 `pattern` 区分）。
 
+> **3.x 冻结契约历史例外**：自 TS/v2.8.1 继承的 23 个既有工具（除 [ADR-0024](adr/ADR-0024-gamemode-vfs-architecture.md) 管辖的 `search`、`list_modes`、`get_mode_entry` 外）的描述文本与参数 Schema 均由 `contracts/cases/golden/*tools-list*.json` 与 `tools/verify.mjs` 精确锁定，以保障 3.x 向后兼容与差分验收基线。上述既有工具中未完全对齐上述四段式模板或参数命名约定的历史表述（例如 `operator_artwork` 的 `operator_name` 与实现词、`prts_page` / `list_enemies` / `read_activity` / `find_character_appearances` 的既有措辞或缺少分流指引）属于**已登记的历史例外**，在 3.x 内严禁擅自改写，留待未来破坏性大版本统一收口；3.x 新增工具及受 ADR 明确允许演进的工具必须严格执行上述规范。
+
 ### 错误处理
 
 - **缺失数据或未同步完成**：返回可读的中文提示（保持与冻结契约一致的文案），绝不向客户端抛出未捕获的裸异常或底层堆栈。

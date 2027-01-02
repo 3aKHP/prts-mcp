@@ -10,23 +10,33 @@ use serde_json::{json, Value};
 
 use super::reader::py_repr;
 use super::search::story_search_index;
+use crate::domain::view::DataView;
 use crate::storage::ZipStore;
 
-fn classify_chapter(chapter: &super::search::StorySearchChapter, name_lower: &str) -> (bool, bool) {
+fn classify_chapter(
+    chapter: &super::search::StorySearchChapter,
+    name_lower: &str,
+) -> Result<(bool, bool), String> {
     let mut speaks = false;
     let mut mentioned = false;
-    for line in chapter.lines.iter() {
-        if line.line_type == "dialog" && line.role.unwrap_or("").to_lowercase() == name_lower {
+    for (index, line) in chapter.lines.iter().enumerate() {
+        if index % 64 == 0 {
+            crate::text::cancellation::check()?;
+        }
+        if !speaks
+            && line.line_type == "dialog"
+            && line.role.unwrap_or("").to_lowercase() == name_lower
+        {
             speaks = true;
         }
-        if line.text.to_lowercase().contains(name_lower) {
+        if !mentioned && line.text.to_lowercase().contains(name_lower) {
             mentioned = true;
         }
         if speaks && mentioned {
             break;
         }
     }
-    (speaks, mentioned)
+    Ok((speaks, mentioned))
 }
 
 /// `buildCharacterAppearancesFromStore`: Err is the thrown message.
@@ -37,6 +47,18 @@ pub fn build_character_appearances(
     max_events: i64,
 ) -> Result<Value, String> {
     let store = ZipStore::new(zip_path);
+    build_character_appearances_from_store(&store, name, scope, max_events)
+}
+
+pub(crate) fn build_character_appearances_for_view(
+    view: &DataView,
+    name: &str,
+    scope: Option<&str>,
+    max_events: i64,
+) -> Result<Value, String> {
+    let store = view
+        .story_store()
+        .ok_or_else(|| "剧情数据不可用。".to_string())?;
     build_character_appearances_from_store(&store, name, scope, max_events)
 }
 
@@ -74,12 +96,13 @@ pub(crate) fn build_character_appearances_from_store(
     let name_lower = name.to_lowercase();
     let mut appearances: Vec<Value> = Vec::new();
     for chapter in index.chapters.iter() {
+        crate::text::cancellation::check()?;
         if let Some(scope) = scope {
             if chapter.event_id != scope {
                 continue;
             }
         }
-        let (speaks, mentioned) = classify_chapter(chapter, &name_lower);
+        let (speaks, mentioned) = classify_chapter(chapter, &name_lower)?;
         if !speaks && !mentioned {
             continue;
         }
@@ -108,7 +131,10 @@ pub(crate) fn build_character_appearances_from_store(
 }
 
 pub fn render_character_appearances(data: &Value) -> String {
-    let appearances = data["appearances"].as_array().cloned().unwrap_or_default();
+    let appearances = data["appearances"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if appearances.is_empty() {
         let scope = data.pointer("/filters/scope").and_then(Value::as_str);
         let scope_note = scope
@@ -124,7 +150,7 @@ pub fn render_character_appearances(data: &Value) -> String {
         data["name"].as_str().unwrap_or(""),
         data["total"].as_i64().unwrap_or(0)
     )];
-    for ap in &appearances {
+    for ap in appearances {
         let mut tags: Vec<&str> = Vec::new();
         if ap["speaks"].as_bool().unwrap_or(false) {
             tags.push("speaks");
@@ -156,6 +182,16 @@ pub fn build_speakers_in_event(zip_path: &Path, event_id: &str) -> Result<Value,
     build_speakers_in_event_from_store(&store, event_id)
 }
 
+pub(crate) fn build_speakers_in_event_for_view(
+    view: &DataView,
+    event_id: &str,
+) -> Result<Value, String> {
+    let store = view
+        .story_store()
+        .ok_or_else(|| "剧情数据不可用。".to_string())?;
+    build_speakers_in_event_from_store(&store, event_id)
+}
+
 pub(crate) fn build_speakers_in_event_from_store(
     store: &ZipStore,
     event_id: &str,
@@ -178,10 +214,14 @@ pub(crate) fn build_speakers_in_event_from_store(
     let mut counts: Vec<(String, i64)> = Vec::new();
     let mut pos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for chapter in index.chapters.iter() {
+        crate::text::cancellation::check()?;
         if chapter.event_id != event_id {
             continue;
         }
-        for line in chapter.lines.iter() {
+        for (index, line) in chapter.lines.iter().enumerate() {
+            if index % 64 == 0 {
+                crate::text::cancellation::check()?;
+            }
             if line.line_type == "dialog" {
                 if let Some(role) = line.role {
                     match pos.get(role) {
@@ -212,7 +252,10 @@ pub(crate) fn build_speakers_in_event_from_store(
 }
 
 pub fn render_speakers_in_event(data: &Value) -> String {
-    let speakers = data["speakers"].as_array().cloned().unwrap_or_default();
+    let speakers = data["speakers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if speakers.is_empty() {
         return format!(
             "活动 {} 暂无对话发言者数据。",
@@ -224,7 +267,7 @@ pub fn render_speakers_in_event(data: &Value) -> String {
         data["event_id"].as_str().unwrap_or(""),
         data["total"].as_i64().unwrap_or(0)
     )];
-    for sp in &speakers {
+    for sp in speakers {
         parts.push(format!(
             "- {}（{} 句）",
             sp["name"].as_str().unwrap_or(""),

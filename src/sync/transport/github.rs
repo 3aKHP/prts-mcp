@@ -1,29 +1,11 @@
 //! The only authenticated operation is the first hop of a Release list GET.
-use super::{TransportError, GITHUB_UA};
+use super::{GitHubToken, TransportError, GITHUB_UA};
 use crate::config::DataSource;
 use reqwest::{
-    header::{HeaderValue, AUTHORIZATION, LOCATION},
+    header::{AUTHORIZATION, LOCATION},
     redirect::Policy,
     Client, ClientBuilder, Response, StatusCode, Url,
 };
-
-/// Validate once when loading configuration. Debug and header traces redact the value.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GitHubToken(HeaderValue);
-
-impl std::str::FromStr for GitHubToken {
-    type Err = String;
-
-    fn from_str(token: &str) -> Result<Self, Self::Err> {
-        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("GITHUB_TOKEN 不能用作 HTTP 请求头".into());
-        }
-        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| "GITHUB_TOKEN 不能用作 HTTP 请求头")?;
-        value.set_sensitive(true);
-        Ok(Self(value))
-    }
-}
 
 /// Only validated repository names and page numbers can reach the API client.
 /// URLs from release metadata and mirror configuration cannot construct this type.
@@ -64,7 +46,7 @@ impl ReleaseApi {
     pub(super) async fn get(&self, list: &ReleaseList) -> Result<Response, TransportError> {
         let mut request = self.client.get(list.0.clone());
         if let Some(token) = &self.token {
-            request = request.header(AUTHORIZATION, token.0.clone());
+            request = request.header(AUTHORIZATION, token.authorization_header());
         }
         // A redirect never inherits the PAT, even on the same origin or on a
         // later hop back to GitHub. The caller bounds the whole chain.

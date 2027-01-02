@@ -5,11 +5,10 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use crate::app::DataView;
 use crate::domain::messages;
 use crate::domain::operator::phase_zh;
+use crate::domain::view::DataView;
 use crate::storage::projection::Projection;
-use crate::storage::JsonStore;
 
 const ROOM_ZH: &[(&str, &str)] = &[
     ("CONTROL", "控制中枢"),
@@ -25,28 +24,27 @@ const ROOM_ZH: &[(&str, &str)] = &[
 
 /// Whether building_data.json exists in the effective excel store.
 pub fn has_building_data(view: &DataView) -> bool {
-    view.excel_store()
-        .is_some_and(|store| store.exists("building_data.json").unwrap_or(false))
+    view.has_excel_file("building_data.json").unwrap_or(false)
 }
 
 fn building_table(view: &DataView) -> Result<Arc<Value>, String> {
-    let Some(store) = view.excel_store() else {
-        return Err("__missing__基建技能".to_string());
-    };
-    view.datasets.get_or_load_counted("building:building_table", move || {
-        if !store.exists("building_data.json").unwrap_or(false) {
-            let shown = store
-                .resolve("building_data.json")
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "building_data.json".to_string());
-            return Err(format!(
-                "基建技能数据文件不存在：{shown}。数据目录可能为空，或挂载路径有误（GAMEDATA_PATH 应指向游戏数据根目录）。"
-            ));
-        }
-        store.read_json_projected("building_data.json", Projection::Fields(&[
-            ("chars", Projection::All), ("buffs", Projection::All),
-        ])).map_err(|e| e.to_string())
-    }, |raw| raw.pointer("/buffs").and_then(serde_json::Value::as_object).map(|m| m.len() as u64).unwrap_or(0))
+    view.datasets.get_or_load_counted(
+        "building:building_table",
+        || {
+            view.require_excel_file("building_data.json")
+                .map_err(|e| e.message("基建技能"))?
+                .read_json_projected(
+                    "building_data.json",
+                    Projection::Fields(&[("chars", Projection::All), ("buffs", Projection::All)]),
+                )
+                .map_err(|e| e.to_string())
+        },
+        |raw| {
+            raw.get("buffs")
+                .and_then(Value::as_object)
+                .map_or(0, |m| m.len() as u64)
+        },
+    )
 }
 
 fn clean_description(desc: &str) -> String {
@@ -72,34 +70,54 @@ fn phase_rank(buff_data: &Value) -> i64 {
 /// An operator's base skills, highest phase per buff slot (payload field
 /// order: name, room, description, unlock).
 pub fn building_skills_for(view: &DataView, char_id: &str) -> Result<Vec<Value>, String> {
-    let table = if let Some(db) = view.database() {
-        let chars = db.entity_map("building_data", "chars", Some(char_id), None)?;
+    let table = building_table_for(view, Some(char_id))?;
+    skills_from_table(&table, char_id)
+}
+
+// Point lookups need only the requested operator's buffs. A cross-operator
+// search reads each bucket once and uses the folded name index for ordering.
+fn building_table_for(view: &DataView, char_id: Option<&str>) -> Result<Arc<Value>, String> {
+    let Some(db) = view.database() else {
+        return building_table(view);
+    };
+    let chars = db.entity_map("building_data", "chars", char_id, None)?;
+    let buffs = if let Some(id) = char_id {
         let mut buffs = serde_json::Map::new();
-        if let Some(entry) = chars.get(char_id) {
-            for slot in entry
-                .get("buffChar")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                for data in slot
-                    .get("buffData")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(id) = data.get("buffId").and_then(Value::as_str) {
-                        if let Some(value) = db.entity("building_data", "buffs", id)? {
-                            buffs.insert(id.into(), value);
-                        }
+        if let Some(entry) = chars.get(id) {
+            for best in best_buffs(entry) {
+                if let Some(key) = best.get("buffId").and_then(Value::as_str) {
+                    if let Some(value) = db.entity("building_data", "buffs", key)? {
+                        buffs.insert(key.into(), value);
                     }
                 }
             }
         }
-        Arc::new(json!({"chars":chars,"buffs":buffs}))
+        buffs
     } else {
-        building_table(view)?
+        db.entity_map("building_data", "buffs", None, None)?
     };
+    Ok(Arc::new(Value::Object(serde_json::Map::from_iter([
+        ("chars".into(), Value::Object(chars)),
+        ("buffs".into(), Value::Object(buffs)),
+    ]))))
+}
+
+// Preserve the first entry on ties, as in the original phase comparison.
+fn best_buffs(entry: &Value) -> impl Iterator<Item = &Value> {
+    entry
+        .get("buffChar")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|slot| {
+            slot.get("buffData")?
+                .as_array()?
+                .iter()
+                .min_by_key(|data| std::cmp::Reverse(phase_rank(data)))
+        })
+}
+
+fn skills_from_table(table: &Value, char_id: &str) -> Result<Vec<Value>, String> {
     if !table.is_object() {
         return Err("building_data.json 顶层不是 JSON 对象".to_string());
     }
@@ -109,25 +127,7 @@ pub fn building_skills_for(view: &DataView, char_id: &str) -> Result<Vec<Value>,
         return Ok(Vec::new());
     };
     let mut skills = Vec::new();
-    for slot in entry
-        .get("buffChar")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
-    {
-        // Highest phase wins; lower ones are the weaker variants.
-        let mut best: Option<&Value> = None;
-        for buff_data in slot
-            .get("buffData")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-        {
-            if best.is_none_or(|b| phase_rank(buff_data) > phase_rank(b)) {
-                best = Some(buff_data);
-            }
-        }
-        let Some(best) = best else { continue };
+    for best in best_buffs(entry) {
         let buff_id = best.get("buffId").and_then(Value::as_str).unwrap_or("");
         let Some(buff) = buffs.and_then(|b| b.get(buff_id)) else {
             continue;
@@ -160,21 +160,27 @@ fn building_skill_records(view: &DataView) -> Result<Arc<Vec<Value>>, String> {
     view.datasets.get_or_load_counted(
         "building:building_skill_records",
         || {
-            if !has_building_data(view) {
+            if !view.has_excel_file("building_data.json")? {
                 // Older data roots lack building_data.json: the scope reports no
                 // matches rather than a data error.
                 return Ok(Vec::new());
             }
-            let _ct = crate::domain::operator::character_table(view)?;
+            if view.database.is_some() {
+                view.require_excel_file("character_table.json")
+                    .map_err(|e| e.message("干员"))?;
+            }
+            let names = crate::domain::operator::name_to_char_id(view)?;
+            let table = building_table_for(view, None)?;
             let mut records = Vec::new();
-            for (name, char_id) in crate::domain::operator::name_to_char_id(view)?.iter() {
-                for s in building_skills_for(view, char_id)? {
+            for (name, char_id) in names.iter() {
+                crate::text::cancellation::check()?;
+                for s in skills_from_table(&table, char_id)? {
                     records.push(json!({
                         "operator": name,
-                        "skill": s["name"].clone(),
-                        "room": s["room"].clone(),
-                        "unlock": s["unlock"].clone(),
-                        "text": s["description"].clone(),
+                        "skill": s["name"],
+                        "room": s["room"],
+                        "unlock": s["unlock"],
+                        "text": s["description"],
                     }));
                 }
             }
@@ -227,7 +233,7 @@ pub fn build_building_skill_search(
 
 pub fn render_building_skill_search(data: &Value) -> String {
     let pattern = data["pattern"].as_str().unwrap_or("");
-    let results = data["results"].as_array().cloned().unwrap_or_default();
+    let results = data["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if results.is_empty() {
         return format!("未找到匹配 '{pattern}' 的干员基建技能。");
     }
@@ -236,7 +242,7 @@ pub fn render_building_skill_search(data: &Value) -> String {
         pattern,
         data["total"].as_i64().unwrap_or(0)
     )];
-    for r in &results {
+    for r in results {
         lines.push(format!(
             "- **{}**｜{}（{}，{}解锁）：{}",
             r["operator"].as_str().unwrap_or(""),

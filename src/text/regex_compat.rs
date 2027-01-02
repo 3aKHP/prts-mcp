@@ -13,6 +13,8 @@ unsafe extern "C" {
         length_out: *mut c_int,
         error: *mut c_char,
         error_length: c_int,
+        cancel: extern "C" fn(*mut std::ffi::c_void) -> c_int,
+        cancel_opaque: *mut std::ffi::c_void,
     ) -> *mut u8;
     fn prts_re_free(ptr: *mut std::ffi::c_void);
     fn prts_re_exec(
@@ -39,8 +41,9 @@ unsafe extern "C" {
 
 /// Flags for the crate's fixed Wiki patterns. User patterns always use IU.
 pub(crate) const IGNORE_CASE: i32 = 2;
-pub(crate) const DOT_ALL: i32 = 8;
 const UNICODE: i32 = 16;
+// Bridge-specific result, outside QuickJS's LRE_RET_* range.
+const PRTS_RE_HEAP_LIMIT: c_int = -4;
 
 enum Prefix {
     Exact(String),
@@ -66,6 +69,7 @@ impl JsRegex {
     }
 
     pub(crate) fn compile_flags(pattern: &str, flags: i32) -> Result<Self, String> {
+        super::cancellation::check()?;
         let mut source = pattern.as_bytes().to_vec();
         source.push(0); // The native compiler requires a trailing NUL, with explicit length.
         let mut length = 0;
@@ -80,6 +84,8 @@ impl JsRegex {
                 &mut length,
                 error.as_mut_ptr(),
                 error.len() as i32,
+                super::cancellation::cancelled,
+                std::ptr::null_mut(),
             )
         };
         if ptr.is_null() {
@@ -265,6 +271,7 @@ impl JsRegex {
                 }
                 Ok(Some((from as usize, to as usize)))
             }
+            PRTS_RE_HEAP_LIMIT => Err("Regular expression heap limit exceeded".into()),
             error => Err(format!(
                 "Native regular expression execution failed ({error})"
             )),
@@ -497,6 +504,18 @@ mod tests {
     }
 
     #[test]
+    fn heap_limits_are_per_call_and_leave_bytecode_reusable() {
+        let limit = "Regular expression heap limit exceeded";
+        // Each literal expands to a three-byte instruction.
+        let large = "a".repeat(6 * 1024 * 1024);
+        assert_eq!(JsRegex::compile(&large).err().as_deref(), Some(limit));
+        // Repeated captures grow the backtracking stack even on a match.
+        let regex = JsRegex::compile("^(a)*$").unwrap();
+        assert_eq!(regex.is_match(&large[..1 << 20]).unwrap_err(), limit);
+        assert!(regex.is_match("aaa").unwrap());
+    }
+
+    #[test]
     fn deeply_nested_patterns_fail_without_overflowing_the_native_stack() {
         assert!(JsRegex::compile(&"(".repeat(10_000)).is_err());
     }
@@ -573,5 +592,12 @@ mod tests {
         let digit = JsRegex::compile("\\d").expect("compile");
         assert!(digit.is_match("第2章").expect("match"));
         assert!(!digit.is_match("２０００").expect("match"));
+    }
+
+    #[test]
+    fn compile_respects_active_cancellation_scope() {
+        let token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let _scope = super::super::cancellation::Scope::enter(token);
+        assert!(JsRegex::compile("a|b|c|d").is_err());
     }
 }

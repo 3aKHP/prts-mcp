@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) const STAMP_SUFFIX: &str = ".verified.json";
+pub(crate) const STAMP_TEMP_PREFIX: &str = ".verified-";
 const CONTRACT: &str = "prts-mcp-sqlite-validation/v1";
 
 #[derive(Serialize, Deserialize)]
@@ -20,7 +22,7 @@ struct Stamp {
 
 pub(crate) fn stamp_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".verified.json");
+    name.push(STAMP_SUFFIX);
     name.into()
 }
 
@@ -47,7 +49,10 @@ pub(super) fn matches(path: &Path, expected: &Expected) -> bool {
 
 pub(super) fn remember(path: &Path, expected: &Expected) {
     let destination = stamp_path(path);
-    let temporary = path.with_file_name(format!(".verified-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let temporary = path.with_file_name(format!(
+        "{STAMP_TEMP_PREFIX}{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
     let write = || -> Result<(), Box<dyn std::error::Error>> {
         let stamp = Stamp {
             validation_contract: CONTRACT.into(),

@@ -16,25 +16,20 @@ use super::activation::{
     save_extract_meta, stage_release_tree, with_archive_activation_lock, LockTiming, StagedTree,
 };
 use super::primitives::{atomic_write_json, now_ms};
-use super::release::sync_release;
+use super::release::sync_release_with_policy;
+use super::signature::SignaturePolicy;
 use super::transport::Transport;
 use super::types::{ReleaseArchiveSpec, SyncError, SyncResult, SyncStatus};
+use crate::storage::generation::{parent_of, GAMEDATA_PAIR_META};
 use crate::sync::validation::validate_archive_zip;
-
-const GAMEDATA_PAIR_META: &str = ".gamedata_pair.json";
-
-fn parents(path: &Path) -> PathBuf {
-    let resolved = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    resolved.parent().map(Path::to_path_buf).unwrap_or(resolved)
-}
 
 /// Sync-side pair path: the roots MUST share one parent.
 fn gamedata_pair_path(
     excel_spec: &ReleaseArchiveSpec,
     levels_spec: &ReleaseArchiveSpec,
 ) -> Result<PathBuf, SyncError> {
-    let excel_parent = parents(&excel_spec.local_root);
-    let levels_parent = parents(&levels_spec.local_root);
+    let excel_parent = parent_of(&excel_spec.local_root);
+    let levels_parent = parent_of(&levels_spec.local_root);
     if excel_parent != levels_parent {
         return Err(SyncError::Message(
             "GameData excel and levels roots must share one parent".to_string(),
@@ -106,14 +101,7 @@ fn relative_or_dot(from: &Path, to: &Path) -> String {
     let to_abs = std::fs::canonicalize(to)
         .or_else(|_| std::path::absolute(to))
         .unwrap_or_else(|_| to.to_path_buf());
-    if let Ok(rel) = to_abs.strip_prefix(&from_abs) {
-        let text = rel.to_string_lossy().replace('\\', "/");
-        if text.is_empty() {
-            return ".".to_string();
-        }
-        return text;
-    }
-    to_abs.to_string_lossy().replace('\\', "/")
+    super::primitives::relative_path(&from_abs, &to_abs)
 }
 
 /// `saveGamedataPair` with the no-op-write short-circuit: an unchanged pair
@@ -207,8 +195,10 @@ async fn sync_release_archive_locked(
     transport: &dyn Transport,
     spec: &ReleaseArchiveSpec,
     force_check: bool,
+    policy: &SignaturePolicy,
 ) -> Result<SyncResult, SyncError> {
-    let release_result = sync_release(transport, &spec.release_spec(), force_check).await;
+    let release_result =
+        sync_release_with_policy(transport, &spec.release_spec(), force_check, policy).await;
 
     let extract_meta = load_extract_meta(spec);
     let active_root = extract_meta
@@ -324,6 +314,25 @@ pub async fn sync_release_archive(
             Ok(source) => source,
             Err(error) => return SyncResult::new(SyncStatus::NoData, None, Some(error)),
         };
+    let policy = match SignaturePolicy::resolve(source.is_default(), None) {
+        Ok(policy) => policy,
+        Err(error) => return SyncResult::new(SyncStatus::NoData, None, Some(error)),
+    };
+    sync_release_archive_with_policy(transport, spec, force_check, &policy).await
+}
+
+/// Publish and activate one release archive under an explicit [`SignaturePolicy`].
+pub async fn sync_release_archive_with_policy(
+    transport: &dyn Transport,
+    spec: &ReleaseArchiveSpec,
+    force_check: bool,
+    policy: &SignaturePolicy,
+) -> SyncResult {
+    let source =
+        match crate::config::DataSource::parse(Some(&format!("{}/{}", spec.owner, spec.repo))) {
+            Ok(source) => source,
+            Err(error) => return SyncResult::new(SyncStatus::NoData, None, Some(error)),
+        };
     if let Err(error) = super::source_guard::ensure_async(&spec.local_root, &source).await {
         return SyncResult::new(SyncStatus::NoData, None, Some(error));
     }
@@ -339,7 +348,7 @@ pub async fn sync_release_archive(
                 {
                     return Ok(SyncResult::new(SyncStatus::NoData, None, Some(error)));
                 }
-                sync_release_archive_locked(transport, spec, force_check).await
+                sync_release_archive_locked(transport, spec, force_check, policy).await
             },
         )
         .await
@@ -372,6 +381,25 @@ pub async fn sync_release_archive_pair(
     levels_spec: &ReleaseArchiveSpec,
     force_check: bool,
 ) -> Result<(SyncResult, SyncResult), SyncError> {
+    let source = crate::config::DataSource::parse(Some(&format!(
+        "{}/{}",
+        excel_spec.owner, excel_spec.repo
+    )))
+    .map_err(SyncError::Message)?;
+    let policy = SignaturePolicy::resolve(source.is_default(), None).map_err(SyncError::Message)?;
+    sync_release_archive_pair_with_policy(transport, excel_spec, levels_spec, force_check, &policy)
+        .await
+}
+
+/// Activate excel and levels as one cross-process visible generation under an
+/// explicit [`SignaturePolicy`].
+pub async fn sync_release_archive_pair_with_policy(
+    transport: &dyn Transport,
+    excel_spec: &ReleaseArchiveSpec,
+    levels_spec: &ReleaseArchiveSpec,
+    force_check: bool,
+    policy: &SignaturePolicy,
+) -> Result<(SyncResult, SyncResult), SyncError> {
     let pair_path = gamedata_pair_path(excel_spec, levels_spec)?;
     if let Some(parent) = pair_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -397,8 +425,10 @@ pub async fn sync_release_archive_pair(
                 touch(&current.excel_root);
                 touch(&current.levels_root);
             }
-            let excel_result = sync_release_archive(transport, excel_spec, force_check).await;
-            let levels_result = sync_release_archive(transport, levels_spec, force_check).await;
+            let excel_result =
+                sync_release_archive_with_policy(transport, excel_spec, force_check, policy).await;
+            let levels_result =
+                sync_release_archive_with_policy(transport, levels_spec, force_check, policy).await;
             let excel_meta = load_extract_meta(excel_spec);
             let levels_meta = load_extract_meta(levels_spec);
             if let (Some(excel_meta), Some(levels_meta)) = (&excel_meta, &levels_meta) {

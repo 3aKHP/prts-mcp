@@ -10,8 +10,11 @@ mod github;
 #[cfg(all(test, repo_tests))]
 #[path = "../../tests/support/sync_wire.rs"]
 mod wire_tests;
+use crate::config::sync::{
+    anonymous, filter_supported_mirrors, is_valid_https_domain, loopback_http,
+};
+pub use crate::config::sync::{parse_mirrors, GitHubToken};
 use crate::config::DataSource;
-pub use github::GitHubToken;
 use github::{ReleaseApi, ReleaseList};
 use std::path::Path;
 use std::time::Duration;
@@ -32,16 +35,18 @@ const MAX_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const GITHUB_UA: &str = "PRTS-MCP-Bot/0.1 (Arknights fan-creation helper)";
 
 /// Errors distinguishable by the state machine: a direct-404 is a typed
-/// "asset confirmed absent", a direct 4xx stops the cascade, everything else
-/// (network, 5xx, mirror exhaustion) is retryable-elsewhere.
+/// "asset confirmed absent". Direct 4xx and local I/O failures stop the
+/// cascade; network and body transfer failures may use another mirror.
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
-    #[error("HTTP 404: {0}")]
+    #[error("HTTP 404")]
     AssetNotFound(String),
     #[error("HTTP {0}")]
     Http(u16),
     #[error("{0}")]
     Network(String),
+    #[error("local file I/O: {0}")]
+    LocalIo(#[from] std::io::Error),
     #[error("invalid JSON: {0}")]
     InvalidJson(String),
 }
@@ -52,16 +57,6 @@ pub enum TransportError {
 pub struct DownloadStats {
     pub bytes: u64,
     pub sha256: String,
-}
-
-/// `parseMirrors`: split on commas, trim, strip ALL trailing slashes, drop
-/// empty entries.
-pub fn parse_mirrors(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(|s| s.trim().trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 /// The transport surface the sync state machine depends on. Production uses
@@ -134,6 +129,37 @@ pub trait Transport: Send + Sync {
         Ok(stats)
     }
 
+    /// Fetch raw bytes from a single candidate source without internal mirror cascade.
+    ///
+    /// - `mirror == None`: fetch `url` directly.
+    /// - `mirror == Some(prefix)`: fetch `<prefix>/<url>` from that mirror.
+    ///
+    /// Detached signature verification uses this method to fetch `(payload, payload.sig)`
+    /// from the exact same source before falling back to the next mirror.
+    async fn fetch_bytes_from_source(
+        &self,
+        url: &str,
+        mirror: Option<&str>,
+        timeout_ms: u64,
+        limit: u64,
+    ) -> Result<Vec<u8>, TransportError> {
+        let candidate = match mirror {
+            Some(prefix) => format!("{prefix}/{url}"),
+            None => url.to_string(),
+        };
+        let tmp =
+            std::env::temp_dir().join(format!(".prts-fetch-{}.tmp", uuid::Uuid::new_v4().simple()));
+        let result = self
+            .download_file_limited(&candidate, &tmp, timeout_ms, limit)
+            .await;
+        let bytes = match result {
+            Ok(_) => std::fs::read(&tmp).map_err(TransportError::LocalIo),
+            Err(err) => Err(err),
+        };
+        let _ = std::fs::remove_file(&tmp);
+        bytes
+    }
+
     /// `parseMirrors()` at construction time — the blind-download fallback
     /// only exists when mirrors are configured.
     fn mirrors(&self) -> Vec<String>;
@@ -152,115 +178,6 @@ impl<'a> Target<'a> {
             Self::Public(url) => url.as_str(),
         }
     }
-}
-
-fn loopback_http(url: &Url) -> bool {
-    url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-}
-
-fn anonymous(url: &Url) -> bool {
-    url.username().is_empty() && url.password().is_none()
-}
-
-fn has_explicit_http_authority(raw: &str) -> bool {
-    if raw.contains('\\') {
-        return false;
-    }
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        return false;
-    };
-    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
-        return false;
-    }
-    if rest.starts_with('/') {
-        return false;
-    }
-    let Some(authority) = rest.split(['/', '?', '#']).next() else {
-        return false;
-    };
-    !authority.is_empty()
-        && !authority.contains('@')
-        && !authority
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-}
-
-fn is_valid_https_domain(host: &str) -> bool {
-    // Allow at most a single trailing FQDN root dot, rejecting empty hosts and empty labels.
-    let host = host.strip_suffix('.').unwrap_or(host);
-    !host.is_empty()
-        && !host.split('.').any(str::is_empty)
-        && host != "localhost"
-        && !host.ends_with(".localhost")
-}
-
-fn is_supported_mirror_url(url: &Url) -> bool {
-    if !anonymous(url) || url.query().is_some() || url.fragment().is_some() {
-        return false;
-    }
-    if loopback_http(url) {
-        return true;
-    }
-    #[cfg(test)]
-    if matches!(
-        (url.scheme(), url.host_str()),
-        ("http", Some("fixture.invalid" | "one.invalid")) | ("https", Some("two.invalid"))
-    ) {
-        return true;
-    }
-    if url.scheme() != "https" {
-        return false;
-    }
-    url.domain().is_some_and(is_valid_https_domain)
-}
-
-fn describe_rejected_mirror(index: usize, raw: &str) -> String {
-    let authority_has_at = raw
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(raw)
-        .split(['/', '\\', '?', '#'])
-        .next()
-        .is_some_and(|authority| authority.contains('@'));
-    if authority_has_at {
-        return format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: credentials in mirror URL are not allowed."
-        );
-    }
-    if !has_explicit_http_authority(raw) {
-        return format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: malformed URL (use https://<domain>[:port][/<prefix>] or loopback http://)."
-        );
-    }
-    match Url::parse(raw) {
-        Ok(url) if !anonymous(&url) => format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: credentials in mirror URL are not allowed."
-        ),
-        Ok(url) if url.query().is_some() || url.fragment().is_some() => format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: query strings and fragments are not allowed."
-        ),
-        Ok(_) => format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: unsupported origin (use https://<domain>[:port][/<prefix>] or loopback http://)."
-        ),
-        Err(_) => format!(
-            "Ignoring GITHUB_MIRRORS entry #{index}: malformed URL (use https://<domain>[:port][/<prefix>] or loopback http://)."
-        ),
-    }
-}
-
-fn filter_supported_mirrors(mirrors: Vec<String>) -> (Vec<String>, Vec<String>) {
-    let mut accepted = Vec::with_capacity(mirrors.len());
-    let mut warnings = Vec::new();
-    for (idx, mirror) in mirrors.into_iter().enumerate() {
-        if has_explicit_http_authority(&mirror)
-            && Url::parse(&mirror).is_ok_and(|url| is_supported_mirror_url(&url))
-        {
-            accepted.push(mirror);
-        } else {
-            warnings.push(describe_rejected_mirror(idx + 1, &mirror));
-        }
-    }
-    (accepted, warnings)
 }
 
 /// Release metadata and redirects may select only HTTPS download origins.
@@ -302,6 +219,18 @@ fn timed_out(_: tokio::time::error::Elapsed) -> TransportError {
     TransportError::Network("sync request timeout".into())
 }
 
+/// The same deadline covers the response and its destination. A stalled
+/// destination cannot be fixed by requesting the body from another mirror.
+async fn local_io_until(
+    deadline: Instant,
+    operation: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<(), TransportError> {
+    timeout_at(deadline, operation).await.map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "download file I/O timeout")
+    })??;
+    Ok(())
+}
+
 struct Transfer {
     response: Response,
     deadline: Instant,
@@ -324,36 +253,80 @@ impl Transfer {
         limit: u64,
         mut hasher: Option<Sha256>,
     ) -> Result<(u64, Option<String>), TransportError> {
-        timeout_at(self.deadline, async {
-            let mut bytes = 0_u64;
-            while let Some(chunk) = self
-                .response
-                .chunk()
-                .await
-                .map_err(|e| TransportError::Network(e.without_url().to_string()))?
-            {
-                bytes = bytes
-                    .checked_add(chunk.len() as u64)
-                    .filter(|n| *n <= limit)
-                    .ok_or_else(|| {
-                        TransportError::Network("download exceeds declared length".into())
-                    })?;
-                output
-                    .write_all(&chunk)
-                    .await
-                    .map_err(|e| TransportError::Network(e.to_string()))?;
-                if let Some(hash) = &mut hasher {
-                    hash.update(&chunk);
+        let mut bytes = 0_u64;
+        while let Some(chunk) = timeout_at(self.deadline, self.response.chunk())
+            .await
+            .map_err(timed_out)?
+            .map_err(|e| TransportError::Network(e.without_url().to_string()))?
+        {
+            bytes = bytes
+                .checked_add(chunk.len() as u64)
+                .filter(|n| *n <= limit)
+                .ok_or_else(|| {
+                    TransportError::Network("download exceeds declared length".into())
+                })?;
+            local_io_until(self.deadline, output.write_all(&chunk)).await?;
+            if let Some(hash) = &mut hasher {
+                hash.update(&chunk);
+            }
+        }
+        local_io_until(self.deadline, output.flush()).await?;
+        Ok((bytes, hasher.map(Sha256::finish)))
+    }
+
+    async fn write_file(
+        self,
+        dest: &Path,
+        limit: u64,
+        compute_hash: bool,
+    ) -> Result<(u64, Option<String>), TransportError> {
+        struct PartGuard(Option<std::path::PathBuf>);
+        impl Drop for PartGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = std::fs::remove_file(path);
                 }
             }
-            output
-                .flush()
-                .await
-                .map_err(|e| TransportError::Network(e.to_string()))?;
-            Ok((bytes, hasher.map(Sha256::finish)))
-        })
-        .await
-        .map_err(timed_out)?
+        }
+
+        self.check_length(limit)?;
+        let part = dest.with_file_name(format!(
+            ".{}.{}.part",
+            dest.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download"),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let file = std::fs::File::create_new(&part)?;
+        let mut guard = PartGuard(Some(part.clone()));
+        let mut writer = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
+        let deadline = self.deadline;
+        let result = self
+            .write_to(&mut writer, limit, compute_hash.then(Sha256::new))
+            .await;
+        match &result {
+            Ok(_) => {
+                local_io_until(deadline, writer.get_ref().sync_all()).await?;
+                drop(writer);
+                std::fs::rename(&part, dest)?;
+                guard.0 = None;
+            }
+            Err(TransportError::LocalIo(_)) => {
+                // Preserve the original local I/O error; PartGuard performs
+                // best-effort cleanup on drop.
+                drop(writer);
+            }
+            Err(_) => {
+                // Drain any in-flight tokio::fs::File blocking write before
+                // dropping and removing the part file (required on Windows so
+                // remove_file does not hit ERROR_SHARING_VIOLATION).
+                local_io_until(deadline, writer.get_mut().flush()).await?;
+                drop(writer);
+                std::fs::remove_file(&part)?;
+                guard.0 = None;
+            }
+        }
+        result
     }
 }
 
@@ -538,79 +511,61 @@ impl ReqwestTransport {
         limit: u64,
         compute_hash: bool,
     ) -> Result<(u64, Option<String>), TransportError> {
+        self.download_with_mirrors(url, dest, limit, compute_hash, |candidate| async move {
+            self.attempt(Target::Public(&candidate), timeout_ms).await
+        })
+        .await
+    }
+
+    async fn download_with_mirrors<
+        F: std::future::Future<Output = Result<Transfer, TransportError>>,
+    >(
+        &self,
+        url: &str,
+        dest: &Path,
+        limit: u64,
+        compute_hash: bool,
+        mut attempt: impl FnMut(Url) -> F,
+    ) -> Result<(u64, Option<String>), TransportError> {
         let primary = self.public_url(url)?;
         let limit = limit.min(MAX_ASSET_BYTES);
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| TransportError::Network(e.to_string()))?;
+            std::fs::create_dir_all(parent)?;
         }
-        let write_candidate = |transfer: Transfer| async move {
-            struct PartGuard(Option<std::path::PathBuf>);
-            impl Drop for PartGuard {
-                fn drop(&mut self) {
-                    if let Some(path) = self.0.take() {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
-            }
-
-            transfer.check_length(limit)?;
-            let part = dest.with_file_name(format!(
-                ".{}.{}.part",
-                dest.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("download"),
-                uuid::Uuid::new_v4().simple()
-            ));
-            let mut guard = PartGuard(Some(part.clone()));
-            let std_file =
-                std::fs::File::create(&part).map_err(|e| TransportError::Network(e.to_string()))?;
-            let file = tokio::fs::File::from_std(std_file);
-            let hasher = compute_hash.then(Sha256::new);
-            let mut writer = tokio::io::BufWriter::new(file);
-            let written = transfer.write_to(&mut writer, limit, hasher).await?;
-            drop(writer);
-            // Commit atomically as a non-cancellable step once all bytes are flushed.
-            std::fs::rename(&part, dest).map_err(|e| TransportError::Network(e.to_string()))?;
-            guard.0 = None;
-            Ok(written)
-        };
-
-        let mut last_error = match self.attempt(Target::Public(&primary), timeout_ms).await {
-            Ok(transfer) => {
-                let status = transfer.response.status();
-                if status.is_success() {
-                    match write_candidate(transfer).await {
-                        Ok(result) => return Ok(result),
-                        Err(err) => err,
-                    }
-                } else if status == StatusCode::NOT_FOUND {
-                    return Err(TransportError::AssetNotFound(primary.as_str().to_owned()));
-                } else if status.is_client_error() {
-                    return Err(TransportError::Http(status.as_u16()));
-                } else {
-                    TransportError::Http(status.as_u16())
-                }
-            }
-            Err(err) => err,
-        };
-        for mirror in &self.mirrors {
-            let Ok(candidate) = self.public_url(&format!("{mirror}/{}", primary.as_str())) else {
-                continue;
-            };
-            match self.attempt(Target::Public(&candidate), timeout_ms).await {
-                Ok(transfer) if transfer.response.status().is_success() => {
-                    match write_candidate(transfer).await {
-                        Ok(result) => return Ok(result),
-                        Err(err) => last_error = err,
-                    }
-                }
+        let mut mirrors = self
+            .mirrors
+            .iter()
+            .filter_map(|mirror| self.public_url(&format!("{mirror}/{primary}")).ok());
+        let mut candidate = primary.clone();
+        let mut direct = true;
+        loop {
+            let result = match attempt(candidate).await {
                 Ok(transfer) => {
-                    last_error = TransportError::Http(transfer.response.status().as_u16())
+                    let status = transfer.response.status();
+                    if status.is_success() {
+                        transfer.write_file(dest, limit, compute_hash).await
+                    } else if direct && status == StatusCode::NOT_FOUND {
+                        return Err(TransportError::AssetNotFound(primary.to_string()));
+                    } else if direct && status.is_client_error() {
+                        return Err(TransportError::Http(status.as_u16()));
+                    } else {
+                        Err(TransportError::Http(status.as_u16()))
+                    }
                 }
-                Err(err) => last_error = err,
+                Err(err) => Err(err),
+            };
+            if !matches!(
+                result,
+                Err(TransportError::Network(_) | TransportError::Http(_))
+            ) {
+                return result;
             }
+            let Some(next) = mirrors.next() else {
+                return result;
+            };
+            candidate = next;
+            direct = false;
         }
-        Err(last_error)
     }
 }
 
@@ -679,6 +634,33 @@ impl Transport for ReqwestTransport {
         self.stream_file(url, dest, timeout_ms, limit, false)
             .await
             .map(|(bytes, _)| bytes)
+    }
+
+    async fn fetch_bytes_from_source(
+        &self,
+        url: &str,
+        mirror: Option<&str>,
+        timeout_ms: u64,
+        limit: u64,
+    ) -> Result<Vec<u8>, TransportError> {
+        let primary = self.public_url(url)?;
+        let candidate = match mirror {
+            None => primary.clone(),
+            Some(prefix) => self.public_url(&format!("{prefix}/{primary}"))?,
+        };
+        let transfer = self.attempt(Target::Public(&candidate), timeout_ms).await?;
+        let status = transfer.response.status();
+        if status.is_success() {
+            let limit = limit.min(MAX_ASSET_BYTES);
+            transfer.check_length(limit)?;
+            let mut bytes = Vec::new();
+            transfer.write_to(&mut bytes, limit, None).await?;
+            Ok(bytes)
+        } else if mirror.is_none() && status == StatusCode::NOT_FOUND {
+            Err(TransportError::AssetNotFound(primary.to_string()))
+        } else {
+            Err(TransportError::Http(status.as_u16()))
+        }
     }
 
     fn mirrors(&self) -> Vec<String> {
@@ -766,6 +748,31 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(2));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stalled_write_and_flush_use_the_original_deadline() {
+        // A one-byte pipe with no reader stalls a direct write. A larger
+        // buffer accepts the entire chunk and stalls only during flush.
+        for capacity in [1, 16] {
+            let (writer, _reader) = tokio::io::duplex(1);
+            let output = tokio::io::BufWriter::with_capacity(capacity, writer);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let transfer = Transfer {
+                response: axum::http::Response::new("body").into(),
+                deadline,
+            };
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let error =
+                tokio::time::timeout(Duration::from_secs(3), transfer.write_to(output, 4, None))
+                    .await
+                    .expect("unbounded local I/O")
+                    .unwrap_err();
+            assert!(
+                matches!(error, TransportError::LocalIo(err) if err.kind() == std::io::ErrorKind::TimedOut)
+            );
+            assert_eq!(Instant::now(), deadline);
+        }
+    }
+
     #[tokio::test]
     async fn chunks_are_bounded_even_without_content_length() {
         let stream = tokio_stream::iter([Ok::<_, std::io::Error>("abc"), Ok("def")]);
@@ -779,6 +786,83 @@ mod tests {
         let err = transfer.write_to(&mut output, 4, None).await.unwrap_err();
         assert!(err.to_string().contains("exceeds"));
         assert_eq!(output, b"abc");
+    }
+
+    #[tokio::test]
+    async fn local_rename_failure_never_requests_a_mirror() {
+        let transport = ReqwestTransport::new(vec!["https://mirror.example".into()], None);
+        let dir = std::env::temp_dir().join(format!("prts-dest-{}", uuid::Uuid::new_v4()));
+        let dest = dir.join("existing-directory");
+        std::fs::create_dir_all(&dest).unwrap();
+        for compute_hash in [true, false] {
+            let mut requests = Vec::new();
+            let result = transport
+                .download_with_mirrors(
+                    "https://github.com/file",
+                    &dest,
+                    1024,
+                    compute_hash,
+                    |url| {
+                        requests.push(url.to_string());
+                        std::future::ready(Ok(Transfer {
+                            response: axum::http::Response::new("body").into(),
+                            deadline: Instant::now() + Duration::from_secs(5),
+                        }))
+                    },
+                )
+                .await;
+            assert!(matches!(result, Err(TransportError::LocalIo(_))));
+            assert_eq!(requests, ["https://github.com/file"]);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn body_failure_retries_but_mirror_disk_failure_stops_the_cascade() {
+        let transport = ReqwestTransport::new(
+            vec![
+                "https://first.example".into(),
+                "https://second.example".into(),
+            ],
+            None,
+        );
+        let dir = std::env::temp_dir().join(format!("prts-retry-{}", uuid::Uuid::new_v4()));
+        let dest = dir.join("file");
+        for fail_rename in [false, true] {
+            if fail_rename {
+                std::fs::create_dir(&dest).unwrap();
+            }
+            let mut requests = Vec::new();
+            let result = transport
+                .download_with_mirrors("https://github.com/file", &dest, 1024, false, |url| {
+                    requests.push(url.host_str().unwrap().to_owned());
+                    let response = if requests.len() == 1 {
+                        let stream = tokio_stream::iter([
+                            Ok("partial"),
+                            Err(std::io::Error::other("broken body")),
+                        ]);
+                        axum::http::Response::new(reqwest::Body::wrap_stream(stream)).into()
+                    } else {
+                        axum::http::Response::new("good").into()
+                    };
+                    std::future::ready(Ok(Transfer {
+                        response,
+                        deadline: Instant::now() + Duration::from_secs(5),
+                    }))
+                })
+                .await;
+            assert_eq!(requests, ["github.com", "first.example"]);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            if fail_rename {
+                assert!(matches!(result, Err(TransportError::LocalIo(_))));
+            } else {
+                assert_eq!(result.unwrap(), (4, None));
+                assert_eq!(std::fs::read(&dest).unwrap(), b"good");
+                std::fs::remove_file(&dest).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -860,6 +944,48 @@ mod tests {
         direct_task.abort();
         let _ = mirror_task.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_client_uses_explicit_authenticated_proxy() {
+        authenticated_proxy("user:password", "user:password").await;
+        authenticated_proxy("user:literal%2541", "user:literal%41").await;
+        authenticated_proxy("user%25:pa%25ss%3Aword", "user%:pa%ss:word").await;
+    }
+    async fn authenticated_proxy(encoded: &str, expected: &str) {
+        use base64::Engine;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{encoded}@{}", listener.local_addr().unwrap());
+        let expected = format!(
+            "proxy-authorization: Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(expected)
+        )
+        .to_ascii_lowercase();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![0; 4096];
+            let n = socket.read(&mut bytes).await.unwrap();
+            let request = String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase();
+            assert!(request.starts_with("get http://fixture.invalid/data "));
+            assert!(request.contains(&expected));
+            assert!(!request.contains("fixture-token"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let cfg = crate::config::network::NetworkConfig::from_lookup(|key| {
+            (key == "HTTP_PROXY").then(|| proxy.clone())
+        });
+        let client =
+            ReqwestTransport::with_network(vec![], Some("fixture-token".parse().unwrap()), &cfg)
+                .unwrap();
+        client
+            .fetch_json("http://fixture.invalid/data", 3000)
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 
     #[test]
